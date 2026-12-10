@@ -1,383 +1,357 @@
-// Copyright(C) 2016 Chris Liebert
+// Copyright(C) 2016-2026 Chris Liebert
 
 #![crate_type = "lib"]
 #![crate_name = "quick3d"]
 #![allow(dead_code)]
-#[macro_use]
-extern crate glium;
-extern crate rustc_serialize;
-extern crate bincode;
-extern crate flate2;
-extern crate nalgebra;
-extern crate libc;
-extern crate frustum_query;
 
+pub mod camera;
 pub mod common;
 pub mod dbloader;
+pub mod display;
 pub mod input;
-pub mod camera;
-pub mod scene;
-pub mod shader;
-#[macro_use]
+pub mod objloader;
 pub mod renderer;
+pub mod scene;
+pub mod scenegraph;
+pub mod shader;
 
 use std::ffi::CStr;
+use std::time::Duration;
 
-use glium::glutin;
-use glium::DisplayBuild;
-use glium::backend::glutin_backend::GlutinFacade;
+use display::Display;
 
 #[cfg(feature = "sqlite")]
 use dbloader::DBLoader;
-
 #[cfg(feature = "sqlite")]
 use scene::Scene;
 
 #[cfg(feature = "sqlite")]
-#[link(name = "tinyobjloader", kind="static")]
-#[link(name = "scenebuilder", kind="static")]
+#[link(name = "tinyobjloader", kind = "static")]
+#[link(name = "scenebuilder", kind = "static")]
 #[link(name = "stdc++")]
 extern "C" {
     fn wavefrontToSQLite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char);
 }
 
-/// The following methods annotated as #[no_mangle] provide external interfaces
-/// that can be accessed from C and SWIG
-///
-
-/// `extern void obj2sqlite(const char* wavefront, const char* database);`
-///
-/// If the obj2sqlite feature is enabled, a bundled c++ library is used.
-///
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub fn obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
     unsafe { wavefrontToSQLite(wavefront_file, database_file) };
 }
 
-/// `extern void obj2sqlite(const char* wavefront, const char* database);`
-///
-/// When the sqlite feature is disabled, the method is still availible 
-/// so that the FFI wrappers will still build without modification the user
-/// is notified that the feature is disabled.
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
 pub fn obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1: String = unsafe{ CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2: String = unsafe{ CStr::from_ptr(database_file).to_string_lossy().into_owned() };
-    panic!("Unable to convert {} to {}, the SQLite feature is not enabled.", filename1, filename2);
+    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
+    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
+    panic!(
+        "Unable to convert {} to {}, the SQLite feature is not enabled.",
+        filename1, filename2
+    );
 }
 
-/// `extern void obj2bin(const char* wavefront, const char* database);`
-///
-/// This will print an error if the sqlite feature is disabled
-///
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
     use std::ffi::CString;
-    let filename: String = unsafe{ CStr::from_ptr(wavefront_file.clone()).to_string_lossy().into_owned() };
-    let binfile_str: String = unsafe{ CStr::from_ptr(binfile.clone()).to_string_lossy().into_owned() };
-    let mut database_file: String = filename.clone();
-    database_file.push_str(&String::from(".db"));
-    let sqlite_file = CString::new(database_file.clone()).expect("unable to parse file name");
-    obj2sqlite(wavefront_file, sqlite_file.clone().into_raw());
-    let scene: Scene = match DBLoader::new(&(sqlite_file.into_string()
-        .expect("Unable to parse file name")))
-        .expect("Unable to create database loader").load_scene() {
-        Ok(s) => s,
-        Err(e) => panic!("Unable to load scene from SQLite: {:?}", e),
-    };
-    match scene.to_binary_file(binfile_str.clone()) {
-        Ok(()) => println!("Saved {}", binfile_str),
-        Err(e) => panic!("Unable to save binary file {}: {:?}", binfile_str, e),
-    };
+    let filename = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
+    let binfile_str = unsafe { CStr::from_ptr(binfile).to_string_lossy().into_owned() };
+    let database_file = format!("{}.db", filename);
+    let sqlite_file = CString::new(database_file).expect("unable to parse file name");
+    obj2sqlite(wavefront_file, sqlite_file.as_ptr());
+    let scene: Scene = DBLoader::new(sqlite_file.to_str().expect("Invalid UTF-8 path"))
+        .expect("Unable to create database loader")
+        .load_scene()
+        .expect("Unable to load scene from SQLite");
+    scene
+        .to_binary_file(binfile_str.clone())
+        .unwrap_or_else(|e| panic!("Unable to save binary file {}: {:?}", binfile_str, e));
+    println!("Saved {}", binfile_str);
 }
 
-/// `extern void obj2bin(const char* wavefront, const char* database);`
-///
-/// When the sqlite feature is disabled, the method is still availible 
-/// so that the FFI wrappers will still build without modification the user
-/// is notified that the feature is disabled.
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
 pub fn obj2bin(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1: String = unsafe{ CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2: String = unsafe{ CStr::from_ptr(database_file).to_string_lossy().into_owned() };
-    panic!("Unable to convert {} to {}, the SQLite feature is not enabled.", filename1, filename2);
+    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
+    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
+    panic!(
+        "Unable to convert {} to {}, the SQLite feature is not enabled.",
+        filename1, filename2
+    );
 }
 
-/// `extern void obj2compressed(const char* wavefront, const char* database);`
-///
-/// This will print an error if the obj2sqlite feature is disabled
-///
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub fn obj2compressed(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
     use std::ffi::CString;
-	let filename: String = unsafe{ CStr::from_ptr(wavefront_file.clone()).to_string_lossy().into_owned() };
-    let binfile_str: String = unsafe{ CStr::from_ptr(binfile.clone()).to_string_lossy().into_owned() };
-    let mut database_file: String = filename.clone();
-    database_file.push_str(&String::from(".db"));
-    let sqlite_file = CString::new(database_file.clone()).expect("unable to parse file name");
-    obj2sqlite(wavefront_file, sqlite_file.clone().into_raw());
-    let scene: Scene = match DBLoader::new(&(sqlite_file.into_string()
-        .expect("Unable to parse file name")))
-        .expect("Unable to create database loader").load_scene() {
-        Ok(s) => s,
-        Err(e) => panic!("Unable to load scene from SQLite: {:?}", e),
-    };
-    match scene.to_compressed_binary_file(binfile_str.clone()) {
-        Ok(()) => println!("Saved {}", binfile_str),
-        Err(e) => panic!("Unable to save compressed binary file {}: {:?}", binfile_str, e),
-    };
+    let filename = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
+    let binfile_str = unsafe { CStr::from_ptr(binfile).to_string_lossy().into_owned() };
+    let database_file = format!("{}.db", filename);
+    let sqlite_file = CString::new(database_file).expect("unable to parse file name");
+    obj2sqlite(wavefront_file, sqlite_file.as_ptr());
+    let scene: Scene = DBLoader::new(sqlite_file.to_str().expect("Invalid UTF-8 path"))
+        .expect("Unable to create database loader")
+        .load_scene()
+        .expect("Unable to load scene from SQLite");
+    scene
+        .to_compressed_binary_file(binfile_str.clone())
+        .unwrap_or_else(|e| {
+            panic!(
+                "Unable to save compressed binary file {}: {:?}",
+                binfile_str, e
+            )
+        });
+    println!("Saved {}", binfile_str);
 }
 
-/// `extern void obj2compressed(const char* wavefront, const char* database);`
-///
-/// When the sqlite feature is disabled, the method is still availible 
-/// so that the FFI wrappers will still build without modification the user
-/// is notified that the feature is disabled.
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
 pub fn obj2compressed(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1: String = unsafe{ CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2: String = unsafe{ CStr::from_ptr(database_file).to_string_lossy().into_owned() };
-    panic!("Unable to convert {} to {}, the SQLite feature is not enabled.", filename1, filename2);
+    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
+    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
+    panic!(
+        "Unable to convert {} to {}, the SQLite feature is not enabled.",
+        filename1, filename2
+    );
 }
 
-/// `extern Display create_display(int screen_width, int screen_height, const char* title);`
-///
 #[no_mangle]
-pub extern "C" fn create_display(screen_width: libc::int32_t,
-                                 screen_height: libc::int32_t,
-                                 title: *const libc::c_char)
-                                 -> Box<GlutinFacade> {
-    let w: u32 = screen_width as u32;
-    let h: u32 = screen_height as u32;
-    let window_title: String;
+pub extern "C" fn create_display(
+    screen_width: i32,
+    screen_height: i32,
+    title: *const libc::c_char,
+) -> Box<Display> {
+    let window_title = unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() };
+    let display = Display::new(
+        screen_width.max(1) as u32,
+        screen_height.max(1) as u32,
+        &window_title,
+        true,
+    )
+    .expect("Unable to create display");
+    Box::new(display)
+}
 
-    unsafe {
-        window_title = CStr::from_ptr(title).to_string_lossy().into_owned();
-        let display: GlutinFacade = glutin::WindowBuilder::new()
-            .with_gl_debug_flag(true)
-            .with_title(window_title)
-            .with_visibility(true)
-            .with_dimensions(w, h)
-            .with_multitouch()
-						.build_glium_unchecked()
-            .expect("Unable to create display");
-        return Box::new(display);
+#[no_mangle]
+pub extern "C" fn create_hidden_display(
+    screen_width: i32,
+    screen_height: i32,
+    title: *const libc::c_char,
+) -> Box<Display> {
+    let window_title = unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() };
+    let display = Display::new(
+        screen_width.max(1) as u32,
+        screen_height.max(1) as u32,
+        &window_title,
+        false,
+    )
+    .expect("Unable to create display");
+    Box::new(display)
+}
+
+#[no_mangle]
+pub extern "C" fn free_display(ptr: *mut Display) {
+    if !ptr.is_null() {
+        let box_ptr: Box<Display> = unsafe { Box::from_raw(ptr) };
+        drop(box_ptr);
     }
 }
 
-/// `extern Display create_hidden_display(int screen_width, int screen_height, const char* title);`
-///
 #[no_mangle]
-pub extern "C" fn create_hidden_display(screen_width: libc::int32_t,
-                                 screen_height: libc::int32_t,
-                                 title: *const libc::c_char)
-                                 -> Box<GlutinFacade> {
-    let w: u32 = screen_width as u32;
-    let h: u32 = screen_height as u32;
-    let window_title: String;
-
-    unsafe {
-
-        window_title = CStr::from_ptr(title).to_string_lossy().into_owned();
-        let display: GlutinFacade = glutin::WindowBuilder::new()
-            .with_gl_debug_flag(true)
-            .with_title(window_title)
-            .with_visibility(false)
-            .with_dimensions(w, h)
-            .build_glium()
-            .expect("Unable to create display");
-        return Box::new(display);
+pub extern "C" fn thread_sleep(ms: i32) {
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms as u64));
     }
 }
 
-/// `extern void free_display(Display memory);`
-///
-#[no_mangle]
-pub extern "C" fn free_display(ptr: *mut GlutinFacade) {
-    let box_ptr: Box<GlutinFacade> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-use std::time::Duration;
-
-/// `extern void thread_sleep(int ms);`
-///
-#[no_mangle]
-pub extern "C" fn thread_sleep(ms: libc::int32_t) {
-    std::thread::sleep(Duration::from_millis(ms as u64));
-}
-
-/// `extern void thread_yield();`
-///
 #[no_mangle]
 pub extern "C" fn thread_yield() {
     std::thread::yield_now();
 }
 
-
-/// `extern void window_hide(Display display);`
-///
 #[no_mangle]
-pub extern "C" fn window_hide(display: &GlutinFacade) {
-    match display.get_window() {
-        Some(w) => {
-            w.hide();
-        }
-        None => {
-            panic!("Error retrieving window");
-        }
-    };
+pub extern "C" fn window_hide(display: &Display) {
+    display.hide();
 }
 
-/// `extern void window_show(Display display);`
-///
 #[no_mangle]
-pub extern "C" fn window_show(display: &GlutinFacade) {
-    match display.get_window() {
-        Some(w) => {
-            w.show();
-        }
-        None => {
-            panic!("Error retrieving window");
-        }
-    };
+pub extern "C" fn window_show(display: &Display) {
+    display.show();
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-    use std::thread;
-    use glium::glutin;
-    use glium::backend::glutin_backend::GlutinFacade;
-    use glium::DisplayBuild;
-    use scene::Scene;
-    
-    fn create_test_display() -> GlutinFacade {
-        let display = glutin::WindowBuilder::new()
-            .with_visibility(false)
-            .with_gl_debug_flag(true)
-            .build_glium()
-            .expect("Unable to create test display");
-        return display;
-    }
+    use std::io::Cursor;
+
+    use flate2::read::ZlibDecoder;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use frustum_query::frustum::Frustum;
+    use glam::Vec3;
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+
+    use crate::camera::Camera;
+    use crate::common::calculate_bounding_sphere;
+    use crate::input::EventBuffer;
+    use crate::renderer::fit_directional_shadow_matrix;
+    use crate::scene::Scene;
+    use crate::scenegraph::{CullBvh, SceneGraph};
+    use crate::shader::Shader;
 
     fn load_test_scene() -> Scene {
-        Scene::from_compressed_binary_file(String::from("test.bin.gz")).expect("Unable to load compressed binary file")
+        Scene::from_compressed_binary_file(String::from("test.bin.gz"))
+            .expect("Unable to load compressed binary file")
     }
 
     #[test]
     fn test_scene_not_empty() {
-        let scene: Scene = load_test_scene();
-        assert!(scene.meshes.len() > 0);
-        assert!(scene.materials.len() > 0);
-    }
-    
-    #[test]
-    fn display_creation() {
-        // Opens a window for 100 miliseconds
-        let display = create_test_display();
-        let window = match display.get_window() {
-            Some(w) => {
-                w
-            }
-            None => {
-                panic!("Error retrieving window");
-            }
-        };
-        window.show();
-        thread::sleep(Duration::from_millis(100));
-    }
-    
-	#[cfg(feature = "sqlite")]
-    #[test]
-    fn renderer() {
-    	use dbloader::DBLoader;
-		use camera::Camera;
-		use renderer::Renderer;
-		use shader::Shader;
-        // Opens a window for 100 miliseconds and draws the contents of test.db
-        let display = create_test_display();
-        let window = match display.get_window() {
-            Some(w) => {
-                w
-            }
-            None => {
-                panic!("Error retrieving window");
-            }
-        };
-        window.show();
-        let window_size = window.get_inner_size().expect("Unable to get window size");
-        let screen_width = window_size.0;
-        let screen_height = window_size.1;
-        let mut camera = Camera::new(screen_width as f32, screen_height as f32);
-        camera = camera.move_backward(6.0);        
-        
         let scene = load_test_scene();
-        let renderer = Renderer::new(&display, scene).expect("Unable to create renderer");
-        
-        let shader_dbloader = DBLoader::new("shaders.db").expect("Unable to load shaders database");
-        let shader_name = "default";
-        let shader_program = Shader::from_dbloader(&shader_name, &shader_dbloader, &display).expect("Unable to load shader");
-        
-        renderer.render(&display, &shader_program, &camera).expect("Unable to render frame");
-        
-        thread::sleep(Duration::from_millis(100));
+        assert_eq!(scene.meshes.len(), 4);
+        assert_eq!(scene.materials.len(), 4);
+        assert_eq!(scene.images.len(), 2);
+        assert!(scene.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Plane"));
     }
 
-	#[cfg(feature = "sqlite")]
     #[test]
-    fn test_compressed_binary_scene() {
-    	use dbloader::DBLoader;
-		use camera::Camera;
-		use renderer::Renderer;
-		use shader::Shader;
-        // Opens a window for 100 miliseconds and draws the contents of test.bin
-        let display = create_test_display();
-        let window = match display.get_window() {
-            Some(w) => {
-                w
-            }
-            None => {
-                panic!("Error retrieving window");
-            }
-        };
-        window.show();
-        let window_size = window.get_inner_size().expect("Unable to get window size");
-        let screen_width = window_size.0;
-        let screen_height = window_size.1;
-        let mut camera = Camera::new(screen_width as f32, screen_height as f32);
-        camera = camera.move_backward(6.0);        
-        
+    fn test_scene_binary_and_compressed_roundtrip_headless() {
         let scene = load_test_scene();
-        
-        let binfile_name = String::from("test.bin");
-        match scene.to_compressed_binary_file(binfile_name.clone()) {
-            Ok(_) => (),
-            Err(e) => panic!("Unable to save binary file {}: {:?}", binfile_name.clone(), e),
-        };
-        
-        let scene_binary: Scene =  match Scene::from_compressed_binary_file(binfile_name.clone()) {
-            Ok(s) => s,
-            Err(e) => panic!("Unable to load binary scene from {}: {:?}", binfile_name.clone(), e),
-        };
-        
-        assert!(scene == scene_binary);
-        drop(scene);
-        
-        let renderer: Renderer = Renderer::new(&display, scene_binary).expect("Unable to create renderer");
-        
-        let shader_dbloader = DBLoader::new("shaders.db").expect("Unable to load shader database");
-        let shader_name = "default";
-        let shader_program = Shader::from_dbloader(&shader_name, &shader_dbloader, &display).expect("Unable to load shader");
-        
-        renderer.render(&display, &shader_program, &camera).expect("Unable to render frame");
 
-        thread::sleep(Duration::from_millis(100));
+        let mut raw_buf = Vec::new();
+        scene
+            .encode_to_writer(&mut raw_buf)
+            .expect("binary encode failed");
+        let decoded_raw = Scene::decode_from_reader(&mut Cursor::new(&raw_buf))
+            .expect("binary decode failed");
+        assert_eq!(scene, decoded_raw);
+
+        let mut gz_buf = Vec::new();
+        {
+            let mut encoder = ZlibEncoder::new(&mut gz_buf, Compression::best());
+            scene
+                .encode_to_writer(&mut encoder)
+                .expect("compressed encode failed");
+        }
+        let mut decoder = ZlibDecoder::new(Cursor::new(&gz_buf));
+        let decoded_gz = Scene::decode_from_reader(&mut decoder).expect("compressed decode failed");
+        assert_eq!(scene, decoded_gz);
+    }
+
+    #[test]
+    fn test_camera_fov_and_pitch_clamping() {
+        let cam = Camera::new(600.0, 400.0).move_backward(6.0);
+        // 45-degree vertical FOV => projection[1][1] = 1 / tan(22.5 deg) ≈ 2.4142135
+        let p11 = cam.projection_matrix[1][1];
+        assert!(
+            (p11 - 2.4142135).abs() < 1e-4,
+            "expected 45 deg FOV p11 ~ 2.4142, got {}",
+            p11
+        );
+
+        let up_cam = cam.aim(0.0, 1000.0);
+        assert!(up_cam.pitch <= 1.55 + 1e-6);
+        assert!(up_cam.direction.is_finite());
+
+        let down_cam = cam.aim(0.0, -1000.0);
+        assert!(down_cam.pitch >= -1.55 - 1e-6);
+        assert!(down_cam.direction.is_finite());
+    }
+
+    #[test]
+    fn test_scenegraph_welzl_and_simd_frustum_query() {
+        let scene = load_test_scene();
+        let torus = scene.meshes.iter().find(|m| m.name == "Torus").unwrap();
+        let sphere = calculate_bounding_sphere(&torus.vertices);
+        assert!(sphere.radius > 1.0 && sphere.radius < 2.0);
+
+        let mut graph = SceneGraph::from_scene(&scene);
+        let bounds_before = graph.compute_scene_bounds();
+        assert!(bounds_before.radius > 10.0);
+
+        let torus_node_id = graph.find_node("Torus").expect("Torus node missing");
+        graph.set_local_translation(torus_node_id, Vec3::new(0.0, 5.0, 0.0));
+        graph.refresh_all_transforms();
+        let updated_sphere = graph.world_bounding_sphere(torus_node_id);
+        assert!((updated_sphere.center.y - (torus.center[1] + 5.0)).abs() < 0.1);
+
+        let graph = SceneGraph::from_scene(&scene);
+        let bvh = CullBvh::build(&graph, 2);
+        let camera = Camera::new(600.0, 400.0).move_backward(9.0);
+        let frustum = Frustum::from_modelview_and_projection_2d(
+            &camera.modelview_matrix,
+            &camera.projection_matrix,
+        );
+        let visible = bvh.collect_visible(&graph, &frustum);
+        assert_eq!(visible.len(), 4, "all 4 scene meshes should be visible from z=9");
+    }
+
+    #[test]
+    fn test_directional_shadow_matrix_camera_invariance() {
+        let scene = load_test_scene();
+        let graph = SceneGraph::from_scene(&scene);
+        let bounds = graph.compute_scene_bounds();
+        let light_pos = Vec3::new(10.0, 22.0, 12.0);
+
+        let cam_a = Camera::new(600.0, 400.0).move_backward(8.0);
+        let cam_b = cam_a.aim(120.0, 35.0).move_left(3.0);
+
+        let m_a = fit_directional_shadow_matrix(&cam_a, &bounds, light_pos);
+        let m_b = fit_directional_shadow_matrix(&cam_b, &bounds, light_pos);
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!(
+                    (m_a.col(c)[r] - m_b.col(c)[r]).abs() < 1e-5,
+                    "scene-anchored lightSpaceMatrix changed on camera move"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_input_mouse_right_button_discrimination() {
+        let left_only = EventBuffer::from_events(vec![WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }]);
+        assert!(left_only.mouse_pressed_left());
+        assert!(!left_only.mouse_pressed_right());
+        assert!(!left_only.mouse_released_left());
+        assert!(!left_only.mouse_released_right());
+
+        let right_release = EventBuffer::from_events(vec![WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Right,
+        }]);
+        assert!(right_release.mouse_released_right());
+        assert!(!right_release.mouse_released_left());
+        assert!(!right_release.mouse_pressed_right());
+    }
+
+    #[test]
+    fn test_default_vulkan_spirv_shaders_valid() {
+        let shader = Shader::default_vulkan().expect("default SPIR-V shader failed to load");
+        assert_eq!(shader.vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.fragment_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.shadow_vertex_spv.first().copied(), Some(0x0723_0203));
+    }
+
+    #[test]
+    fn test_load_sdlgl3_wavefront_beach_scene() {
+        let scene = Scene::from_obj_file("models/scene.obj")
+            .expect("Unable to load sdlgl3-wavefront sample scene");
+        assert_eq!(scene.meshes.len(), 28);
+        assert!(scene.images.len() >= 10);
+        assert!(scene.meshes.iter().all(|m| !m.indices.is_empty()));
+        assert!(scene
+            .materials
+            .iter()
+            .any(|m| m.diffuse_texname == "water/top.jpg"));
+        assert!(scene
+            .materials
+            .iter()
+            .any(|m| m.diffuse_texname == "cloth_ball/Striped_cotton_01_diffuse_xtm.png"));
     }
 }

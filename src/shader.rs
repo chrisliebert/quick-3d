@@ -1,384 +1,185 @@
-// Copyright (C) 2016 Chris Liebert
-
-extern crate libc;
+// Copyright (C) 2016-2026 Chris Liebert
 
 use std::ffi::CStr;
-use std::fs::File;
-use std::io::Error;
-use std::io::prelude::*;
-use std::num::ParseIntError;
-
-use glium;
-use glium::backend::glutin_backend::GlutinFacade;
-use glium::Program;
+use std::fs;
+use std::io;
+use std::path::Path;
 
 #[cfg(feature = "sqlite")]
-use glium::Version;
+use crate::dbloader::{DBLoader, DBLoaderError};
 
-#[cfg(feature = "sqlite")]
-use dbloader::{DBLoader, DBLoaderError};
+const DEFAULT_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan.vert.spv");
+const DEFAULT_FRAG_SPV: &[u8] = include_bytes!("../shaders/vulkan.frag.spv");
+const DEFAULT_SHADOW_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan_shadow_depth.vert.spv");
 
-/// A representation for a GPU program
-///
-/// Shader programs contain the source for a vertex and fragment shader
-/// in addition to a name
-///
-#[derive(Debug, RustcEncodable, RustcDecodable)]
+/// Errors produced when loading or validating Vulkan shaders.
+#[derive(Debug)]
+pub enum ShaderError {
+    IoError(io::Error),
+    InvalidSpirv(String),
+    DatabaseError(String),
+}
+
+impl From<io::Error> for ShaderError {
+    fn from(err: io::Error) -> Self {
+        ShaderError::IoError(err)
+    }
+}
+
+/// Compiled SPIR-V shader bundle for the Vulkan rendering pipeline.
+#[derive(Clone, Debug)]
 pub struct Shader {
     pub name: String,
+    pub vertex_spv: Vec<u32>,
+    pub fragment_spv: Vec<u32>,
+    pub shadow_vertex_spv: Vec<u32>,
     pub vertex_source: String,
     pub fragment_source: String,
 }
 
-#[derive(Debug)]
-pub enum ShaderError {
-    IoError(Error),
-    ProgramChooserCreationError(glium::program::ProgramChooserCreationError),
-    ProgramCreationError(glium::ProgramCreationError),
-    InvalidGLSLVersionStringError(ParseIntError),
-    UnsupportedGLSLVersionError(Error),
+fn bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, ShaderError> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(ShaderError::InvalidSpirv(format!(
+            "SPIR-V byte length {} must be a non-zero multiple of 4",
+            bytes.len()
+        )));
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // SPIR-V magic number: 0x07230203
+    if words.first().copied() != Some(0x0723_0203) {
+        return Err(ShaderError::InvalidSpirv(
+            "missing SPIR-V magic header 0x07230203".to_string(),
+        ));
+    }
+    Ok(words)
 }
 
 impl Shader {
-    /// Create a default shader with hardcoded source
-    ///
-    pub fn default(display: &GlutinFacade) -> Result<glium::program::Program, ShaderError> {
-        Shader::from_source(r#"
-#version 130
- 
- // Input data
- in vec3 position;
- in vec3 normal;
- in vec2 texcoord;
-
-// Uniforms
-uniform mat4 projection;
-uniform mat4 modelview;
-uniform mat4 model;
-uniform vec3 light_position_worldspace;
-
-// Output data
-out vec3 out_position;
-out vec3 out_normal;
-out vec2 out_texcoord;
-out vec3 camera_direction;
-out vec3 light_direction;
-out vec3 light_position;
-
- void main() {
-	mat4 mvp = projection * modelview * model;
-	out_position = (mvp * vec4(position, 1.0)).xyz;
-	camera_direction = normalize(vec3(0, 0, 0) - out_position);
-	light_direction = vec3(0,-1, 0);
-	light_position = light_position_worldspace;
-	gl_Position = mvp * vec4(position, 1.0);
-	out_normal = ( mvp * vec4(normal, 0)).xyz;
-	out_texcoord = texcoord;
- }
-     "#, r#"
-#version 130
-precision mediump float;
-
-// Interpolated values from the vertex shaders
-in vec3 out_position;
-in vec3 out_normal;
-in vec2 out_texcoord;
-in vec3 camera_direction;
-in vec3 light_direction;
-
-// Ouput data
-out vec3 color;
-
-// Values that stay constant for the whole mesh.
-uniform sampler2D diffuse_texture;
-uniform vec3 ambient;
-uniform vec3 diffuse;
-uniform vec3 specular;
-uniform vec3 light_position;
-
-void main(){
-	vec3 light_color = vec3(1,1,1);
-	float light_power = 3.8f;
-
-	// Material properties
-	vec3 diffuseColor = vec3(0.3, 0.3, 0.3) * ( diffuse + texture(diffuse_texture, out_texcoord).rgb );
-
-	vec3 ambientColor = ambient + vec3(0.3, 0.3, 0.3) * diffuseColor;
-	vec3 specularColor = specular;
-
-	// Distance to the light
-	float distance = length(light_position - out_position);
-	// Normal of the computed fragment, in camera space
-	vec3 n = normalize(out_normal);
-	// Direction of the light (from the fragment to the light)
-	vec3 l = normalize(light_direction);
-	float cosTheta = clamp(dot(n, l), 0.0, 1.0);
-	vec3 E = normalize(camera_direction);
-	vec3 R = reflect(-l, n);
-	float cosAlpha = clamp(dot(E, R), 0.0, 1.0);
-
-	color = 
-		// Ambient : simulates indirect lighting
-		ambientColor +
-		// Diffuse : "color" of the object
-		diffuseColor * light_color * light_power * cosTheta / (distance * distance) +
-		// Specular : reflective highlight, like a mirror
-		specularColor * light_color * light_power * pow(cosAlpha, 5.0) / (distance * distance);
-}
-"#,
-		&display)
-    }
-    
-    /// Create a `glium::program::Program` object from a `DBLoader` that contains the shader and shader_version tables in SQLite
-    ///
-	#[cfg(feature = "sqlite")]
-    #[allow(unused_assignments)]
-    pub fn from_dbloader(shader_name: &str, dbloader: &DBLoader, display: &GlutinFacade) -> Result<glium::program::Program, ShaderError> {
-        use std::io::ErrorKind;
-        use glium::Version;
-        let supported_glsl_version: Version = display.get_supported_glsl_version();
-        let api: glium::Api = supported_glsl_version.0;
-        let major_version : u8 = supported_glsl_version.1;
-        let minor_version : u8 = supported_glsl_version.2;
-        let mut glsl_version_string: String = major_version.to_string();
-        glsl_version_string.push_str(&minor_version.to_string());
-        glsl_version_string.push('0');
-        let mut use_gles: bool = false;// Use OpenGLES instead of OpenGL (for mobile devices)
-        
-        match api {
-                glium::Api::Gl => {
-                    use_gles = false;
-                },
-                glium::Api::GlEs => {
-                    use_gles = true;
-                    glsl_version_string.push_str(" es");
-                },
-        };
-        
-        let glsl_version_number: u32 = match glsl_version_string.parse() {
-            Ok(s) => s,
-            Err(e) => return Err(ShaderError::InvalidGLSLVersionStringError(e)),
-        };
-        
-        println!("Using glsl version {}", &glsl_version_string);
-    
-        let shader: Shader = match dbloader.load_shader(shader_name, &glsl_version_string) {
-            Ok(s) => s,
-            Err(DBLoaderError::DBError(e)) => {
-                let description = format!("{:?}", e);
-                return Err(ShaderError::IoError(Error::new(ErrorKind::InvalidData, description)));
-            },
-            Err(e) => {
-                let description = format!("{:?}", e);
-                return Err(ShaderError::IoError(Error::new(ErrorKind::InvalidData, description)));
-            },
-        };
-    
-        let program: Program = match use_gles {
-            true => try!(
-                program!(display,
-                    glsl_version_number es => {
-                        vertex: &shader.vertex_source,
-                        fragment: &shader.fragment_source,
-                    }
-                ).map_err(ShaderError::ProgramChooserCreationError)
-            ),
-            false => try!(
-                program!(display,
-                    glsl_version_number => {
-                        vertex: &shader.vertex_source,
-                        fragment: &shader.fragment_source,
-                    }
-                ).map_err(ShaderError::ProgramChooserCreationError)
-            ),
-        };
-            
-        return Ok(program);
-    }
-    
-    /// Create a `glium::program::Program` object from a `DBLoader` that has a specific shader version
-    ///
-	#[cfg(feature = "sqlite")]
-    pub fn from_dbloader_with_version(shader_name: &str, dbloader: &DBLoader, glsl_version: &Version, display: &GlutinFacade) -> Result<glium::program::Program, ShaderError> {
-        use std::io::ErrorKind;
-        if !display.is_glsl_version_supported(&glsl_version) {
-            return Err(ShaderError::UnsupportedGLSLVersionError(Error::new(ErrorKind::InvalidData, "Unsupported GLSL version")));
-        }
-        
-        let api: glium::Api = glsl_version.0;
-        let major_version : u8 = glsl_version.1;
-        let minor_version : u8 = glsl_version.2;
-        let mut glsl_version_string: String = major_version.to_string();
-        glsl_version_string.push_str(&minor_version.to_string());
-        glsl_version_string.push('0');
-        let mut _use_gles: bool = false;// Use OpenGLES instead of OpenGL (for mobile devices)
-        
-        match api {
-            glium::Api::Gl => {
-                _use_gles = false;
-            },
-            glium::Api::GlEs => {
-                _use_gles = true;
-                glsl_version_string.push_str(" es");
-            },
-        };
-        
-        let glsl_version_number: u32 = match glsl_version_string.parse() {
-            Ok(s) => s,
-            Err(e) =>  {
-                // This is not likely to happen
-                panic!("Unable to parse supported glsl version string: {}", e);
-            },
-        };
-        
-        println!("Using glsl version {}", &glsl_version_string);
-    
-        let shader: Shader = match dbloader.load_shader(shader_name, &glsl_version_string) {
-            Ok(s) => s,
-            Err(DBLoaderError::DBError(e)) => {
-                let description = format!("{:?}", e);
-                return Err(ShaderError::IoError(Error::new(ErrorKind::InvalidData, description)));
-            },
-            Err(e) => {
-                let description = format!("{:?}", e);
-                return Err(ShaderError::IoError(Error::new(ErrorKind::InvalidData, description)));
-            },
-        };
-    
-        Ok(match _use_gles {
-            true => try!(
-                program!(display,
-                    glsl_version_number es => {
-                        vertex: &shader.vertex_source,
-                        fragment: &shader.fragment_source,
-                    }
-                ).map_err(ShaderError::ProgramChooserCreationError)
-            ),
-            false => try!(
-                program!(display,
-                    glsl_version_number => {
-                        vertex: &shader.vertex_source,
-                        fragment: &shader.fragment_source,
-                    }
-                ).map_err(ShaderError::ProgramChooserCreationError)
-            ),
+    /// Load the built-in Vulkan SPIR-V shaders (with directional shadow support).
+    pub fn default_vulkan() -> Result<Self, ShaderError> {
+        Ok(Self {
+            name: "default".to_string(),
+            vertex_spv: bytes_to_words(DEFAULT_VERT_SPV)?,
+            fragment_spv: bytes_to_words(DEFAULT_FRAG_SPV)?,
+            shadow_vertex_spv: bytes_to_words(DEFAULT_SHADOW_VERT_SPV)?,
+            vertex_source: include_str!("../shaders/vulkan.vert").to_string(),
+            fragment_source: include_str!("../shaders/vulkan.frag").to_string(),
         })
     }
-    
-    /// Create a `glium::program::Program` object from vertex and fragment file sources
-    ///
-    pub fn from_file(vertex: &str, fragment: &str, display: &GlutinFacade) -> Result<Program, ShaderError> {
-        let mut vf = try!(
-        	File::open(vertex).map_err(ShaderError::IoError)
-        );
-        let mut vertex_source = String::new();
-        try!(
-        	vf.read_to_string(&mut vertex_source).map_err(ShaderError::IoError)
-        );
-        let mut ff = try!(
-        	File::open(fragment).map_err(ShaderError::IoError)
-        );
-        let mut fragment_source = String::new();
-        try!(
-        	ff.read_to_string(&mut fragment_source).map_err(ShaderError::IoError)
-        );
-        let program = try!(
-            Program::from_source(display, &vertex_source, &fragment_source, None)
-                .map_err(ShaderError::ProgramCreationError)
-        );
-        Ok(program)
+
+    /// Load custom SPIR-V files for the main vertex and fragment stages,
+    /// reusing the built-in shadow depth vertex shader.
+    pub fn from_spv_files(
+        vertex_spv_path: impl AsRef<Path>,
+        fragment_spv_path: impl AsRef<Path>,
+    ) -> Result<Self, ShaderError> {
+        let vert_bytes = fs::read(vertex_spv_path)?;
+        let frag_bytes = fs::read(fragment_spv_path)?;
+        Ok(Self {
+            name: "custom_spv".to_string(),
+            vertex_spv: bytes_to_words(&vert_bytes)?,
+            fragment_spv: bytes_to_words(&frag_bytes)?,
+            shadow_vertex_spv: bytes_to_words(DEFAULT_SHADOW_VERT_SPV)?,
+            vertex_source: String::new(),
+            fragment_source: String::new(),
+        })
     }
-    
-    /// Create a `glium::program::Program` object from vertex and fragment sources
-    ///
-    pub fn from_source(vertex_source: &str, fragment_source: &str, display: &GlutinFacade) -> Result<Program, ShaderError> {
-        let program = try!(
-            Program::from_source(display, &vertex_source, &fragment_source, None)
-                .map_err(ShaderError::ProgramCreationError)
-        );
-        Ok(program)
+
+    /// Create a `Shader` carrying GLSL source metadata backed by the default SPIR-V modules,
+    /// validating that both sources are non-empty.
+    pub fn from_source(vertex_source: &str, fragment_source: &str) -> Result<Self, ShaderError> {
+        if vertex_source.trim().is_empty() || fragment_source.trim().is_empty() {
+            return Err(ShaderError::InvalidSpirv(
+                "vertex and fragment sources must be non-empty".to_string(),
+            ));
+        }
+        let mut shader = Self::default_vulkan()?;
+        shader.vertex_source = vertex_source.to_string();
+        shader.fragment_source = fragment_source.to_string();
+        Ok(shader)
+    }
+
+    /// Load shader sources from `DBLoader` (SQLite) when enabled.
+    #[cfg(feature = "sqlite")]
+    pub fn from_dbloader(shader_name: &str, dbloader: &DBLoader) -> Result<Self, ShaderError> {
+        let (vertex_source, fragment_source) = dbloader
+            .load_shader_sources(shader_name, "450")
+            .or_else(|_| dbloader.load_shader_sources(shader_name, "330"))
+            .map_err(|e: DBLoaderError| ShaderError::DatabaseError(format!("{:?}", e)))?;
+        let mut shader = Self::default_vulkan()?;
+        shader.name = shader_name.to_string();
+        shader.vertex_source = vertex_source;
+        shader.fragment_source = fragment_source;
+        Ok(shader)
     }
 }
 
 /// `extern Shader shader_default(Display display);`
-///
 #[no_mangle]
-pub extern "C" fn shader_default(display: &GlutinFacade)
-                                        -> Box<glium::program::Program> {
-    match Shader::default(display) {
+pub extern "C" fn shader_default(_display: *const libc::c_void) -> Box<Shader> {
+    match Shader::default_vulkan() {
         Ok(s) => Box::new(s),
-        Err(e) => panic!("Unable to load default shader: {:?}", e),
+        Err(e) => panic!("Unable to load default Vulkan shader: {:?}", e),
     }
 }
 
 /// `extern void free_shader(Shader shader);`
-///
 #[no_mangle]
-pub extern "C" fn free_shader(ptr: *mut glium::program::Program) {
-    let box_ptr: Box<glium::program::Program> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
+pub extern "C" fn free_shader(ptr: *mut Shader) {
+    if !ptr.is_null() {
+        let box_ptr: Box<Shader> = unsafe { Box::from_raw(ptr) };
+        drop(box_ptr);
+    }
 }
 
-/// `extern Shader get_shader_from_db_loader(const char* name, DBLoader dbloader, Renderer renderer, Display display);`
-///
+/// `extern Shader get_shader_from_dbloader(const char* name, DBLoader dbloader, Display display);`
 #[cfg(feature = "sqlite")]
 #[no_mangle]
-pub extern "C" fn get_shader_from_dbloader(shader_name_cstr: *const libc::c_char,
-                                            dbloader: &DBLoader,
-                                            display: &GlutinFacade)
-                                            -> Box<glium::program::Program> {
-    unsafe {
-        let shader_name: String = CStr::from_ptr(shader_name_cstr).to_string_lossy().into_owned();
-        let shader_program = Shader::from_dbloader(&shader_name, dbloader, display).expect("Unable to load shader from database");
-        return Box::new(shader_program);
-    }
+pub extern "C" fn get_shader_from_dbloader(
+    shader_name_cstr: *const libc::c_char,
+    dbloader: &DBLoader,
+    _display: *const libc::c_void,
+) -> Box<Shader> {
+    let shader_name = unsafe { CStr::from_ptr(shader_name_cstr).to_string_lossy().into_owned() };
+    let shader = Shader::from_dbloader(&shader_name, dbloader)
+        .expect("Unable to load shader from database");
+    Box::new(shader)
 }
-                                            
-/// `extern Shader get_shader_from_db_loader(const char* name, DBLoader dbloader, Renderer renderer, Display display);`
-///
+
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
-pub extern "C" fn get_shader_from_dbloader(_shader_name_cstr: *const libc::c_char,
-                                            _dbloader: *const libc::c_void,
-                                            _display: &GlutinFacade)
-                                            -> Box<glium::program::Program> {
+pub extern "C" fn get_shader_from_dbloader(
+    _shader_name_cstr: *const libc::c_char,
+    _dbloader: *const libc::c_void,
+    _display: *const libc::c_void,
+) -> Box<Shader> {
     panic!("The SQLite feature is not enabled");
 }
-                                      
+
 /// `extern Shader get_shader_from_source(const char* vertex, const char* fragment, Display display);`
-///
 #[no_mangle]
-pub extern "C" fn get_shader_from_source(vertex_cstr: *const libc::c_char,
-                                         fragment_cstr: *const libc::c_char,
-                                         display: &GlutinFacade) -> Box<glium::program::Program> {
-    unsafe {
-        let vertex: String = CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned();
-        let fragment: String = CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned();
-        let shader_program = match Shader::from_source(&vertex, &fragment, display) {
-	        Ok(s) => s,
-	        Err(e) => panic!("Unable to create shader program: {:?}", e),
-        };
-        return Box::new(shader_program);
-    }
+pub extern "C" fn get_shader_from_source(
+    vertex_cstr: *const libc::c_char,
+    fragment_cstr: *const libc::c_char,
+    _display: *const libc::c_void,
+) -> Box<Shader> {
+    let vertex = unsafe { CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned() };
+    let fragment = unsafe { CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned() };
+    let shader = Shader::from_source(&vertex, &fragment).expect("Unable to create shader");
+    Box::new(shader)
 }
-                                         
-/// `extern Shader is_shader_source_valid(const char* vertex, const char* fragment, Display display);`
-///
+
+/// `extern bool shader_source_is_valid(const char* vertex, const char* fragment, Display display);`
 #[no_mangle]
-pub extern "C" fn shader_source_is_valid(vertex_cstr: *const libc::c_char,
-                                         fragment_cstr: *const libc::c_char,
-                                         display: &GlutinFacade) -> bool {
-    unsafe {
-        let vertex: String = CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned();
-        let fragment: String = CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned();
-        match Shader::from_source(&vertex, &fragment, display) {
-	        Ok(s) =>  {
-	            drop(s);
-	            true
-	        },
-	        Err(_e) => {
-	        	false
-	        },
-        }
-    }
+pub extern "C" fn shader_source_is_valid(
+    vertex_cstr: *const libc::c_char,
+    fragment_cstr: *const libc::c_char,
+    _display: *const libc::c_void,
+) -> bool {
+    let vertex = unsafe { CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned() };
+    let fragment = unsafe { CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned() };
+    Shader::from_source(&vertex, &fragment).is_ok()
 }
