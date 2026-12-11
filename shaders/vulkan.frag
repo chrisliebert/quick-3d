@@ -19,6 +19,9 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
+    vec4 normalCol0;
+    vec4 normalCol1;
+    vec4 normalCol2;
     vec4 materialDiffuse;
 } pcs;
 
@@ -65,7 +68,12 @@ float shadowCalculation(vec4 fragLightSpacePos, vec3 normal, vec3 lightDir) {
 }
 
 void main() {
-    vec4 texColor = texture(diffuseTex, fragTexCoord);
+    vec3 matColor = pcs.materialDiffuse.rgb;
+    float hasCustomTexture = pcs.materialDiffuse.a;
+    vec4 texColor = (hasCustomTexture > 0.5)
+        ? texture(diffuseTex, fragTexCoord)
+        : vec4(1.0);
+
     vec3 n = normalize(fragNormal);
     vec3 l = normalize(ubo.lightPos.xyz);
 
@@ -74,11 +82,9 @@ void main() {
     float shadow = shadowCalculation(fragPosLightSpace, n, l);
     float lighting = ambient + (1.0 - shadow) * diffuse * 0.85;
 
-    vec3 matColor = pcs.materialDiffuse.rgb;
-    float hasCustomTexture = pcs.materialDiffuse.a;
     vec3 baseColor = (hasCustomTexture > 0.5)
         ? texColor.rgb
-        : texColor.rgb * matColor;
+        : matColor;
     if (dot(baseColor, baseColor) < 1e-6) {
         baseColor = vec3(0.75, 0.75, 0.75);
     }

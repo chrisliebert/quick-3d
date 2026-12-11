@@ -3,3 +3,4 @@ models/
 textures/
 cache/
 artifacts/
+.agents/skills/interactive-testing/scripts/__pycache__/

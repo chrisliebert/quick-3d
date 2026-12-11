@@ -11,6 +11,9 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
+    vec4 normalCol0;
+    vec4 normalCol1;
+    vec4 normalCol2;
     vec4 materialDiffuse;
 } pcs;
 

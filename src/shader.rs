@@ -11,6 +11,8 @@ use crate::dbloader::{DBLoader, DBLoaderError};
 const DEFAULT_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan.vert.spv");
 const DEFAULT_FRAG_SPV: &[u8] = include_bytes!("../shaders/vulkan.frag.spv");
 const DEFAULT_SHADOW_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan_shadow_depth.vert.spv");
+const DEFAULT_SKYBOX_VERT_SPV: &[u8] = include_bytes!("../shaders/skybox.vert.spv");
+const DEFAULT_SKYBOX_FRAG_SPV: &[u8] = include_bytes!("../shaders/skybox.frag.spv");
 
 /// Errors produced when loading or validating Vulkan shaders.
 #[derive(Debug)]
@@ -33,6 +35,8 @@ pub struct Shader {
     pub vertex_spv: Vec<u32>,
     pub fragment_spv: Vec<u32>,
     pub shadow_vertex_spv: Vec<u32>,
+    pub skybox_vertex_spv: Vec<u32>,
+    pub skybox_fragment_spv: Vec<u32>,
     pub vertex_source: String,
     pub fragment_source: String,
 }
@@ -58,20 +62,22 @@ fn bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, ShaderError> {
 }
 
 impl Shader {
-    /// Load the built-in Vulkan SPIR-V shaders (with directional shadow support).
+    /// Load the built-in Vulkan SPIR-V shaders (with directional shadow and skybox support).
     pub fn default_vulkan() -> Result<Self, ShaderError> {
         Ok(Self {
             name: "default".to_string(),
             vertex_spv: bytes_to_words(DEFAULT_VERT_SPV)?,
             fragment_spv: bytes_to_words(DEFAULT_FRAG_SPV)?,
             shadow_vertex_spv: bytes_to_words(DEFAULT_SHADOW_VERT_SPV)?,
+            skybox_vertex_spv: bytes_to_words(DEFAULT_SKYBOX_VERT_SPV)?,
+            skybox_fragment_spv: bytes_to_words(DEFAULT_SKYBOX_FRAG_SPV)?,
             vertex_source: include_str!("../shaders/vulkan.vert").to_string(),
             fragment_source: include_str!("../shaders/vulkan.frag").to_string(),
         })
     }
 
     /// Load custom SPIR-V files for the main vertex and fragment stages,
-    /// reusing the built-in shadow depth vertex shader.
+    /// reusing the built-in shadow depth and skybox shaders.
     pub fn from_spv_files(
         vertex_spv_path: impl AsRef<Path>,
         fragment_spv_path: impl AsRef<Path>,
@@ -83,6 +89,8 @@ impl Shader {
             vertex_spv: bytes_to_words(&vert_bytes)?,
             fragment_spv: bytes_to_words(&frag_bytes)?,
             shadow_vertex_spv: bytes_to_words(DEFAULT_SHADOW_VERT_SPV)?,
+            skybox_vertex_spv: bytes_to_words(DEFAULT_SKYBOX_VERT_SPV)?,
+            skybox_fragment_spv: bytes_to_words(DEFAULT_SKYBOX_FRAG_SPV)?,
             vertex_source: String::new(),
             fragment_source: String::new(),
         })

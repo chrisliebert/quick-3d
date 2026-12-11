@@ -18,6 +18,9 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
+    vec4 normalCol0;
+    vec4 normalCol1;
+    vec4 normalCol2;
     vec4 materialDiffuse;
 } pcs;
 
@@ -34,7 +37,8 @@ void main() {
 
     gl_Position = clip * ubo.projection * viewPos;
     fragTexCoord = vec2(inTexCoord.x, 1.0 - inTexCoord.y);
-    fragNormal = mat3(transpose(inverse(pcs.model))) * inNormal;
+    mat3 normalMat = mat3(pcs.normalCol0.xyz, pcs.normalCol1.xyz, pcs.normalCol2.xyz);
+    fragNormal = normalMat * inNormal;
     fragWorldPos = worldPos.xyz;
     fragPosLightSpace = ubo.lightSpaceMatrix * worldPos;
 }

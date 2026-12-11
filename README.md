@@ -1,101 +1,126 @@
-Copyright(C) 2016 Chris Liebert
+# quick-3d
 
-[![Build Status](https://travis-ci.org/chrisliebert/quick-3d.svg?branch=master)](https://travis-ci.org/chrisliebert/quick-3d) 
-[![wercker status](https://app.wercker.com/status/57dce6bad65185424701112d1613acb3/m/master "wercker status")](https://app.wercker.com/project/byKey/57dce6bad65185424701112d1613acb3)
-===================
-The goal of Quick3D is to replace the need for C++ in hardware-accelerated 3D graphics-based applications by using the Rust programming language. The main motivation for Rust is it's extensive type checking and ownership/borrowing system for managing memory. By using SWIG, the Simplified Wrapper Interface Generator, a large portion of the Quick3D programming interface is accessible from other programming languages such as C, LUA, Java, Python, JavaScript and Perl. The Glium API is a safe interface for OpenGL, the Open Graphics Library which is the open source library responsible for low-level communication with the GPU. By using Glium instead of OpenGL directly, Quick3D is able to take advantage of some of the built-in error-checking functionality  of Glium.
+Copyright (C) 2016–2026 Chris Liebert
 
-| Feature     | Status | Description   |
-| :------- | :----: | :---- |
-| Load 3D objects from binary files. | SQLite databases are supported as feature (disabled by default) and used as an intermediate representation | Graphics data is loaded from processed sources (obj2db is a tool that can be used to generate databases from wavefront .obj files. Once a scene is loaded it can be serialized to a binary file with optional compression.) |
-| Update and Render Geometry | Supported |  *Currently the ability to update OpenGL uniforms is only available in Rust |
-| Diffuse Texture Maps | Supported | Diffuse texture maps are loaded from image blobs stored in SQLite or serialized binaries |
-| Multiple Hardware Profiles | Supported | Multiple GLSL hardware profiles to support different shader versions on multiple platforms. Different versions of the shader programs are stored in the SQLite database.|
-| LUA Scripting | Supported | Scripting integration, an API is exposed to C and SWIG. There is an LUA Example that demonstrates a console with dynamic instrumentation to enable rapid prototyping in addition to examples for C, Java and Python. |
-| Tests | *In-Progress | Unit test, benchmark and integration tests |
-| Optimizations | Planned | Utilize uniform buffer objects on systems that support them.|
-| Example usage | Included | A basic example of how to use quick-3d in Rust, LUA and C|
-| Example for Android | *Nice to have | A basic example for android |
+A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan 1.2** (`ash 0.38`), `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
 
+![Beach Scene Overview with Vulkan Skybox](docs/screenshots/beach_overview.png)
+*Default coastal diorama rendered with Vulkan MSAA, directional Poisson PCF shadows, SIMD BVH frustum culling, and the built-in procedural atmospheric skybox.*
 
-Often applications will need to access large amounts of information that is subject to change. This issue is often addressed by leveraging existing database systems that have been optimized and tested extensively. SQLite is a lightwieght database system that will store arbirary amounts of data in a single file for convenience. Rusqlite is a Rust API that is used to read SQLite databases that can be produced from Wavefront .obj files using a C++ tool called obj2db which is included and built automatically as of v0.1.4.
+---
 
-With Quick3D, it is possible to leverage GPU technology in a way that is likely to run on a wide range of devices while maintaining code readability. There is considerable room for optimization in the Quick3D library and future versions have the potential to improve performance of applications written using version 0.1.
+## Screenshots
 
-Quick3D includes an example LUA script that demonstrates dynamic instrumentation by providing a console which allows the programmer to write scripts and issue commands while the application is running. The camera can also be rotated in the direction that the mouse is dragged. The camera can be moved forward, backward, left and right by using the arrow keys or W/A/S/D on the keyboard. In addition to the LUA example, there is a more secure example written in Rust that is similar but lacking the ability to execute commands.
+| Beach Scene — Shadows & Materials | Bundled `test.bin.gz` Scene |
+| :---: | :---: |
+| ![Beach Scene Close-up with Directional Shadows](docs/screenshots/beach_shadows.png) | ![Bundled Test Scene with Skybox](docs/screenshots/test_scene.png) |
+| *16-sample Poisson PCF directional shadows and PBR BaseColor textures* | *`test.bin.gz` (`Suzanne`, `Torus`, `Cube.001`, `Plane`) with skybox & shadows* |
 
+---
 
-Make sure the following dependencies are installed, most Linux distributions already include these libraries with a package manager.
+## Features
 
+| Feature | Status | Details |
+| :--- | :---: | :--- |
+| **Vulkan 1.2 Renderer (`ash 0.38`)** | Supported | Indexed vertex/index buffers, triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), and `FrameUniforms` UBO (`set 0, binding 2`). |
+| **Skyboxes (Procedural & Cubemap)** | Supported | Built-in procedural Rayleigh/Mie daytime sky & smooth domain-warped cumulus clouds aligned with the sun direction, plus automatic cubemap loading from `textures/skybox/` or runtime upload via `Renderer::set_skybox_cubemap_faces`. |
+| **Directional Shadow Mapping** | Supported | Dedicated `D32_SFLOAT` (`2048×2048`) shadow depth pass with scene-anchored orthographic matrix and 16-sample Poisson disk PCF filtering. |
+| **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
+| **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
+| **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
+| **Language Wrappers (`ffi/`)** | Legacy / In-Progress | Historical SWIG/C/Lua/Python/Java/C# wrapper scaffolding under `ffi/` (see `docs/backlog.md` for API modernization status). |
 
-| Dependency | Website |
-|:-----------|:--------|
-| A C compiler such as GCC or Clang and the `make` tool | https://gcc.gnu.org/ |
-| The Rust compiler (1.8 or greater) | https://www.rust-lang.org |
-| LUA version 5.1 or greater with the developer libraries (LuaJIT 2.0 or greater is also supported) | https://www.lua.org/ or http://luajit.org/ |
-| SWIG the Simplified Wrapper Interface Generator | http://www.swig.org/ |
-| CMake 3.0 or greater | https://cmake.org/download/ |
-| SQLite Browser (Optional, this is a useful tool for reading and writing SQLite databases) | http://sqlitebrowser.org/ |
+---
 
-**Note for Windows Users**
+## Prerequisites & Build
 
-Quick3D can be built for Windows using the MSVC ABI.
+### Requirements
 
-**Building the Rust Library**
+* **Rust toolchain** (Edition 2021 — tested on modern `cargo` / `rustc`)
+* **Vulkan runtime / GPU driver** (Vulkan 1.2 capable GPU or software ICD for running examples)
+* **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
+* **CMake + C/C++ compiler + SQLite3** *(optional — only required when enabling `--features sqlite`)*
 
-`cargo build`
+### Building and Running Tests
 
-**Linking with SQLite**
-`cargo build --features sqlite`
+```bash
+# Check library and example target
+cargo check --examples
 
-When the sqlite feature is enabled, some additional functionality is included which is required to import data from .obj files.
-Note: To build the sqlite features with the MSVC ABI, it is important to download the SQLite source from https://sqlite.org/ and create a blank C++ empty project in MSVC, add sqlite3.c and sqlite3.h, rename the project 'sqlite3', open properties and change Configuration Type from Application (.exe) to Static library (.lib) for all configurations.
-Make sure pkg-config.exe is in PATH (it can be download from https://sourceforge.net/projects/pkgconfiglite/), and the PKG_CONFIG_PATH is set to a directory containing the following file, sqlite3.pc:
+# Run headless unit test suite (no window required)
+cargo test
 ```
-Name: sqlite3
-Description: Portable database
-Version: 3
-Libs: -LC:/dev/sqlite-amalgamation-3150200 -lsqlite3
-Cflags: -IC:/dev/sqlite-amalgamation-3150200
+
+*(If building with the optional SQLite feature: `cargo check --features sqlite`.)*
+
+---
+
+## Running the Example
+
+The bundled Rust example (`examples/basic.rs`) loads `models/scene.obj` by default (or a scene path passed via CLI):
+
+```bash
+# Default beach scene (loads models/scene.obj and caches to cache/scene.obj.q3d2.bin)
+cargo run --example example
+
+# Bundled compressed binary test scene (no external models/ folder required)
+cargo run --example example test.bin.gz
+
+# Uncompressed binary or Q3D2 scene
+cargo run --example example path/to/scene.bin
+
+# SQLite database scene (requires --features sqlite)
+cargo run --features sqlite --example example path/to/scene.db
 ```
-In this example, "C:\dev\sqlite-amalgamation-3150200" points to the path of the extracted archive containing the SQLite3 source code. 
-It may also be nessisary to place copy of sqlite3.lib in the dependencies folder and set SQLITE3_LIB_DIR prior to building with cargo.
 
-**Running the Rust Example**
+### Interactive Controls
 
-`cargo run --example example`
-or
-`cargo run --example example test.bin.gz`
-or
-`cargo run --features sqlite --example example test.db`
+* **`W` / `A` / `S` / `D`** or **Arrow Keys**: Move camera forward, left, backward, right
+* **`Shift`**: Sprint (2.5× camera movement speed)
+* **Left Mouse Drag**: Look around (`Camera::aim`, pitch clamped to `[-1.55, 1.55]` radians)
+* **`I` / `J` / `K` / `L`**: Translate the `Torus` mesh (in scenes containing `Torus`, such as `test.bin.gz`)
+* **`Esc`**: Exit
 
-**Building the LUA Library**
+### Custom Cubemap Skybox
 
-The LUA wrapper for Quick3D will try to build the debug shared library automatically if no library is present, making the following step optional:
-`cargo build` from the `ffi/Lua` directory.
-This should produce quick3dwrapper.so on a Unix system and quick3dwrapper.dll on Windows.
+By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag`). To supply a custom cubemap instead:
 
+1. Place six square `.png` or `.jpg` face textures inside `textures/skybox/` using one of the supported naming conventions:
+   * `px`, `nx`, `py`, `ny`, `pz`, `nz`
+   * `right`, `left`, `top`, `bottom`, `front`, `back`
+   * `posx`, `negx`, `posy`, `negy`, `posz`, `negz`
+2. Or upload faces programmatically in Rust via `Renderer::set_skybox_cubemap_faces(&[&px, &nx, &py, &ny, &pz, &nz], size)` (and toggle with `Renderer::set_skybox_enabled` / `Renderer::use_procedural_skybox`).
 
-**Running the LUA Example**
-`cd ffi/Lua`
+If modifying GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
 
-`lua example.lua` or `luajit example.lua`
+```bash
+glslc shaders/vulkan.vert -o shaders/vulkan.vert.spv
+glslc shaders/vulkan.frag -o shaders/vulkan.frag.spv
+glslc shaders/vulkan_shadow_depth.vert -o shaders/vulkan_shadow_depth.vert.spv
+glslc shaders/skybox.vert -o shaders/skybox.vert.spv
+glslc shaders/skybox.frag -o shaders/skybox.frag.spv
+```
 
-Once example.lua is running, code can be entered directly into the console including functions, statements and expressions. For example you can type `f = function() print("Hello World") end` and now f will be available in the console as `f()`. If you enter `5+5`, the result will be evaluated and printed. It is also possible to create new variables or access global variables, for example `x = screen_width / screen_height` would store the result of the quotient of global script variables screen_width and screen_height in a new variable x.
+---
 
-After the Quick3D Rust source is updated, the Lua example can be run with the `clean` argument which will rebuild the Rust library without rebuilding the dependencies:
-`lua example.lua clean`
+## Example Data & Asset Sources
 
-As of Lua example v0.1.3, to build the optimized release version of the shared libraries, run with:
-`lua example.lua clean release`
+All example models, textures, shaders, and bundled third-party data in this repository come from the following sources:
 
+| Asset / File(s) | Description | Source & Attribution |
+| :--- | :--- | :--- |
+| `models/scene.obj`, `models/scene.mtl`, `textures/{bar,cloth_ball,water}/` | Coastal beach house diorama (`28` sub-meshes, `bar`, `ground`, `tree`, `pier`, `water`, `boat_back`, `boat_waves`, `umbrella`, `towel1`, `towel2`, `chair1`, `chair2`, `football`, `ball` + PBR/diffuse textures) | Adapted from [`chrisliebert/sdlgl3-wavefront`](https://github.com/chrisliebert/sdlgl3-wavefront); exported from `scene.blend` using **Blender 5.2.0 LTS** ([blender.org](https://www.blender.org/)). Model credit per `sdlgl3-wavefront`: **"Holiday Beach Cartoon Scene"** (also listed as *"Beach Scene Cartoon Style"* / *"Beach House"*) — [CGTrader](https://www.cgtrader.com/3d-models/architectural/engineering/beach-house-9bcb27c9-5c45-41e1-963e-f7ab77eae1ea), [Open3DModel](https://open3dmodel.com/3d-models/collections/19-restaurant-most-popular-2022). *(Note: the source `scene.blend` also references [`san_giuseppe_bridge_4k.hdr`](https://polyhaven.com/a/san_giuseppe_bridge) by Greg Zaal & Rico Cilliers on Poly Haven, CC0, which is not bundled in `textures/`.)* |
+| `test.bin.gz`, `ffi/Lua/models/test.obj`, `ffi/Lua/models/test.mtl` | Legacy test scene (`Plane`, `Cube.001`, `Suzanne`, `Torus` with 4 materials) | Created by Chris Liebert in **Blender v2.76** (`test.blend`, [blender.org](https://www.blender.org/)), incorporating Blender's built-in **Suzanne** monkey mesh and primitive meshes. |
+| `ffi/Lua/textures/debug.png`, `ffi/Lua/textures/DEFAULT_BLANK_TEXTURE.png` | `128×128` grayscale checkerboard debug texture and `8×8` white placeholder texture | Created by Chris Liebert for `quick-3d` (`test.bin.gz` / `ffi/Lua` example assets). |
+| `shaders.db` | Legacy SQLite GLSL shader table (`110`–`450`, `300 es`) | Authored by Chris Liebert (`Copyright (C) 2016 Chris Liebert` in `shaders.db` `info` table). |
+| `shaders/skybox.vert`, `shaders/skybox.frag` | Procedural daytime atmospheric skybox & cloud shader | Authored for `quick-3d` using continuous domain-warped wave FBM and 2-tap directional sun cloud shading (no lattice cells or external textures required). |
+| `dependencies/tinyobjloader/` | Bundled C++ Wavefront OBJ parser (used by `--features sqlite` / FFI C++ helpers) | Syoyo Fujita and contributors — MIT License (`dependencies/tinyobjloader/tiny_obj_loader.h`). |
+| `dependencies/obj2sqlite/glm/` | Bundled C++ OpenGL Mathematics headers (used by `--features sqlite` / `obj2sqlite`) | G-Truc Creation ([glm.g-truc.net](https://glm.g-truc.net/)) — MIT License (`dependencies/obj2sqlite/glm/glm.hpp`). |
 
-**A Note about Shared Libraries**
+> **Note:** `models/`, `textures/`, `cache/`, and `artifacts/` are listed in `.gitignore`. When cloning fresh without local `models/scene.obj`, use `cargo run --example example test.bin.gz` or copy the beach assets from `../sdlgl3-wavefront`.
 
-If you are using Unix, it is likely that your operating system does not know where to find the shared libraries.
-This can be resolved by updating the LD_LIBRARY_PATH environment variable: `export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:.` The operating system will now search the current directory when attempting to load shared libraries. After building the debug library with `cargo build` it is recommended that you create a symlink to target/debug/libquick3d.so, i.e `ln -s target/debug/libquick3d.so .` The Quick3D Lua example will automatically attempt to relaunch with the updated LD_LIBRARY_PATH as of v0.1.2.
-On Windows, quick3d.dll is copied to the current directory if it is not found when running Quick3D from LUA which is already configured to be in the search path for shared libraries.
+---
 
-  **License:**
-  
-  This program and it's source are available under the "MIT License" please see LICENSE
+## License
+
+This software is available under the **MIT License** — see [LICENSE](LICENSE).

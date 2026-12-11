@@ -32,6 +32,10 @@ def sprints_dir() -> Path:
     return planning_dir() / "sprints"
 
 
+def sprint_path(sprint_id: str) -> Path:
+    return sprints_dir() / f"sprint-{sprint_id.strip().lower()}.md"
+
+
 def state_dir() -> Path:
     """Mutable coordination state (locks, reservations, event log)."""
     return planning_dir() / ".backlog"

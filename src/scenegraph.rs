@@ -255,6 +255,13 @@ impl SceneGraph {
     }
 }
 
+/// Reusable scratch buffers for zero-allocation per-frame BVH frustum culling.
+#[derive(Default, Debug)]
+pub struct CullScratch {
+    stack: Vec<usize>,
+    results: Vec<bool>,
+}
+
 /// BVH node for hierarchical bounding-sphere culling (ported from `sdlgl3-wavefront`).
 #[derive(Clone, Debug)]
 pub struct CullNode {
@@ -264,12 +271,14 @@ pub struct CullNode {
     pub right_child: Option<usize>,
     pub first_leaf: usize,
     pub leaf_count: usize,
+    leaf_query_index: Option<usize>,
 }
 
-/// Spatial BVH + SoA SIMD frustum query cache over mesh instances.
+/// Spatial BVH + pre-built SoA SIMD frustum query cache over mesh instances.
 pub struct CullBvh {
     cull_nodes: Vec<CullNode>,
     leaf_mesh_indices: Vec<usize>,
+    leaf_queries: Vec<FrustumQuery>,
     leaf_size: usize,
 }
 
@@ -278,6 +287,7 @@ impl CullBvh {
         let mut bvh = Self {
             cull_nodes: Vec::new(),
             leaf_mesh_indices: Vec::new(),
+            leaf_queries: Vec::new(),
             leaf_size: leaf_size.max(1),
         };
 
@@ -292,6 +302,7 @@ impl CullBvh {
             .collect();
 
         if !items.is_empty() {
+            bvh.leaf_mesh_indices.reserve(items.len());
             let len = items.len();
             bvh.build_node(&mut items, 0, len);
         }
@@ -332,14 +343,25 @@ impl CullBvh {
             right_child: None,
             first_leaf: 0,
             leaf_count: count,
+            leaf_query_index: None,
         });
 
         if count <= self.leaf_size {
             let first_leaf = self.leaf_mesh_indices.len();
-            for &(mesh_idx, _) in &items[start..end] {
+            let mut objects = Vec::with_capacity(count);
+            for &(mesh_idx, sphere) in &items[start..end] {
                 self.leaf_mesh_indices.push(mesh_idx);
+                objects.push(FrustumQueryObject {
+                    x: sphere.center.x,
+                    y: sphere.center.y,
+                    z: sphere.center.z,
+                    r: sphere.radius,
+                });
             }
+            let query_idx = self.leaf_queries.len();
+            self.leaf_queries.push(FrustumQuery::new(objects));
             self.cull_nodes[node_idx].first_leaf = first_leaf;
+            self.cull_nodes[node_idx].leaf_query_index = Some(query_idx);
             return node_idx;
         }
 
@@ -375,16 +397,29 @@ impl CullBvh {
     }
 
     /// Traverse the BVH and filter candidate leaves using `frustum_query 0.1.4` SoA SIMD (`execute_simd`).
-    pub fn collect_visible(&self, graph: &SceneGraph, frustum: &Frustum) -> Vec<usize> {
+    pub fn collect_visible(&self, _graph: &SceneGraph, frustum: &Frustum) -> Vec<usize> {
+        let mut scratch = CullScratch::default();
+        let mut visible = Vec::new();
+        self.collect_visible_into(frustum, &mut scratch, &mut visible);
+        visible
+    }
+
+    /// Zero-allocation BVH traversal and SIMD frustum culling reusing caller-owned `scratch` and `out_visible`.
+    pub fn collect_visible_into(
+        &self,
+        frustum: &Frustum,
+        scratch: &mut CullScratch,
+        out_visible: &mut Vec<usize>,
+    ) {
+        out_visible.clear();
         if self.cull_nodes.is_empty() {
-            return Vec::new();
+            return;
         }
 
-        let mut candidate_meshes = Vec::new();
-        let mut stack = Vec::with_capacity(self.cull_nodes.len());
-        stack.push(0usize);
+        scratch.stack.clear();
+        scratch.stack.push(0usize);
 
-        while let Some(idx) = stack.pop() {
+        while let Some(idx) = scratch.stack.pop() {
             let node = &self.cull_nodes[idx];
             if !frustum.sphere_intersecting(
                 &node.center.x,
@@ -395,44 +430,23 @@ impl CullBvh {
                 continue;
             }
 
-            if node.left_child.is_none() && node.right_child.is_none() {
-                let slice = &self.leaf_mesh_indices[node.first_leaf..node.first_leaf + node.leaf_count];
-                candidate_meshes.extend_from_slice(slice);
+            if let Some(q_idx) = node.leaf_query_index {
+                let query = &self.leaf_queries[q_idx];
+                scratch.results.resize(query.len(), false);
+                query.execute_simd(frustum, &mut scratch.results);
+                for (offset, &vis) in scratch.results.iter().enumerate() {
+                    if vis {
+                        out_visible.push(self.leaf_mesh_indices[node.first_leaf + offset]);
+                    }
+                }
             } else {
                 if let Some(l) = node.left_child {
-                    stack.push(l);
+                    scratch.stack.push(l);
                 }
                 if let Some(r) = node.right_child {
-                    stack.push(r);
+                    scratch.stack.push(r);
                 }
             }
         }
-
-        if candidate_meshes.is_empty() {
-            return Vec::new();
-        }
-
-        let mut objects = Vec::with_capacity(candidate_meshes.len());
-        for &mesh_idx in &candidate_meshes {
-            if let Some(node_id) = graph.node_for_mesh(mesh_idx) {
-                let s = graph.world_bounding_sphere(node_id);
-                objects.push(FrustumQueryObject {
-                    x: s.center.x,
-                    y: s.center.y,
-                    z: s.center.z,
-                    r: s.radius,
-                });
-            }
-        }
-
-        let mut results = vec![false; objects.len()];
-        let query = FrustumQuery::new(objects);
-        query.execute_simd(frustum, &mut results);
-
-        candidate_meshes
-            .into_iter()
-            .zip(results)
-            .filter_map(|(mesh_idx, vis)| if vis { Some(mesh_idx) } else { None })
-            .collect()
     }
 }

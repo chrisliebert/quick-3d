@@ -284,6 +284,13 @@ mod tests {
         );
         let visible = bvh.collect_visible(&graph, &frustum);
         assert_eq!(visible.len(), 4, "all 4 scene meshes should be visible from z=9");
+
+        let mut scratch = crate::scenegraph::CullScratch::default();
+        let mut visible_into = Vec::new();
+        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        assert_eq!(visible, visible_into);
+        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        assert_eq!(visible, visible_into);
     }
 
     #[test]
@@ -336,6 +343,19 @@ mod tests {
         assert_eq!(shader.vertex_spv.first().copied(), Some(0x0723_0203));
         assert_eq!(shader.fragment_spv.first().copied(), Some(0x0723_0203));
         assert_eq!(shader.shadow_vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.skybox_vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.skybox_fragment_spv.first().copied(), Some(0x0723_0203));
+    }
+
+    #[test]
+    fn test_skybox_cube_geometry_valid() {
+        let (verts, indices) = crate::renderer::skybox_cube_geometry();
+        assert_eq!(verts.len(), 8);
+        assert_eq!(indices.len(), 36);
+        assert!(indices.iter().all(|&i| (i as usize) < verts.len()));
+        assert!(verts
+            .iter()
+            .all(|v| v.iter().all(|&c| (c - 1.0).abs() < 1e-6 || (c + 1.0).abs() < 1e-6)));
     }
 
     #[test]

@@ -105,6 +105,10 @@ impl Display {
         &self.window
     }
 
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
+    }
+
     pub fn show(&self) {
         self.window.set_visible(true);
     }
