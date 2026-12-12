@@ -162,44 +162,73 @@ impl Camera {
     }
 }
 
+fn map_camera<F>(camera: *mut Camera, op: F) -> Box<Camera>
+where
+    F: FnOnce(&Camera) -> Camera,
+{
+    assert!(!camera.is_null(), "camera pointer must not be null");
+    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
+    Box::new(op(&camera))
+}
+
+/// `extern Camera camera_look_at(float screen_width, float screen_height, float px, float py, float pz, float tx, float ty, float tz);`
+#[no_mangle]
+pub extern "C" fn camera_look_at(
+    screen_width: libc::c_float,
+    screen_height: libc::c_float,
+    px: libc::c_float,
+    py: libc::c_float,
+    pz: libc::c_float,
+    tx: libc::c_float,
+    ty: libc::c_float,
+    tz: libc::c_float,
+) -> Box<Camera> {
+    Box::new(Camera::look_at(
+        screen_width,
+        screen_height,
+        Vec3::new(px, py, pz),
+        Vec3::new(tx, ty, tz),
+    ))
+}
+
+/// `extern Camera camera_set_aspect(Camera camera, float screen_width, float screen_height);`
+#[no_mangle]
+pub extern "C" fn camera_set_aspect(
+    camera: *mut Camera,
+    screen_width: libc::c_float,
+    screen_height: libc::c_float,
+) -> Box<Camera> {
+    map_camera(camera, |c| c.set_aspect(screen_width, screen_height))
+}
+
 /// `extern Camera camera_aim(Camera camera, double x, double y);`
 #[no_mangle]
 pub extern "C" fn camera_aim(camera: *mut Camera, x: libc::c_double, y: libc::c_double) -> Box<Camera> {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(camera.aim(x, y))
+    map_camera(camera, |c| c.aim(x, y))
 }
 
 /// `extern Camera camera_move_forward(Camera camera, float amount);`
 #[no_mangle]
 pub extern "C" fn camera_move_forward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(camera.move_forward(amount))
+    map_camera(camera, |c| c.move_forward(amount))
 }
 
 /// `extern Camera camera_move_backward(Camera camera, float amount);`
 #[no_mangle]
 pub extern "C" fn camera_move_backward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(camera.move_backward(amount))
+    map_camera(camera, |c| c.move_backward(amount))
 }
 
 /// `extern Camera camera_move_left(Camera camera, float amount);`
 #[no_mangle]
 pub extern "C" fn camera_move_left(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(camera.move_left(amount))
+    map_camera(camera, |c| c.move_left(amount))
 }
 
 /// `extern Camera camera_move_right(Camera camera, float amount);`
 #[no_mangle]
 pub extern "C" fn camera_move_right(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(camera.move_right(amount))
+    map_camera(camera, |c| c.move_right(amount))
 }
 
 /// `extern Camera create_camera(float screen_width, float screen_height);`

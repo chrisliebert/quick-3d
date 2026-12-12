@@ -2,7 +2,7 @@
 name: interactive-testing
 description: >-
   Build, run, and visually test quick-3d rendered scenes interactively.
-  Launches the Rust example renderer (glium/OpenGL), drives the camera via
+  Launches the Rust example renderer (ash/Vulkan 1.2), drives the camera via
   keyboard (W/A/S/D) and mouse-drag aim, nudges the Torus mesh to verify the
   mesh-matrix update pipeline, captures high-fidelity visual frames over
   extended sessions (30s+), and runs automated computer vision analysis for
@@ -26,7 +26,7 @@ This skill provides an automated, agentic framework for verifying the visual ren
 
 ## Running an Interactive Test
 
-To run a 35-second visual test session on the default `test.bin.gz` scene:
+To run a 35-second visual test session (defaults to `models/scene.obj`, or pass `--scene-file test.bin.gz`):
 
 ```powershell
 python .agents/skills/interactive-testing/scripts/interactive_visual_test.py --duration 35.0 --interval 2.5
@@ -47,7 +47,7 @@ python .agents/skills/interactive-testing/scripts/interactive_visual_test.py --d
 
 ## Camera Trajectory Phases (35s Session)
 
-1. **Phase 1 (0s - 5s)**: Scene load (`test.bin.gz` decompression, mesh/texture upload), initial camera framing, first rendered frames.
+1. **Phase 1 (0s - 5s)**: Scene load (Wavefront `.obj`/`.mtl` or `Q3D2`/`.bin.gz` decode, mesh/texture/skybox upload), initial camera framing, first rendered frames.
 2. **Phase 2 (5s - 12s)**: Hold `W` to move the camera forward toward the scene geometry (`Camera::move_forward`).
 3. **Phase 3 (12s - 20s)**: Mouse-drag aim left, then right, to exercise `Camera::aim` yaw/pitch across the full arc (verifies frustum culling and view-matrix stability).
 4. **Phase 4 (20s - 27s)**: Strafe left (`A`) then right (`D`) to verify `Camera::move_left`/`move_right`.

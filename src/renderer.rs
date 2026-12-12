@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs;
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -18,15 +18,25 @@ use crate::camera::Camera;
 use crate::common::{BoundingSphere, Mesh, Vertex8f32};
 #[cfg(feature = "sqlite")]
 use crate::dbloader::DBLoader;
-use crate::display::Display;
-use crate::objloader::sanitize_png_bytes;
+use crate::dbloader::{decode_image_blob, decode_image_bytes};
+use crate::display::{Display, DisplayRendererGuard};
 use crate::scene::Scene;
 use crate::scenegraph::{CullBvh, CullScratch, SceneGraph};
 use crate::shader::{Shader, ShaderError};
 
 const SHADOW_MAP_SIZE: u32 = 2048;
-const MAX_TEXTURES: u32 = 1024;
+const MIN_DESCRIPTOR_TEXTURES: u32 = 1024;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
+#[inline]
+fn hash_spirv_words(words: &[u32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &w in words {
+        hash ^= w as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -246,10 +256,13 @@ struct VulkanState {
     cull_scratch: CullScratch,
     visible_meshes: Vec<usize>,
     active_shader_name: String,
-    active_shader_vert_len: usize,
-    active_shader_frag_len: usize,
-    active_skybox_vert_len: usize,
-    active_skybox_frag_len: usize,
+    active_shader_vert_hash: u64,
+    active_shader_frag_hash: u64,
+    active_shadow_vert_hash: u64,
+    active_skybox_vert_hash: u64,
+    active_skybox_frag_hash: u64,
+    // Keep last so `Drop` destroys Vulkan device/surface before releasing the display slot.
+    _renderer_guard: DisplayRendererGuard,
 }
 
 impl VulkanState {
@@ -258,6 +271,36 @@ impl VulkanState {
         scene: &Scene,
         shader: &Shader,
     ) -> Result<(Self, Vec<MeshRenderInfo>), RendererError> {
+        // Validate geometry and index bounds up front so invalid scenes fail before allocating GPU resources.
+        let total_verts: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
+        let total_indices: usize = scene
+            .meshes
+            .iter()
+            .map(|m| {
+                if m.indices.is_empty() {
+                    m.vertices.len()
+                } else {
+                    m.indices.len()
+                }
+            })
+            .sum();
+        if total_verts == 0 || total_indices == 0 {
+            return Err(RendererError::EmptySceneError);
+        }
+        for mesh in &scene.meshes {
+            let vlen = mesh.vertices.len();
+            if let Some(&bad_idx) = mesh.indices.iter().find(|&&idx| (idx as usize) >= vlen) {
+                return Err(RendererError::VulkanError(format!(
+                    "mesh '{}' has out-of-bounds vertex index {} (vertices: {})",
+                    mesh.name, bad_idx, vlen
+                )));
+            }
+        }
+
+        let renderer_guard = display
+            .acquire_renderer_guard()
+            .map_err(RendererError::VulkanError)?;
+
         let entry = unsafe { ash::Entry::load() }
             .map_err(|e| RendererError::VulkanError(format!("Failed to load Vulkan: {}", e)))?;
 
@@ -419,17 +462,18 @@ impl VulkanState {
             frame_ubo_mapped[i] = mapped;
         }
 
+        let pool_texture_cap = (scene.images.len() as u32 + 8).max(MIN_DESCRIPTOR_TEXTURES);
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((MAX_TEXTURES * 2 + 8) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 2 + 8) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count((MAX_TEXTURES + 8) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap + 8) * MAX_FRAMES_IN_FLIGHT as u32),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets((MAX_TEXTURES + 8) * MAX_FRAMES_IN_FLIGHT as u32);
+            .max_sets((pool_texture_cap + 8) * MAX_FRAMES_IN_FLIGHT as u32);
         let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
 
         let sampler_info = vk::SamplerCreateInfo::default()
@@ -543,18 +587,6 @@ impl VulkanState {
         )?;
 
         // Upload unified vertex and index buffers with exact pre-allocation
-        let total_verts: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
-        let total_indices: usize = scene
-            .meshes
-            .iter()
-            .map(|m| {
-                if m.indices.is_empty() {
-                    m.vertices.len()
-                } else {
-                    m.indices.len()
-                }
-            })
-            .sum();
         let mut all_vertices: Vec<Vertex8f32> = Vec::with_capacity(total_verts);
         let mut all_indices: Vec<u32> = Vec::with_capacity(total_indices);
         let mut mesh_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.meshes.len());
@@ -571,9 +603,6 @@ impl VulkanState {
                 all_indices.extend(mesh.indices.iter().map(|&idx| base_vertex + idx));
                 mesh_ranges.push((first_index, count));
             }
-        }
-        if all_vertices.is_empty() || all_indices.is_empty() {
-            return Err(RendererError::EmptySceneError);
         }
         let (vertex_buffer, vertex_memory) = upload_device_local_buffer(
             &instance,
@@ -740,10 +769,12 @@ impl VulkanState {
                 cull_scratch: CullScratch::default(),
                 visible_meshes,
                 active_shader_name: shader.name.clone(),
-                active_shader_vert_len: shader.vertex_spv.len(),
-                active_shader_frag_len: shader.fragment_spv.len(),
-                active_skybox_vert_len: shader.skybox_vertex_spv.len(),
-                active_skybox_frag_len: shader.skybox_fragment_spv.len(),
+                active_shader_vert_hash: hash_spirv_words(&shader.vertex_spv),
+                active_shader_frag_hash: hash_spirv_words(&shader.fragment_spv),
+                active_shadow_vert_hash: hash_spirv_words(&shader.shadow_vertex_spv),
+                active_skybox_vert_hash: hash_spirv_words(&shader.skybox_vertex_spv),
+                active_skybox_frag_hash: hash_spirv_words(&shader.skybox_fragment_spv),
+                _renderer_guard: renderer_guard,
             },
             mesh_infos,
         ))
@@ -854,12 +885,19 @@ impl VulkanState {
     }
 
     fn ensure_shader(&mut self, shader: &Shader) -> Result<(), RendererError> {
+        let vert_hash = hash_spirv_words(&shader.vertex_spv);
+        let frag_hash = hash_spirv_words(&shader.fragment_spv);
+        let shadow_vert_hash = hash_spirv_words(&shader.shadow_vertex_spv);
+        let sky_vert_hash = hash_spirv_words(&shader.skybox_vertex_spv);
+        let sky_frag_hash = hash_spirv_words(&shader.skybox_fragment_spv);
+
         let main_unchanged = self.active_shader_name == shader.name
-            && self.active_shader_vert_len == shader.vertex_spv.len()
-            && self.active_shader_frag_len == shader.fragment_spv.len();
-        let skybox_unchanged = self.active_skybox_vert_len == shader.skybox_vertex_spv.len()
-            && self.active_skybox_frag_len == shader.skybox_fragment_spv.len();
-        if main_unchanged && skybox_unchanged {
+            && self.active_shader_vert_hash == vert_hash
+            && self.active_shader_frag_hash == frag_hash;
+        let shadow_unchanged = self.active_shadow_vert_hash == shadow_vert_hash;
+        let skybox_unchanged = self.active_skybox_vert_hash == sky_vert_hash
+            && self.active_skybox_frag_hash == sky_frag_hash;
+        if main_unchanged && shadow_unchanged && skybox_unchanged {
             return Ok(());
         }
         unsafe {
@@ -880,8 +918,25 @@ impl VulkanState {
             self.pipeline_layout = pipeline_layout;
             self.graphics_pipeline = graphics_pipeline;
             self.active_shader_name = shader.name.clone();
-            self.active_shader_vert_len = shader.vertex_spv.len();
-            self.active_shader_frag_len = shader.fragment_spv.len();
+            self.active_shader_vert_hash = vert_hash;
+            self.active_shader_frag_hash = frag_hash;
+        }
+        if !shadow_unchanged {
+            unsafe {
+                self.device.destroy_pipeline(self.shadow_pipeline, None);
+                self.device
+                    .destroy_pipeline_layout(self.shadow_pipeline_layout, None);
+            }
+            let (shadow_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
+                &self.device,
+                self.shadow_render_pass,
+                self.shadow_descriptor_set_layout,
+                shader,
+            )?;
+            self.shadow_pipeline_layout = shadow_layout;
+            self.shadow_pipeline = shadow_pipeline;
+            self.active_shadow_vert_hash = shadow_vert_hash;
+            self.shadow_dirty = true;
         }
         if !skybox_unchanged {
             unsafe {
@@ -898,8 +953,8 @@ impl VulkanState {
             )?;
             self.skybox_pipeline_layout = skybox_layout;
             self.skybox_pipeline = skybox_pipeline;
-            self.active_skybox_vert_len = shader.skybox_vertex_spv.len();
-            self.active_skybox_frag_len = shader.skybox_fragment_spv.len();
+            self.active_skybox_vert_hash = sky_vert_hash;
+            self.active_skybox_frag_hash = sky_frag_hash;
         }
         Ok(())
     }
@@ -1046,24 +1101,51 @@ impl VulkanState {
                 .wait_for_fences(&[self.in_flight_fences[frame]], true, u64::MAX)?;
         }
 
-        let acquire = unsafe {
-            self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                self.image_available_semaphores[frame],
-                vk::Fence::null(),
-            )
-        };
-        let image_index = match acquire {
-            Ok((idx, suboptimal)) => {
-                if suboptimal {
-                    self.swapchain_dirty = true;
+        let mut acquired_image_index = None;
+        for attempt in 0..2 {
+            let acquire = unsafe {
+                self.swapchain_loader.acquire_next_image(
+                    self.swapchain,
+                    u64::MAX,
+                    self.image_available_semaphores[frame],
+                    vk::Fence::null(),
+                )
+            };
+            match acquire {
+                Ok((idx, suboptimal)) => {
+                    if suboptimal {
+                        self.swapchain_dirty = true;
+                    }
+                    acquired_image_index = Some(idx);
+                    break;
                 }
-                idx
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
+                    self.swapchain_dirty = true;
+                    if !self.recreate_swapchain(display)? {
+                        return Ok(RenderStats {
+                            total_objects: scene.meshes.len(),
+                            culled_objects: scene.meshes.len(),
+                            msaa_samples: self.msaa_samples.as_raw(),
+                            ..Default::default()
+                        });
+                    }
+                    self.swapchain_dirty = false;
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.swapchain_dirty = true;
+                    return Ok(RenderStats {
+                        total_objects: scene.meshes.len(),
+                        culled_objects: scene.meshes.len(),
+                        msaa_samples: self.msaa_samples.as_raw(),
+                        ..Default::default()
+                    });
+                }
+                Err(e) => return Err(RendererError::from(e)),
             }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.swapchain_dirty = true;
-                let _ = self.recreate_swapchain(display)?;
+        }
+        let image_index = match acquired_image_index {
+            Some(idx) => idx,
+            None => {
                 return Ok(RenderStats {
                     total_objects: scene.meshes.len(),
                     culled_objects: scene.meshes.len(),
@@ -1071,7 +1153,6 @@ impl VulkanState {
                     ..Default::default()
                 });
             }
-            Err(e) => return Err(RendererError::from(e)),
         };
 
         if let Some(&prev_fence) = self.images_in_flight.get(image_index as usize) {
@@ -1684,7 +1765,7 @@ fn pick_physical_device(
     let mut candidates: Vec<(i32, vk::PhysicalDevice, u32)> = Vec::new();
     for dev in devices {
         let props = unsafe { instance.get_physical_device_properties(dev) };
-        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+        let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .to_string();
         let qfams = unsafe { instance.get_physical_device_queue_family_properties(dev) };
@@ -1875,6 +1956,11 @@ fn create_swapchain(
     let formats = unsafe {
         surface_loader.get_physical_device_surface_formats(physical_device, surface)?
     };
+    if formats.is_empty() {
+        return Err(RendererError::VulkanError(
+            "surface reported zero supported Vulkan formats".to_string(),
+        ));
+    }
     let present_modes = unsafe {
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)?
     };
@@ -1900,14 +1986,30 @@ fn create_swapchain(
         })
         .unwrap_or(formats[0]);
 
-    let extent = if caps.current_extent.width != u32::MAX {
+    let mut extent = if caps.current_extent.width != u32::MAX {
         caps.current_extent
     } else {
         vk::Extent2D {
-            width: win_w.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-            height: win_h.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            width: win_w
+                .max(1)
+                .clamp(caps.min_image_extent.width.max(1), caps.max_image_extent.width.max(1)),
+            height: win_h
+                .max(1)
+                .clamp(caps.min_image_extent.height.max(1), caps.max_image_extent.height.max(1)),
         }
     };
+    extent.width = extent.width.max(1);
+    extent.height = extent.height.max(1);
+
+    let composite_alpha = [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ]
+    .into_iter()
+    .find(|flag| caps.supported_composite_alpha.contains(*flag))
+    .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
 
     let min_desired = if present_mode == vk::PresentModeKHR::MAILBOX {
         3
@@ -1929,7 +2031,7 @@ fn create_swapchain(
         .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(caps.current_transform)
-        .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+        .composite_alpha(composite_alpha)
         .present_mode(present_mode)
         .clipped(true)
         .old_swapchain(old_swapchain);
@@ -2394,21 +2496,12 @@ fn create_shadow_render_pass(
     Ok(unsafe { device.create_render_pass(&info, None)? })
 }
 
-fn create_shadow_pipeline(
+fn create_shadow_graphics_pipeline(
     device: &ash::Device,
     shadow_render_pass: vk::RenderPass,
-    descriptor_pool: vk::DescriptorPool,
-    frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    shadow_ds_layout: vk::DescriptorSetLayout,
     shader: &Shader,
-) -> Result<
-    (
-        vk::DescriptorSetLayout,
-        [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-        vk::PipelineLayout,
-        vk::Pipeline,
-    ),
-    RendererError,
-> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.shadow_vertex_spv)?;
     let entry_name = CString::new("main").unwrap();
     let stages = [vk::PipelineShaderStageCreateInfo::default()
@@ -2470,34 +2563,6 @@ fn create_shadow_pipeline(
 
     let color_blending = vk::PipelineColorBlendStateCreateInfo::default();
 
-    let bindings = [vk::DescriptorSetLayoutBinding::default()
-        .binding(2)
-        .descriptor_count(1)
-        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-        .stage_flags(vk::ShaderStageFlags::VERTEX)];
-    let ds_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-    let shadow_ds_layout = unsafe { device.create_descriptor_set_layout(&ds_layout_info, None)? };
-
-    let ds_layouts = [shadow_ds_layout; MAX_FRAMES_IN_FLIGHT];
-    let ds_alloc = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(descriptor_pool)
-        .set_layouts(&ds_layouts);
-    let ds_vec = unsafe { device.allocate_descriptor_sets(&ds_alloc)? };
-    let shadow_ds_sets = [ds_vec[0], ds_vec[1]];
-
-    for i in 0..MAX_FRAMES_IN_FLIGHT {
-        let ubo_info = [vk::DescriptorBufferInfo::default()
-            .buffer(frame_ubo_buffers[i])
-            .offset(0)
-            .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(shadow_ds_sets[i])
-            .dst_binding(2)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&ubo_info)];
-        unsafe { device.update_descriptor_sets(&write, &[]) };
-    }
-
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
@@ -2528,6 +2593,59 @@ fn create_shadow_pipeline(
     };
 
     unsafe { device.destroy_shader_module(vert_mod, None) };
+    Ok((shadow_pipeline_layout, shadow_pipeline))
+}
+
+fn create_shadow_pipeline(
+    device: &ash::Device,
+    shadow_render_pass: vk::RenderPass,
+    descriptor_pool: vk::DescriptorPool,
+    frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    shader: &Shader,
+) -> Result<
+    (
+        vk::DescriptorSetLayout,
+        [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+        vk::PipelineLayout,
+        vk::Pipeline,
+    ),
+    RendererError,
+> {
+    let bindings = [vk::DescriptorSetLayoutBinding::default()
+        .binding(2)
+        .descriptor_count(1)
+        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+        .stage_flags(vk::ShaderStageFlags::VERTEX)];
+    let ds_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    let shadow_ds_layout = unsafe { device.create_descriptor_set_layout(&ds_layout_info, None)? };
+
+    let ds_layouts = [shadow_ds_layout; MAX_FRAMES_IN_FLIGHT];
+    let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(descriptor_pool)
+        .set_layouts(&ds_layouts);
+    let ds_vec = unsafe { device.allocate_descriptor_sets(&ds_alloc)? };
+    let shadow_ds_sets = [ds_vec[0], ds_vec[1]];
+
+    for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let ubo_info = [vk::DescriptorBufferInfo::default()
+            .buffer(frame_ubo_buffers[i])
+            .offset(0)
+            .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(shadow_ds_sets[i])
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(&ubo_info)];
+        unsafe { device.update_descriptor_sets(&write, &[]) };
+    }
+
+    let (shadow_pipeline_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
+        device,
+        shadow_render_pass,
+        shadow_ds_layout,
+        shader,
+    )?;
+
     Ok((shadow_ds_layout, shadow_ds_sets, shadow_pipeline_layout, shadow_pipeline))
 }
 
@@ -2663,7 +2781,7 @@ fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
         ["right", "left", "top", "bottom", "front", "back"],
         ["posx", "negx", "posy", "negy", "posz", "negz"],
     ];
-    const EXTS: [&str; 3] = ["png", "jpg", "jpeg"];
+    const EXTS: [&str; 5] = ["png", "jpg", "jpeg", "tga", "bmp"];
 
     for names in FACE_SETS {
         let mut paths: [Option<std::path::PathBuf>; 6] = Default::default();
@@ -2687,13 +2805,7 @@ fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
                 ok = false;
                 break;
             };
-            let decoded = image::load_from_memory(&raw).or_else(|orig_err| {
-                if let Some(clean) = sanitize_png_bytes(&raw) {
-                    image::load_from_memory(&clean)
-                } else {
-                    Err(orig_err)
-                }
-            });
+            let decoded = decode_image_bytes(&path.to_string_lossy(), &raw);
             let Ok(img) = decoded else {
                 ok = false;
                 break;
@@ -2959,21 +3071,23 @@ fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Opti
         return Vec::new();
     }
     let decode_one = |blob: &crate::common::ImageBlob| -> Option<DecodedRgba> {
-        let decoded = image::load_from_memory(&blob.image).or_else(|orig_err| {
-            if let Some(clean) = sanitize_png_bytes(&blob.image) {
-                image::load_from_memory(&clean)
-            } else {
-                Err(orig_err)
-            }
-        });
+        let decoded = decode_image_blob(blob);
         match decoded {
             Ok(img) => {
                 let rgba = img.to_rgba8();
                 let (width, height) = rgba.dimensions();
+                let pixels = rgba.into_raw();
+                if width == 0 || height == 0 || pixels.is_empty() {
+                    eprintln!(
+                        "Warning: skipping degenerate {}x{} texture '{}'",
+                        width, height, blob.name
+                    );
+                    return None;
+                }
                 Some(DecodedRgba {
                     width,
                     height,
-                    pixels: rgba.into_raw(),
+                    pixels,
                 })
             }
             Err(e) => {
@@ -3076,7 +3190,7 @@ fn upload_rgba_textures_batch(
         }
 
         let mip_levels = if supports_linear_blit {
-            (tex.width.max(tex.height) as f32).log2().floor() as u32 + 1
+            ((tex.width.max(tex.height).max(1) as f32).log2().floor() as u32 + 1).max(1)
         } else {
             1
         };
@@ -3414,9 +3528,13 @@ fn record_texture_upload_and_mips(
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub extern "C" fn create_renderer_from_db_loader(
-    dbloader: &DBLoader,
-    display: &Display,
+    dbloader: *const DBLoader,
+    display: *const Display,
 ) -> Box<Renderer> {
+    assert!(!dbloader.is_null(), "dbloader pointer must not be null");
+    assert!(!display.is_null(), "display pointer must not be null");
+    let dbloader = unsafe { &*dbloader };
+    let display = unsafe { &*display };
     let scene = dbloader
         .load_scene()
         .expect("Unable to load scene from SQLite");
@@ -3428,33 +3546,71 @@ pub extern "C" fn create_renderer_from_db_loader(
 #[no_mangle]
 pub extern "C" fn create_renderer_from_db_loader(
     _dbloader: *const libc::c_void,
-    _display: &Display,
+    _display: *const Display,
 ) -> Box<Renderer> {
     panic!("The SQLite feature is not enabled");
+}
+
+fn renderer_from_scene_file<F>(
+    file: *const libc::c_char,
+    display: *const Display,
+    kind: &str,
+    load: F,
+) -> Box<Renderer>
+where
+    F: FnOnce(String) -> Result<Scene, crate::scene::SceneError>,
+{
+    assert!(!display.is_null(), "display pointer must not be null");
+    let display = unsafe { &*display };
+    let filename = crate::cstr_to_string(file, "file");
+    let scene = load(filename.clone())
+        .unwrap_or_else(|e| panic!("Unable to load {} {}: {:?}", kind, filename, e));
+    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
+    Box::new(renderer)
 }
 
 #[no_mangle]
 pub extern "C" fn create_renderer_from_compressed_binary(
     file: *const libc::c_char,
-    display: &Display,
+    display: *const Display,
 ) -> Box<Renderer> {
-    let filename = unsafe { CStr::from_ptr(file).to_string_lossy().into_owned() };
-    let scene = Scene::from_compressed_binary_file(filename.clone())
-        .unwrap_or_else(|e| panic!("Unable to load compressed binary file {}: {:?}", filename, e));
-    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    Box::new(renderer)
+    renderer_from_scene_file(
+        file,
+        display,
+        "compressed binary file",
+        Scene::from_compressed_binary_file,
+    )
 }
 
 #[no_mangle]
 pub extern "C" fn create_renderer_from_binary(
     file: *const libc::c_char,
-    display: &Display,
+    display: *const Display,
 ) -> Box<Renderer> {
-    let filename = unsafe { CStr::from_ptr(file).to_string_lossy().into_owned() };
-    let scene = Scene::from_binary_file(filename.clone())
-        .unwrap_or_else(|e| panic!("Unable to load binary file {}: {:?}", filename, e));
-    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    Box::new(renderer)
+    renderer_from_scene_file(file, display, "binary file", Scene::from_binary_file)
+}
+
+/// `extern Renderer create_renderer_from_obj(const char* filename, Display display);`
+#[no_mangle]
+pub extern "C" fn create_renderer_from_obj(
+    file: *const libc::c_char,
+    display: *const Display,
+) -> Box<Renderer> {
+    renderer_from_scene_file(file, display, "OBJ file", Scene::from_obj_file)
+}
+
+/// `extern void renderer_set_skybox_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_skybox_enabled(renderer: *const Renderer, enabled: bool) {
+    if let Some(renderer) = unsafe { renderer.as_ref() } {
+        renderer.set_skybox_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_skybox_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_skybox_enabled(renderer: *const Renderer) -> bool {
+    unsafe { renderer.as_ref() }.is_some_and(Renderer::is_skybox_enabled)
 }
 
 #[no_mangle]
@@ -3467,11 +3623,19 @@ pub extern "C" fn free_renderer(ptr: *mut Renderer) {
 
 #[no_mangle]
 pub extern "C" fn render(
-    renderer: &Renderer,
-    shader: &Shader,
-    camera: &Camera,
-    display: &Display,
+    renderer: *const Renderer,
+    shader: *const Shader,
+    camera: *const Camera,
+    display: *const Display,
 ) {
+    assert!(!renderer.is_null(), "renderer pointer must not be null");
+    assert!(!shader.is_null(), "shader pointer must not be null");
+    assert!(!camera.is_null(), "camera pointer must not be null");
+    assert!(!display.is_null(), "display pointer must not be null");
+    let renderer = unsafe { &*renderer };
+    let shader = unsafe { &*shader };
+    let camera = unsafe { &*camera };
+    let display = unsafe { &*display };
     if let Err(e) = renderer.render(display, shader, camera) {
         panic!("Vulkan render failed: {:?}", e);
     }
@@ -3489,5 +3653,9 @@ mod tests {
         assert!((cols[0][0] - 0.5).abs() < 1e-6);
         assert!((cols[1][1] - 0.25).abs() < 1e-6);
         assert!((cols[2][2] - 2.0).abs() < 1e-6);
+        assert_ne!(
+            hash_spirv_words(&[0x0723_0203, 1, 2, 3]),
+            hash_spirv_words(&[0x0723_0203, 1, 2, 4])
+        );
     }
 }

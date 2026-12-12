@@ -1,28 +1,77 @@
-// Copyright (C) 2016 Chris Liebert
+// Copyright (C) 2016-2026 Chris Liebert
 
-apply plugin: 'java'
-sourceCompatibility = 1.7
-version = '0.1.2'
+plugins {
+    id 'java'
+    id 'application'
+}
 
-apply plugin: 'application'
-mainClassName = "ShaderDebuggerFrame"
+group = 'com.quick3d'
+version = '0.2.0'
 
-// Check if we are running on Windows
-def isWindows = System.properties['os.name'].toLowerCase().contains('windows')
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+}
 
-// Ensure the Rust and Swig libraries have been built
-if( 
-    (isWindows && file('quick3dwrapper.dll').exists())
-    &&
-    (!isWindows && file('quick3dwrapper.so').exists())
-    &&
-    file('src/main/java/quick3dwrapper.java').exists()
-    && 
-    file('src/main/java/quick3dwrapperJNI.java').exists()
-    && 
-    file('src/main/java/SWIGTYPE_p_void.java.java').exists()
-) {
-    throw new GradleException('quick3dwrapper shared library not found, make sure to run `cargo build`')
+application {
+    mainClass = providers.gradleProperty('mainClass').orElse('Example')
+}
+
+def isWindows = System.getProperty('os.name').toLowerCase().contains('windows')
+def isMac = System.getProperty('os.name').toLowerCase().contains('mac')
+def nativeLibName = isWindows ? 'quick3dwrapper.dll' : (isMac ? 'libquick3dwrapper.dylib' : 'libquick3dwrapper.so')
+
+def resolveNativeDir = {
+    def candidates = []
+    def propDir = providers.gradleProperty('quick3dNativeDir').orNull
+    if (propDir) {
+        candidates.add(file(propDir))
+    }
+    def envDir = System.getenv('QUICK3D_JAVA_SWIG_DIR')
+    if (envDir) {
+        candidates.add(file(envDir))
+    }
+    candidates.add(file('build/native'))
+    candidates.add(projectDir)
+
+    for (def dir : candidates) {
+        if (dir != null && new File(dir, nativeLibName).isFile()) {
+            return dir
+        }
+    }
+    return null
+}
+
+def nativeDir = resolveNativeDir()
+def swigJavaDir = (nativeDir != null && new File(nativeDir, 'java/quick3dwrapper.java').isFile())
+    ? new File(nativeDir, 'java')
+    : (file('src/generated/java/quick3dwrapper.java').isFile() ? file('src/generated/java') : null)
+
+if (swigJavaDir != null) {
+    sourceSets {
+        main {
+            java {
+                srcDir swigJavaDir
+            }
+        }
+    }
+}
+
+tasks.named('compileJava') {
+    doFirst {
+        def hasInlineSwig = file('src/main/java/quick3dwrapper.java').isFile()
+            && file('src/main/java/quick3dwrapperJNI.java').isFile()
+            && file('src/main/java/SWIGTYPE_p_void.java').isFile()
+        if (swigJavaDir == null && !hasInlineSwig) {
+            throw new GradleException(
+                "SWIG-generated quick3dwrapper Java sources not found. " +
+                "Build the native JNI wrapper with SWIG + CMake (for example: " +
+                "`cmake -S wrapper -B build/cmake && cmake --build build/cmake && " +
+                "cmake --install build/cmake --prefix build/native`, or pass " +
+                "`-Pquick3dNativeDir=<dir>` from `cargo build`)."
+            )
+        }
+    }
 }
 
 repositories {
@@ -30,13 +79,32 @@ repositories {
 }
 
 dependencies {
-	testCompile group: 'junit', name: 'junit', version: '4.+'
+    testImplementation 'junit:junit:4.13.2'
 }
 
-jar {
+tasks.named('test') {
+    if (nativeDir != null) {
+        systemProperty 'java.library.path', nativeDir.absolutePath
+    }
+    workingDir = projectDir
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+    }
+}
+
+tasks.named('run') {
+    if (nativeDir != null) {
+        systemProperty 'java.library.path', nativeDir.absolutePath
+    }
+    workingDir = projectDir
+}
+
+tasks.named('jar') {
     manifest {
-        attributes 'Implementation-Title': 'Quick3D Java Wrapper',
-                   'Implementation-Version': version,
-                   'Main-Class': 'ShaderDebuggerFrame'
+        attributes(
+            'Implementation-Title': 'Quick3D Java Wrapper',
+            'Implementation-Version': project.version,
+            'Main-Class': 'Example'
+        )
     }
 }

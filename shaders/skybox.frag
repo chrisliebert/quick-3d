@@ -72,7 +72,7 @@ vec3 proceduralSky(vec3 dir, vec3 sunDir) {
     vec3 seaHazeColor = vec3(0.220, 0.440, 0.630);
     vec3 deepSeaColor = vec3(0.025, 0.095, 0.190);
 
-    vec3 sky = mix(horizonColor, midSkyColor, pow(up, 0.38));
+    vec3 sky = mix(horizonColor, midSkyColor, (up > 0.0) ? pow(up, 0.38) : 0.0);
     sky = mix(sky, zenithColor, smoothstep(0.14, 0.90, up));
 
     if (elev < 0.0) {
@@ -82,13 +82,18 @@ vec3 proceduralSky(vec3 dir, vec3 sunDir) {
         sky = below;
     }
 
-    // Rayleigh/Mie solar glow aligned with directional light.
+    // Rayleigh/Mie solar glow aligned with directional light (avoid pow(0.0, y) driver NaNs).
     float sunDot = max(dot(dir, sunDir), 0.0);
     float aboveHorizonFade = smoothstep(-0.08, 0.12, elev);
-    float horizonWarmth = pow(1.0 - abs(elev), 5.0) * pow(sunDot, 3.0);
+    float oneMinusElev = max(1.0 - abs(elev), 0.0);
+    float oneMinusElev2 = oneMinusElev * oneMinusElev;
+    float sunDotPow3 = sunDot * sunDot * sunDot;
+    float horizonWarmth = (oneMinusElev2 * oneMinusElev2 * oneMinusElev) * sunDotPow3;
     sky += vec3(0.30, 0.20, 0.09) * horizonWarmth;
 
-    float mieHalo = pow(sunDot, 10.0) * 0.18 + pow(sunDot, 96.0) * 0.50;
+    float mieHalo = (sunDot > 0.0)
+        ? (pow(sunDot, 10.0) * 0.18 + pow(sunDot, 96.0) * 0.50)
+        : 0.0;
     float sunDisc = smoothstep(0.9988, 0.99965, sunDot) * 2.4;
     sky += vec3(1.0, 0.92, 0.76) * (mieHalo + sunDisc) * aboveHorizonFade * pcs.params.y;
 
@@ -103,7 +108,8 @@ vec3 proceduralSky(vec3 dir, vec3 sunDir) {
             vec2 sunStep = sunDir.xz / max(abs(sunDir.y) + 0.25, 0.25);
             float densityTowardSun = cloudDensity(cloudUv + sunStep * 0.12);
             float shadowFactor = clamp(0.55 + 1.65 * (density - densityTowardSun), 0.0, 1.0);
-            float forwardScatter = pow(sunDot, 5.0) * 0.28;
+            float sunDot2 = sunDot * sunDot;
+            float forwardScatter = (sunDot2 * sunDot2 * sunDot) * 0.28;
 
             vec3 cloudShadow = mix(vec3(0.40, 0.51, 0.67), horizonColor * 0.95, 0.25);
             vec3 cloudLit = vec3(1.06, 1.04, 1.00) + vec3(0.18, 0.13, 0.05) * forwardScatter;

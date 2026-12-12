@@ -29,7 +29,50 @@ pub enum KeyCode {
     VOLUMEDOWN, VOLUMEUP, WAKE, WEBBACK, WEBFAVORITES, WEBFORWARD, WEBHOME, WEBREFRESH, WEBSEARCH, WEBSTOP, YEN,
 }
 
+const ALL_KEY_CODES: [KeyCode; 149] = [
+    KeyCode::KEY1, KeyCode::KEY2, KeyCode::KEY3, KeyCode::KEY4, KeyCode::KEY5,
+    KeyCode::KEY6, KeyCode::KEY7, KeyCode::KEY8, KeyCode::KEY9, KeyCode::KEY0,
+    KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::D, KeyCode::E, KeyCode::F, KeyCode::G,
+    KeyCode::H, KeyCode::I, KeyCode::J, KeyCode::K, KeyCode::L, KeyCode::M, KeyCode::N,
+    KeyCode::O, KeyCode::P, KeyCode::Q, KeyCode::R, KeyCode::S, KeyCode::T, KeyCode::U,
+    KeyCode::V, KeyCode::W, KeyCode::X, KeyCode::Y, KeyCode::Z,
+    KeyCode::ESCAPE,
+    KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
+    KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+    KeyCode::F13, KeyCode::F14, KeyCode::F15,
+    KeyCode::SNAPSHOT, KeyCode::SCROLL, KeyCode::PAUSE, KeyCode::INSERT, KeyCode::HOME,
+    KeyCode::DELETE, KeyCode::END, KeyCode::PAGEDOWN, KeyCode::PAGEUP,
+    KeyCode::LEFT, KeyCode::UP, KeyCode::RIGHT, KeyCode::DOWN, KeyCode::BACK,
+    KeyCode::RETURN, KeyCode::SPACE, KeyCode::NUMLOCK,
+    KeyCode::NUMPAD0, KeyCode::NUMPAD1, KeyCode::NUMPAD2, KeyCode::NUMPAD3,
+    KeyCode::NUMPAD4, KeyCode::NUMPAD5, KeyCode::NUMPAD6, KeyCode::NUMPAD7,
+    KeyCode::NUMPAD8, KeyCode::NUMPAD9,
+    KeyCode::ABNTC1, KeyCode::ABNTC2, KeyCode::ADD, KeyCode::APOSTROPHE, KeyCode::APPS,
+    KeyCode::AT, KeyCode::AX, KeyCode::BACKSLASH, KeyCode::CALCULATOR, KeyCode::CAPITAL,
+    KeyCode::COLON, KeyCode::COMMA, KeyCode::CONVERT, KeyCode::DECIMAL, KeyCode::DIVIDE,
+    KeyCode::EQUALS, KeyCode::GRAVE, KeyCode::KANA, KeyCode::KANJI, KeyCode::LALT,
+    KeyCode::LBRACKET, KeyCode::LCONTROL, KeyCode::LMENU, KeyCode::LSHIFT, KeyCode::LWIN,
+    KeyCode::MAIL, KeyCode::MEDIASELECT, KeyCode::MEDIASTOP, KeyCode::MINUS, KeyCode::MULTIPLY,
+    KeyCode::MUTE, KeyCode::MYCOMPUTER, KeyCode::NAVIGATEFORWARD, KeyCode::NAVIGATEBACKWARD,
+    KeyCode::NEXTTRACK, KeyCode::NOCONVERT, KeyCode::NUMPADCOMMA, KeyCode::NUMPADENTER,
+    KeyCode::NUMPADEQUALS, KeyCode::OEM102, KeyCode::PERIOD, KeyCode::PLAYPAUSE,
+    KeyCode::POWER, KeyCode::PREVTRACK, KeyCode::RALT, KeyCode::RBRACKET, KeyCode::RCONTROL,
+    KeyCode::RMENU, KeyCode::RSHIFT, KeyCode::RWIN, KeyCode::SEMICOLON, KeyCode::SLASH,
+    KeyCode::SLEEP, KeyCode::STOP, KeyCode::SUBTRACT, KeyCode::SYSRQ, KeyCode::TAB,
+    KeyCode::UNDERLINE, KeyCode::UNLABELED, KeyCode::VOLUMEDOWN, KeyCode::VOLUMEUP,
+    KeyCode::WAKE, KeyCode::WEBBACK, KeyCode::WEBFAVORITES, KeyCode::WEBFORWARD,
+    KeyCode::WEBHOME, KeyCode::WEBREFRESH, KeyCode::WEBSEARCH, KeyCode::WEBSTOP,
+    KeyCode::YEN,
+];
+
 impl KeyCode {
+    /// Safely map an integer discriminant passed across FFI into a `KeyCode`.
+    pub fn from_raw(raw: libc::c_int) -> Option<Self> {
+        usize::try_from(raw)
+            .ok()
+            .and_then(|idx| ALL_KEY_CODES.get(idx).copied())
+    }
+
     pub fn get_enum(&self) -> Option<WinitKeyCode> {
         match self {
             KeyCode::KEY1 => Some(WinitKeyCode::Digit1),
@@ -287,18 +330,20 @@ impl EventBuffer {
 }
 
 #[no_mangle]
-pub extern "C" fn display_closed(buffer: &EventBuffer) -> bool {
-    buffer.closed()
+pub extern "C" fn display_closed(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::closed)
 }
 
 #[no_mangle]
-pub extern "C" fn get_events(display: &mut Display) -> Box<EventBuffer> {
+pub extern "C" fn get_events(display: *mut Display) -> Box<EventBuffer> {
+    assert!(!display.is_null(), "display pointer must not be null");
+    let display = unsafe { &mut *display };
     Box::new(EventBuffer::new(display))
 }
 
 #[no_mangle]
-pub extern "C" fn events_empty(buffer: &EventBuffer) -> bool {
-    buffer.empty()
+pub extern "C" fn events_empty(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_none_or(EventBuffer::empty)
 }
 
 #[no_mangle]
@@ -318,49 +363,58 @@ pub extern "C" fn free_mouse(ptr: *mut Mouse) {
 }
 
 #[no_mangle]
-pub extern "C" fn print_events(ptr: &EventBuffer) {
-    println!("{:?}", ptr);
+pub extern "C" fn print_events(ptr: *const EventBuffer) {
+    if let Some(buf) = unsafe { ptr.as_ref() } {
+        println!("{:?}", buf);
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn key_pressed(buffer: &EventBuffer, keycode: KeyCode) -> bool {
-    keycode
-        .get_enum()
-        .map(|k| buffer.pressed(k))
-        .unwrap_or(false)
+pub extern "C" fn key_pressed(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
+    let Some(buf) = (unsafe { buffer.as_ref() }) else {
+        return false;
+    };
+    KeyCode::from_raw(keycode)
+        .and_then(|kc| kc.get_enum())
+        .is_some_and(|k| buf.pressed(k))
 }
 
 #[no_mangle]
-pub extern "C" fn key_released(buffer: &EventBuffer, keycode: KeyCode) -> bool {
-    keycode
-        .get_enum()
-        .map(|k| buffer.released(k))
-        .unwrap_or(false)
+pub extern "C" fn key_released(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
+    let Some(buf) = (unsafe { buffer.as_ref() }) else {
+        return false;
+    };
+    KeyCode::from_raw(keycode)
+        .and_then(|kc| kc.get_enum())
+        .is_some_and(|k| buf.released(k))
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_moved(buffer: &EventBuffer) -> Box<Mouse> {
-    Box::new(buffer.mouse_moved())
+pub extern "C" fn mouse_moved(buffer: *const EventBuffer) -> Box<Mouse> {
+    let pos = unsafe { buffer.as_ref() }
+        .map(EventBuffer::mouse_moved)
+        .unwrap_or(Mouse { x: 0, y: 0 });
+    Box::new(pos)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_pressed_left(buffer: &EventBuffer) -> bool {
-    buffer.mouse_pressed_left()
+pub extern "C" fn mouse_pressed_left(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_left)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_pressed_right(buffer: &EventBuffer) -> bool {
-    buffer.mouse_pressed_right()
+pub extern "C" fn mouse_pressed_right(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_right)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_released_left(buffer: &EventBuffer) -> bool {
-    buffer.mouse_released_left()
+pub extern "C" fn mouse_released_left(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_left)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_released_right(buffer: &EventBuffer) -> bool {
-    buffer.mouse_released_right()
+pub extern "C" fn mouse_released_right(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_right)
 }
 
 pub struct ConsoleInput {
@@ -417,7 +471,10 @@ pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
 }
 
 #[no_mangle]
-pub extern "C" fn console_is_closed(console: &ConsoleInput) -> bool {
+pub extern "C" fn console_is_closed(console: *const ConsoleInput) -> bool {
+    let Some(console) = (unsafe { console.as_ref() }) else {
+        return true;
+    };
     *console
         .finished
         .lock()
@@ -425,7 +482,10 @@ pub extern "C" fn console_is_closed(console: &ConsoleInput) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn read_console_buffer(console: &ConsoleInput) -> *mut libc::c_char {
+pub extern "C" fn read_console_buffer(console: *const ConsoleInput) -> *mut libc::c_char {
+    let Some(console) = (unsafe { console.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
     let mut mutex = console
         .buffer
         .lock()
@@ -434,6 +494,15 @@ pub extern "C" fn read_console_buffer(console: &ConsoleInput) -> *mut libc::c_ch
     match CString::new(retval) {
         Ok(s) => s.into_raw(),
         Err(e) => panic!("Unable to read console buffer: {:?}", e),
+    }
+}
+
+/// `extern void free_console_buffer(char* buffer);`
+#[no_mangle]
+pub extern "C" fn free_console_buffer(ptr: *mut libc::c_char) {
+    if !ptr.is_null() {
+        let s = unsafe { CString::from_raw(ptr) };
+        drop(s);
     }
 }
 

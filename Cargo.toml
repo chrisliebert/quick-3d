@@ -11,8 +11,10 @@ include = [
 	"src/camera.rs",
 	"src/common.rs",
 	"src/dbloader.rs",
+	"src/display.rs",
 	"src/input.rs",
 	"src/lib.rs",
+	"src/objloader.rs",
 	"src/renderer.rs",
 	"src/scene.rs",
 	"src/scenegraph.rs",
@@ -53,7 +55,7 @@ winit = "0.30"
 raw-window-handle = "0.6"
 glam = { version = "0.25", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }
 flate2 = "1.1"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }

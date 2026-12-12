@@ -4,20 +4,67 @@
 use std::ffi::CStr;
 #[cfg(feature = "sqlite")]
 use std::io::{Error, ErrorKind};
-#[cfg(feature = "sqlite")]
 use std::path::Path;
 
 #[cfg(feature = "sqlite")]
 use glam::Mat4;
+use image::{DynamicImage, ImageFormat, ImageResult};
 #[cfg(feature = "sqlite")]
 use rusqlite::{params, Connection};
 #[cfg(feature = "sqlite")]
 use std::cell::RefCell;
 
+use crate::common::ImageBlob;
 #[cfg(feature = "sqlite")]
-use crate::common::{ImageBlob, Material, Mesh, Vertex8f32};
+use crate::common::{Material, Mesh, Vertex8f32};
+use crate::objloader::sanitize_png_bytes;
 #[cfg(feature = "sqlite")]
 use crate::scene::Scene;
+
+/// Detect an [`image::ImageFormat`] from a texture name or file path extension
+/// (case-insensitive, supporting both `/` and `\` separators).
+pub fn detect_image_format(name_or_path: &str) -> Option<ImageFormat> {
+    let file_name = name_or_path.rsplit(['/', '\\']).next()?;
+    let ext = Path::new(file_name).extension()?;
+    ImageFormat::from_extension(ext)
+}
+
+fn decode_with_png_sanitize(bytes: &[u8], format: Option<ImageFormat>) -> ImageResult<DynamicImage> {
+    let try_decode = |buf: &[u8]| match format {
+        Some(fmt) => image::load_from_memory_with_format(buf, fmt),
+        None => image::load_from_memory(buf),
+    };
+    try_decode(bytes).or_else(|orig_err| {
+        if matches!(format, None | Some(ImageFormat::Png)) {
+            if let Some(clean) = sanitize_png_bytes(bytes) {
+                return try_decode(&clean);
+            }
+        }
+        Err(orig_err)
+    })
+}
+
+/// Decode raw texture bytes using the file extension from `name_or_path` when recognized,
+/// falling back to header/magic-byte detection when the extension is absent, unknown, or mismatched.
+pub fn decode_image_bytes(name_or_path: &str, bytes: &[u8]) -> ImageResult<DynamicImage> {
+    if let Some(fmt) = detect_image_format(name_or_path) {
+        match decode_with_png_sanitize(bytes, Some(fmt)) {
+            Ok(img) => return Ok(img),
+            Err(ext_err) => {
+                if let Ok(img) = decode_with_png_sanitize(bytes, None) {
+                    return Ok(img);
+                }
+                return Err(ext_err);
+            }
+        }
+    }
+    decode_with_png_sanitize(bytes, None)
+}
+
+/// Decode an [`ImageBlob`] using its `name` extension, falling back to content sniffing.
+pub fn decode_image_blob(blob: &ImageBlob) -> ImageResult<DynamicImage> {
+    decode_image_bytes(&blob.name, &blob.image)
+}
 
 /// SQLite database loader for scenes and shaders.
 pub struct DBLoader {
@@ -30,6 +77,7 @@ pub struct DBLoader {
 pub enum DBLoaderError {
     IoError(Error),
     DBError(rusqlite::Error),
+    InvalidData(String),
 }
 
 pub struct SceneNodeTableRow {
@@ -83,7 +131,9 @@ impl DBLoader {
             vertices.push(vertex.map_err(DBLoaderError::DBError)?);
         }
         if vertices.is_empty() {
-            panic!("No vertices defined in database");
+            return Err(DBLoaderError::InvalidData(
+                "No vertices defined in database".to_string(),
+            ));
         }
 
         let mut material_stmt = conn
@@ -116,29 +166,45 @@ impl DBLoader {
         let scene_node_iter = scene_node_stmt
             .query_map(params![], |row| {
                 let material_id: i32 = row.get(1)?;
-                Ok(SceneNodeTableRow {
+                Ok((material_id, SceneNodeTableRow {
                     name: row.get(0)?,
-                    material_index: material_id as usize - 1,
+                    material_index: material_id.saturating_sub(1) as usize,
                     start_position: row.get(2)?,
                     end_position: row.get(3)?,
                     radius: row.get(4)?,
                     center_x: row.get(5)?,
                     center_y: row.get(6)?,
                     center_z: row.get(7)?,
-                })
+                }))
             })
             .map_err(DBLoaderError::DBError)?;
 
         for scene_node in scene_node_iter {
-            let sn = scene_node.map_err(DBLoaderError::DBError)?;
-            let slice = &vertices[sn.start_position as usize..sn.end_position as usize];
-            if sn.material_index >= materials.len() {
-                panic!("Material index {} out of bounds", sn.material_index);
+            let (raw_mat_id, sn) = scene_node.map_err(DBLoaderError::DBError)?;
+            if raw_mat_id <= 0 || sn.material_index >= materials.len() {
+                return Err(DBLoaderError::InvalidData(format!(
+                    "Material id {} out of bounds",
+                    raw_mat_id
+                )));
             }
+            if sn.start_position < 0
+                || sn.end_position < sn.start_position
+                || (sn.end_position as usize) > vertices.len()
+            {
+                return Err(DBLoaderError::InvalidData(format!(
+                    "Invalid vertex slice {}..{} for mesh '{}' (vertices: {})",
+                    sn.start_position,
+                    sn.end_position,
+                    sn.name,
+                    vertices.len()
+                )));
+            }
+            let slice = &vertices[sn.start_position as usize..sn.end_position as usize];
             meshes.push(Mesh {
                 name: sn.name,
-                material_index: sn.material_index,
                 vertices: slice.to_vec(),
+                indices: Vec::new(),
+                material_index: sn.material_index,
                 radius: sn.radius as f32,
                 center: [sn.center_x as f32, sn.center_y as f32, sn.center_z as f32],
                 matrix: RefCell::new(Mat4::IDENTITY),
@@ -221,6 +287,7 @@ pub extern "C" fn free_db_loader(_ptr: *mut libc::c_void) {
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DBLoader> {
+    assert!(!filename_cstr.is_null(), "filename pointer must not be null");
     let filename = unsafe { CStr::from_ptr(filename_cstr).to_string_lossy().into_owned() };
     let dbloader = DBLoader::new(&filename).expect("Unable to create database loader");
     println!("Loaded {}", &filename);
@@ -231,4 +298,158 @@ pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DB
 #[no_mangle]
 pub extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> Box<libc::c_void> {
     panic!("The SQLite feature is not enabled");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
+    use super::*;
+
+    fn encode_test_rgba(format: ImageFormat) -> (RgbaImage, Vec<u8>) {
+        let mut rgba = RgbaImage::new(2, 2);
+        rgba.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        rgba.put_pixel(1, 0, Rgba([0, 255, 0, 255]));
+        rgba.put_pixel(0, 1, Rgba([0, 0, 255, 255]));
+        rgba.put_pixel(1, 1, Rgba([255, 255, 0, 255]));
+
+        let mut buf = Vec::new();
+        let img = if format == ImageFormat::Jpeg {
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba.clone()).to_rgb8())
+        } else {
+            DynamicImage::ImageRgba8(rgba.clone())
+        };
+        img.write_to(&mut Cursor::new(&mut buf), format)
+            .unwrap_or_else(|e| panic!("failed to encode {:?} test fixture: {:?}", format, e));
+        (rgba, buf)
+    }
+
+    #[test]
+    fn test_detect_image_format_extensions_and_case() {
+        assert_eq!(detect_image_format("albedo.png"), Some(ImageFormat::Png));
+        assert_eq!(detect_image_format("TEXTURE.PNG"), Some(ImageFormat::Png));
+        assert_eq!(detect_image_format("wood.jpg"), Some(ImageFormat::Jpeg));
+        assert_eq!(detect_image_format("DIR/SUB/PHOTO.JPG"), Some(ImageFormat::Jpeg));
+        assert_eq!(
+            detect_image_format("textures\\chair\\Wood.JPEG"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(detect_image_format("decal.tga"), Some(ImageFormat::Tga));
+        assert_eq!(detect_image_format("models\\Mask.TGA"), Some(ImageFormat::Tga));
+        assert_eq!(detect_image_format("ui.bmp"), Some(ImageFormat::Bmp));
+        assert_eq!(detect_image_format("Hud.BmP"), Some(ImageFormat::Bmp));
+
+        assert_eq!(detect_image_format(""), None);
+        assert_eq!(detect_image_format("no_extension"), None);
+        assert_eq!(detect_image_format("dir.png/no_ext"), None);
+        assert_eq!(detect_image_format("dir.jpg\\no_ext"), None);
+        assert_eq!(detect_image_format("trailing_dot."), None);
+        assert_eq!(detect_image_format("texture.unknown_ext"), None);
+        assert_eq!(detect_image_format(".png"), None);
+    }
+
+    #[test]
+    fn test_decode_image_bytes_formats_and_tga_extension() {
+        for (ext_name, fmt, lossless) in [
+            ("textures/diffuse.PNG", ImageFormat::Png, true),
+            ("textures\\albedo.JPG", ImageFormat::Jpeg, false),
+            ("textures/albedo.jpeg", ImageFormat::Jpeg, false),
+            ("textures/mask.TGA", ImageFormat::Tga, true),
+            ("textures\\hud.BmP", ImageFormat::Bmp, true),
+        ] {
+            let (expected_rgba, encoded) = encode_test_rgba(fmt);
+            if fmt == ImageFormat::Tga {
+                // TGA lacks magic bytes, so extensionless guessing fails while extension detection works.
+                assert!(
+                    image::load_from_memory(&encoded).is_err(),
+                    "expected TGA magic-byte guessing to fail without extension"
+                );
+            }
+            let blob = ImageBlob {
+                name: ext_name.to_string(),
+                image: encoded,
+            };
+            let decoded = decode_image_blob(&blob)
+                .unwrap_or_else(|e| panic!("decode_image_blob({}) failed: {:?}", ext_name, e));
+            let decoded_rgba = decoded.to_rgba8();
+            assert_eq!(decoded_rgba.dimensions(), (2, 2));
+            if lossless {
+                assert_eq!(decoded_rgba.as_raw(), expected_rgba.as_raw());
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_image_bytes_fallbacks_and_malformed_inputs() {
+        let (expected_rgba, png_bytes) = encode_test_rgba(ImageFormat::Png);
+        let (_jpg_rgba, jpg_bytes) = encode_test_rgba(ImageFormat::Jpeg);
+
+        // Missing or unknown extensions fall back to content sniffing.
+        let no_ext = decode_image_bytes("no_extension", &png_bytes)
+            .expect("missing extension should fall back to magic bytes");
+        assert_eq!(no_ext.to_rgba8().as_raw(), expected_rgba.as_raw());
+
+        let unknown_ext = decode_image_bytes("blob.custom_tex", &png_bytes)
+            .expect("unknown extension should fall back to magic bytes");
+        assert_eq!(unknown_ext.to_rgba8().as_raw(), expected_rgba.as_raw());
+
+        // Mismatched extension (JPEG payload named .png) falls back to content sniffing.
+        let mismatched = decode_image_bytes("mislabeled.png", &jpg_bytes)
+            .expect("mismatched extension should fall back to magic bytes");
+        assert_eq!(mismatched.to_rgba8().dimensions(), (2, 2));
+
+        // Corrupt or empty buffers fail cleanly without panicking.
+        assert!(decode_image_bytes("bad.png", b"not-a-png").is_err());
+        assert!(decode_image_bytes("bad.tga", b"12").is_err());
+        assert!(decode_image_bytes("empty.jpg", &[]).is_err());
+        assert!(decode_image_bytes("empty_unknown", &[]).is_err());
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn test_decode_image_bytes_sanitizes_duplicate_iccp_png() {
+        let (expected_rgba, png_bytes) = encode_test_rgba(ImageFormat::Png);
+        // PNG header (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = 33 bytes
+        assert!(png_bytes.len() > 33);
+        let iccp_payload = b"icc\0\0\x78\x9c\x03\x00\x00\x00\x00\x01";
+        let iccp_chunk = build_png_chunk(b"iCCP", iccp_payload);
+        let bad_second_iccp = build_png_chunk(b"iCCP", b"bad");
+
+        let mut dup_png = Vec::with_capacity(png_bytes.len() + iccp_chunk.len() + bad_second_iccp.len());
+        dup_png.extend_from_slice(&png_bytes[..33]);
+        dup_png.extend_from_slice(&iccp_chunk);
+        dup_png.extend_from_slice(&bad_second_iccp);
+        dup_png.extend_from_slice(&png_bytes[33..]);
+
+        let sanitized = sanitize_png_bytes(&dup_png)
+            .expect("sanitize_png_bytes should strip duplicate iCCP chunks");
+        assert_eq!(sanitized.len(), png_bytes.len() + iccp_chunk.len());
+
+        let decoded = decode_image_bytes("textures/dup_iccp.PNG", &dup_png)
+            .expect("decode_image_bytes should decode PNG with duplicate iCCP chunks");
+        assert_eq!(decoded.to_rgba8().as_raw(), expected_rgba.as_raw());
+    }
 }

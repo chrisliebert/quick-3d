@@ -74,8 +74,12 @@ void main() {
         ? texture(diffuseTex, fragTexCoord)
         : vec4(1.0);
 
-    vec3 n = normalize(fragNormal);
-    vec3 l = normalize(ubo.lightPos.xyz);
+    float nLenSq = dot(fragNormal, fragNormal);
+    vec3 n = (nLenSq > 1e-12) ? (fragNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+    float lLenSq = dot(ubo.lightPos.xyz, ubo.lightPos.xyz);
+    vec3 l = (lLenSq > 1e-12)
+        ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
+        : normalize(vec3(0.3, 0.8, 0.4));
 
     float ambient = 0.25;
     float diffuse = max(dot(n, l), 0.0);

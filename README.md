@@ -26,9 +26,21 @@ A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan
 | **Skyboxes (Procedural & Cubemap)** | Supported | Built-in procedural Rayleigh/Mie daytime sky & smooth domain-warped cumulus clouds aligned with the sun direction, plus automatic cubemap loading from `textures/skybox/` or runtime upload via `Renderer::set_skybox_cubemap_faces`. |
 | **Directional Shadow Mapping** | Supported | Dedicated `D32_SFLOAT` (`2048×2048`) shadow depth pass with scene-anchored orthographic matrix and 16-sample Poisson disk PCF filtering. |
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
-| **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
+| **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, PNG/JPEG/TGA/BMP decoding (`dbloader`), duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
-| **Language Wrappers (`ffi/`)** | Legacy / In-Progress | Historical SWIG/C/Lua/Python/Java/C# wrapper scaffolding under `ffi/` (see `docs/backlog.md` for API modernization status). |
+| **Language Bindings (`ffi/`)** | Modernized (C, Python, Lua, Java) · Legacy (C#) | 52-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), and [`ffi/Java`](ffi/Java) bindings; [`ffi/CSharp`](ffi/CSharp) remains legacy ([FFI guide](docs/ffi.md)). |
+| **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
+| **Cross-Platform CI** | Supported | GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu and Windows. |
+
+## Language Bindings (`ffi/`)
+
+`quick-3d` exposes 52 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples):
+
+- **C11 ([`ffi/C`](ffi/C)):** CMake (`>= 3.16`) static or shared linking; verify with `cargo test --manifest-path ffi/C/Cargo.toml`.
+- **Python 3 ([`ffi/Python`](ffi/Python)):** SWIG wrapper with automatic `ctypes` fallback; verify with `python -B ffi/Python/test.py --headless` or `cargo test --manifest-path ffi/Python/Cargo.toml`.
+- **Lua / LuaJIT ([`ffi/Lua`](ffi/Lua/README.md)):** LuaJIT `ffi.cdef` or SWIG module; verify with `cargo test --manifest-path ffi/Lua/Cargo.toml`.
+- **Java 11 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI; verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
+- **C# ([`ffi/CSharp`](ffi/CSharp)):** Historical 2016 SWIG scaffolding (legacy; not updated to `quick3d.h` v0.2.0).
 
 ---
 
@@ -52,6 +64,10 @@ cargo test
 ```
 
 *(If building with the optional SQLite feature: `cargo check --features sqlite`.)*
+
+### Android (`NativeActivity` + Vulkan)
+
+See [docs/android.md](docs/android.md) and the reference project under [docs/examples/android/](docs/examples/android/) for `cargo-ndk` setup, `winit 0.30` `AndroidApp` lifecycle integration, Vulkan validation layers, APK asset packaging (`test.bin.gz` / `.spv`), and `surface_alpha` notes.
 
 ---
 
@@ -85,7 +101,7 @@ cargo run --features sqlite --example example path/to/scene.db
 
 By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag`). To supply a custom cubemap instead:
 
-1. Place six square `.png` or `.jpg` face textures inside `textures/skybox/` using one of the supported naming conventions:
+1. Place six square `.png`, `.jpg`/`.jpeg`, `.tga`, or `.bmp` face textures inside `textures/skybox/` using one of the supported naming conventions:
    * `px`, `nx`, `py`, `ny`, `pz`, `nz`
    * `right`, `left`, `top`, `bottom`, `front`, `back`
    * `posx`, `negx`, `posy`, `negy`, `posz`, `negz`

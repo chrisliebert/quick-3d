@@ -1,5 +1,7 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
@@ -55,10 +57,21 @@ impl ApplicationHandler for EventCollector {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {}
 }
 
+/// Guard tracking whether a `Display` currently has an active Vulkan `Renderer`.
+#[derive(Debug)]
+pub struct DisplayRendererGuard(Arc<AtomicBool>);
+
+impl Drop for DisplayRendererGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Cross-platform window and event loop wrapper backed by `winit 0.30`.
 pub struct Display {
     event_loop: EventLoop<()>,
     window: Window,
+    has_active_renderer: Arc<AtomicBool>,
 }
 
 impl Display {
@@ -88,7 +101,26 @@ impl Display {
             .window
             .ok_or_else(|| "winit did not emit Resumed to create window".to_string())?;
 
-        Ok(Self { event_loop, window })
+        Ok(Self {
+            event_loop,
+            window,
+            has_active_renderer: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Reserve exclusive surface/swapchain ownership for a `Renderer` attached to this `Display`.
+    pub fn acquire_renderer_guard(&self) -> Result<DisplayRendererGuard, String> {
+        self.has_active_renderer
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| DisplayRendererGuard(Arc::clone(&self.has_active_renderer)))
+            .map_err(|_| {
+                "display already has an active Renderer/swapchain; free the existing Renderer before creating another".to_string()
+            })
+    }
+
+    /// Returns whether a `Renderer` currently owns a surface/swapchain on this `Display`.
+    pub fn has_active_renderer(&self) -> bool {
+        self.has_active_renderer.load(Ordering::Acquire)
     }
 
     /// Non-blocking poll of pending window events.

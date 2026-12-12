@@ -1,5 +1,6 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
+#[cfg(feature = "sqlite")]
 use std::ffi::CStr;
 use std::fs;
 use std::io;
@@ -148,10 +149,12 @@ pub extern "C" fn free_shader(ptr: *mut Shader) {
 #[no_mangle]
 pub extern "C" fn get_shader_from_dbloader(
     shader_name_cstr: *const libc::c_char,
-    dbloader: &DBLoader,
+    dbloader: *const DBLoader,
     _display: *const libc::c_void,
 ) -> Box<Shader> {
-    let shader_name = unsafe { CStr::from_ptr(shader_name_cstr).to_string_lossy().into_owned() };
+    assert!(!dbloader.is_null(), "dbloader pointer must not be null");
+    let dbloader = unsafe { &*dbloader };
+    let shader_name = crate::cstr_to_string(shader_name_cstr, "shader_name");
     let shader = Shader::from_dbloader(&shader_name, dbloader)
         .expect("Unable to load shader from database");
     Box::new(shader)
@@ -174,8 +177,8 @@ pub extern "C" fn get_shader_from_source(
     fragment_cstr: *const libc::c_char,
     _display: *const libc::c_void,
 ) -> Box<Shader> {
-    let vertex = unsafe { CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned() };
-    let fragment = unsafe { CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned() };
+    let vertex = crate::cstr_to_string(vertex_cstr, "vertex");
+    let fragment = crate::cstr_to_string(fragment_cstr, "fragment");
     let shader = Shader::from_source(&vertex, &fragment).expect("Unable to create shader");
     Box::new(shader)
 }
@@ -187,7 +190,10 @@ pub extern "C" fn shader_source_is_valid(
     fragment_cstr: *const libc::c_char,
     _display: *const libc::c_void,
 ) -> bool {
-    let vertex = unsafe { CStr::from_ptr(vertex_cstr).to_string_lossy().into_owned() };
-    let fragment = unsafe { CStr::from_ptr(fragment_cstr).to_string_lossy().into_owned() };
+    if vertex_cstr.is_null() || fragment_cstr.is_null() {
+        return false;
+    }
+    let vertex = unsafe { std::ffi::CStr::from_ptr(vertex_cstr).to_string_lossy() };
+    let fragment = unsafe { std::ffi::CStr::from_ptr(fragment_cstr).to_string_lossy() };
     Shader::from_source(&vertex, &fragment).is_ok()
 }

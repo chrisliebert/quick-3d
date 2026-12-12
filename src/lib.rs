@@ -19,11 +19,12 @@ use std::ffi::CStr;
 use std::time::Duration;
 
 use display::Display;
+use scene::{Scene, SceneError};
 
-#[cfg(feature = "sqlite")]
-use dbloader::DBLoader;
-#[cfg(feature = "sqlite")]
-use scene::Scene;
+pub(crate) fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
+    assert!(!ptr.is_null(), "{} pointer must not be null", label);
+    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
 
 #[cfg(feature = "sqlite")]
 #[link(name = "tinyobjloader", kind = "static")]
@@ -35,83 +36,93 @@ extern "C" {
 
 #[cfg(feature = "sqlite")]
 #[no_mangle]
-pub fn obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
+pub extern "C" fn obj2sqlite(
+    wavefront_file: *const libc::c_char,
+    database_file: *const libc::c_char,
+) {
+    assert!(!wavefront_file.is_null(), "wavefront_file pointer must not be null");
+    assert!(!database_file.is_null(), "database_file pointer must not be null");
     unsafe { wavefrontToSQLite(wavefront_file, database_file) };
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
-pub fn obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
+pub extern "C" fn obj2sqlite(
+    wavefront_file: *const libc::c_char,
+    database_file: *const libc::c_char,
+) {
+    let filename1 = cstr_to_string(wavefront_file, "wavefront_file");
+    let filename2 = cstr_to_string(database_file, "database_file");
     panic!(
         "Unable to convert {} to {}, the SQLite feature is not enabled.",
         filename1, filename2
     );
 }
 
-#[cfg(feature = "sqlite")]
-#[no_mangle]
-pub fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
-    use std::ffi::CString;
-    let filename = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let binfile_str = unsafe { CStr::from_ptr(binfile).to_string_lossy().into_owned() };
-    let database_file = format!("{}.db", filename);
-    let sqlite_file = CString::new(database_file).expect("unable to parse file name");
-    obj2sqlite(wavefront_file, sqlite_file.as_ptr());
-    let scene: Scene = DBLoader::new(sqlite_file.to_str().expect("Invalid UTF-8 path"))
-        .expect("Unable to create database loader")
-        .load_scene()
-        .expect("Unable to load scene from SQLite");
-    scene
-        .to_binary_file(binfile_str.clone())
-        .unwrap_or_else(|e| panic!("Unable to save binary file {}: {:?}", binfile_str, e));
-    println!("Saved {}", binfile_str);
+fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
+    // Legacy .bin/.bin.gz streams only encode vertex arrays without index buffers,
+    // so expand indexed OBJ meshes into triangle lists before saving.
+    let meshes = scene
+        .meshes
+        .into_iter()
+        .map(|mut mesh| {
+            if !mesh.indices.is_empty() {
+                let mut expanded = Vec::with_capacity(mesh.indices.len());
+                for &idx in &mesh.indices {
+                    if let Some(&v) = mesh.vertices.get(idx as usize) {
+                        expanded.push(v);
+                    }
+                }
+                mesh.vertices = expanded;
+                mesh.indices.clear();
+            }
+            mesh
+        })
+        .collect();
+    Scene {
+        materials: scene.materials,
+        meshes,
+        images: scene.images,
+    }
 }
 
-#[cfg(not(feature = "sqlite"))]
-#[no_mangle]
-pub fn obj2bin(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
-    panic!(
-        "Unable to convert {} to {}, the SQLite feature is not enabled.",
-        filename1, filename2
-    );
+fn convert_obj_file<F>(
+    wavefront_file: *const libc::c_char,
+    out_file: *const libc::c_char,
+    kind: &str,
+    save: F,
+) where
+    F: FnOnce(&Scene, String) -> Result<(), SceneError>,
+{
+    let filename = cstr_to_string(wavefront_file, "wavefront_file");
+    let out_str = cstr_to_string(out_file, "filename");
+    let scene = Scene::from_obj_file(&filename)
+        .unwrap_or_else(|e| panic!("Unable to load OBJ file {}: {:?}", filename, e));
+    let legacy_scene = scene_with_unindexed_triangles(scene);
+    save(&legacy_scene, out_str.clone())
+        .unwrap_or_else(|e| panic!("Unable to save {} {}: {:?}", kind, out_str, e));
+    println!("Saved {}", out_str);
 }
 
-#[cfg(feature = "sqlite")]
+/// `extern void obj2bin(const char* wavefront, const char* filename);`
 #[no_mangle]
-pub fn obj2compressed(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
-    use std::ffi::CString;
-    let filename = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let binfile_str = unsafe { CStr::from_ptr(binfile).to_string_lossy().into_owned() };
-    let database_file = format!("{}.db", filename);
-    let sqlite_file = CString::new(database_file).expect("unable to parse file name");
-    obj2sqlite(wavefront_file, sqlite_file.as_ptr());
-    let scene: Scene = DBLoader::new(sqlite_file.to_str().expect("Invalid UTF-8 path"))
-        .expect("Unable to create database loader")
-        .load_scene()
-        .expect("Unable to load scene from SQLite");
-    scene
-        .to_compressed_binary_file(binfile_str.clone())
-        .unwrap_or_else(|e| {
-            panic!(
-                "Unable to save compressed binary file {}: {:?}",
-                binfile_str, e
-            )
-        });
-    println!("Saved {}", binfile_str);
+pub extern "C" fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
+    convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
+        scene.to_binary_file(path)
+    });
 }
 
-#[cfg(not(feature = "sqlite"))]
+/// `extern void obj2compressed(const char* wavefront, const char* filename);`
 #[no_mangle]
-pub fn obj2compressed(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-    let filename1 = unsafe { CStr::from_ptr(wavefront_file).to_string_lossy().into_owned() };
-    let filename2 = unsafe { CStr::from_ptr(database_file).to_string_lossy().into_owned() };
-    panic!(
-        "Unable to convert {} to {}, the SQLite feature is not enabled.",
-        filename1, filename2
+pub extern "C" fn obj2compressed(
+    wavefront_file: *const libc::c_char,
+    binfile: *const libc::c_char,
+) {
+    convert_obj_file(
+        wavefront_file,
+        binfile,
+        "compressed binary file",
+        |scene, path| scene.to_compressed_binary_file(path),
     );
 }
 
@@ -121,7 +132,7 @@ pub extern "C" fn create_display(
     screen_height: i32,
     title: *const libc::c_char,
 ) -> Box<Display> {
-    let window_title = unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() };
+    let window_title = cstr_to_string(title, "title");
     let display = Display::new(
         screen_width.max(1) as u32,
         screen_height.max(1) as u32,
@@ -138,7 +149,7 @@ pub extern "C" fn create_hidden_display(
     screen_height: i32,
     title: *const libc::c_char,
 ) -> Box<Display> {
-    let window_title = unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() };
+    let window_title = cstr_to_string(title, "title");
     let display = Display::new(
         screen_width.max(1) as u32,
         screen_height.max(1) as u32,
@@ -170,18 +181,23 @@ pub extern "C" fn thread_yield() {
 }
 
 #[no_mangle]
-pub extern "C" fn window_hide(display: &Display) {
-    display.hide();
+pub extern "C" fn window_hide(display: *const Display) {
+    if let Some(d) = unsafe { display.as_ref() } {
+        d.hide();
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn window_show(display: &Display) {
-    display.show();
+pub extern "C" fn window_show(display: *const Display) {
+    if let Some(d) = unsafe { display.as_ref() } {
+        d.show();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::path::Path;
 
     use flate2::read::ZlibDecoder;
     use flate2::write::ZlibEncoder;
@@ -193,8 +209,9 @@ mod tests {
     use crate::camera::Camera;
     use crate::common::calculate_bounding_sphere;
     use crate::input::EventBuffer;
+    use crate::objloader::load_obj_scene;
     use crate::renderer::fit_directional_shadow_matrix;
-    use crate::scene::Scene;
+    use crate::scene::{Scene, SceneError};
     use crate::scenegraph::{CullBvh, SceneGraph};
     use crate::shader::Shader;
 
@@ -358,10 +375,35 @@ mod tests {
             .all(|v| v.iter().all(|&c| (c - 1.0).abs() < 1e-6 || (c + 1.0).abs() < 1e-6)));
     }
 
+    fn load_obj_if_present_with<'a, F>(path: &'a Path, loader: F) -> Option<Scene>
+    where
+        F: FnOnce(&'a Path) -> Result<Scene, SceneError>,
+    {
+        if !path.is_file() {
+            return None;
+        }
+        Some(
+            loader(path)
+                .unwrap_or_else(|e| panic!("Unable to load {}: {:?}", path.display(), e)),
+        )
+    }
+
+    fn load_obj_if_present(path: &Path) -> Option<Scene> {
+        load_obj_if_present_with(path, Scene::from_obj_file)
+    }
+
     #[test]
     fn test_load_sdlgl3_wavefront_beach_scene() {
-        let scene = Scene::from_obj_file("models/scene.obj")
-            .expect("Unable to load sdlgl3-wavefront sample scene");
+        // models/scene.obj is gitignored and absent in fresh CI checkouts.
+        let beach_obj = Path::new("models/scene.obj");
+        let Some(scene) = load_obj_if_present(beach_obj) else {
+            eprintln!(
+                "skipping {} assertions: gitignored asset is absent",
+                beach_obj.display()
+            );
+            return;
+        };
+
         assert_eq!(scene.meshes.len(), 28);
         assert!(scene.images.len() >= 10);
         assert!(scene.meshes.iter().all(|m| !m.indices.is_empty()));
@@ -373,5 +415,162 @@ mod tests {
             .materials
             .iter()
             .any(|m| m.diffuse_texname == "cloth_ball/Striped_cotton_01_diffuse_xtm.png"));
+    }
+
+    #[test]
+    fn test_load_obj_if_present_missing_and_tracked_fixture() {
+        let missing = Path::new("models/__nonexistent_ci_scene__.obj");
+        assert!(load_obj_if_present(missing).is_none());
+        assert!(load_obj_if_present_with(missing, |_| {
+            unreachable!("loader must not run when OBJ file is absent")
+        })
+        .is_none());
+
+        let tracked_obj = Path::new("ffi/Lua/models/test.obj");
+        assert!(
+            tracked_obj.is_file(),
+            "expected tracked OBJ fixture at {}",
+            tracked_obj.display()
+        );
+        let scene = load_obj_if_present_with(tracked_obj, load_obj_scene)
+            .expect("tracked OBJ fixture should load via load_obj_if_present_with");
+        assert_eq!(scene.meshes.len(), 4);
+        assert!(scene.meshes.iter().all(|m| !m.indices.is_empty()));
+        assert!(scene.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Plane"));
+        assert!(scene.materials.iter().any(|m| m.name == "Material.001"));
+    }
+
+    #[test]
+    fn test_ffi_null_and_invalid_keycode_safety() {
+        use std::ffi::CString;
+
+        assert!(!crate::input::display_closed(std::ptr::null()));
+        assert!(crate::input::events_empty(std::ptr::null()));
+        crate::input::print_events(std::ptr::null());
+        assert!(!crate::input::key_pressed(std::ptr::null(), 0));
+        assert!(!crate::input::key_released(std::ptr::null(), -1));
+        assert!(!crate::input::mouse_pressed_left(std::ptr::null()));
+        assert!(!crate::input::mouse_pressed_right(std::ptr::null()));
+        assert!(!crate::input::mouse_released_left(std::ptr::null()));
+        assert!(!crate::input::mouse_released_right(std::ptr::null()));
+        assert!(crate::input::console_is_closed(std::ptr::null()));
+        assert!(crate::input::read_console_buffer(std::ptr::null()).is_null());
+
+        crate::window_hide(std::ptr::null());
+        crate::window_show(std::ptr::null());
+        assert!(!crate::shader::shader_source_is_valid(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null()
+        ));
+
+        assert!(crate::input::KeyCode::from_raw(-1).is_none());
+        assert!(crate::input::KeyCode::from_raw(149).is_none());
+        assert_eq!(
+            crate::input::KeyCode::from_raw(crate::input::KeyCode::YEN as i32),
+            Some(crate::input::KeyCode::YEN)
+        );
+
+        let raw = CString::new("hello").unwrap().into_raw();
+        crate::input::free_console_buffer(raw);
+        crate::input::free_console_buffer(std::ptr::null_mut());
+
+        crate::renderer::renderer_set_skybox_enabled(std::ptr::null(), true);
+        assert!(!crate::renderer::renderer_is_skybox_enabled(
+            std::ptr::null()
+        ));
+        crate::renderer::free_renderer(std::ptr::null_mut());
+        crate::camera::free_camera(std::ptr::null_mut());
+        crate::free_display(std::ptr::null_mut());
+        crate::shader::free_shader(std::ptr::null_mut());
+        crate::input::free_events(std::ptr::null_mut());
+        crate::input::free_mouse(std::ptr::null_mut());
+        crate::input::wait_console_quit(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn test_ffi_camera_look_at_and_set_aspect() {
+        let cam_box = crate::camera::camera_look_at(1280.0, 720.0, 7.2, 4.6, 11.2, 1.0, 1.2, 1.4);
+        let expected_dir = (Vec3::new(1.0, 1.2, 1.4) - Vec3::new(7.2, 4.6, 11.2)).normalize();
+        assert!(cam_box.direction.is_finite());
+        assert!((cam_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
+        assert!(cam_box.direction.dot(expected_dir) > 0.999);
+        let aspect_16_9 = cam_box.projection_matrix[1][1] / cam_box.projection_matrix[0][0];
+        assert!((aspect_16_9 - (16.0 / 9.0)).abs() < 1e-4);
+
+        let raw_cam = Box::into_raw(cam_box);
+        let resized_box = crate::camera::camera_set_aspect(raw_cam, 800.0, 600.0);
+        let aspect_4_3 = resized_box.projection_matrix[1][1] / resized_box.projection_matrix[0][0];
+        assert!((aspect_4_3 - (4.0 / 3.0)).abs() < 1e-4);
+        assert!((resized_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
+        assert!(resized_box.direction.dot(expected_dir) > 0.999);
+
+        let fallback_box = crate::camera::camera_set_aspect(Box::into_raw(resized_box), 0.0, -10.0);
+        let aspect_fallback =
+            fallback_box.projection_matrix[1][1] / fallback_box.projection_matrix[0][0];
+        assert!((aspect_fallback - (16.0 / 9.0)).abs() < 1e-4);
+        crate::camera::free_camera(Box::into_raw(fallback_box));
+    }
+
+    #[test]
+    fn test_ffi_obj2bin_and_obj2compressed_headless() {
+        use std::ffi::CString;
+        use std::fs;
+        use std::path::PathBuf;
+
+        struct TempGuard(PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let tracked_obj = Path::new("ffi/Lua/models/test.obj");
+        assert!(
+            tracked_obj.is_file(),
+            "expected tracked OBJ fixture at {}",
+            tracked_obj.display()
+        );
+
+        let pid = std::process::id();
+        let bin_guard = TempGuard(std::env::temp_dir().join(format!("quick3d_ffi_obj2bin_{}.bin", pid)));
+        let gz_guard = TempGuard(
+            std::env::temp_dir().join(format!("quick3d_ffi_obj2compressed_{}.bin.gz", pid)),
+        );
+
+        let obj_cstr = CString::new(tracked_obj.to_str().unwrap()).unwrap();
+        let bin_cstr = CString::new(bin_guard.0.to_str().unwrap()).unwrap();
+        let gz_cstr = CString::new(gz_guard.0.to_str().unwrap()).unwrap();
+
+        crate::obj2bin(obj_cstr.as_ptr(), bin_cstr.as_ptr());
+        crate::obj2compressed(obj_cstr.as_ptr(), gz_cstr.as_ptr());
+
+        assert!(bin_guard.0.is_file());
+        assert!(gz_guard.0.is_file());
+
+        let decoded_bin = Scene::from_binary_file(bin_guard.0.to_string_lossy().into_owned())
+            .expect("from_binary_file should decode obj2bin output");
+        let decoded_gz =
+            Scene::from_compressed_binary_file(gz_guard.0.to_string_lossy().into_owned())
+                .expect("from_compressed_binary_file should decode obj2compressed output");
+
+        assert_eq!(decoded_bin, decoded_gz);
+        assert_eq!(decoded_bin.meshes.len(), 4);
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Plane"));
+        assert!(decoded_bin.materials.iter().any(|m| m.name == "Material.001"));
+        assert!(decoded_bin
+            .meshes
+            .iter()
+            .all(|m| !m.vertices.is_empty() && m.vertices.len() % 3 == 0 && m.indices.is_empty()));
+    }
+
+    #[test]
+    #[should_panic(expected = "file pointer must not be null")]
+    fn test_cstr_to_string_null_panics() {
+        let _ = crate::cstr_to_string(std::ptr::null(), "file");
     }
 }

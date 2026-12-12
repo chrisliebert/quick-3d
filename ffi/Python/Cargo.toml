@@ -1,10 +1,15 @@
-# Copyright (C) 2016 Chris Liebert
+# Copyright (C) 2016-2026 Chris Liebert
 
 [package]
 name = "quick3dwrapper"
-version = "0.1.0"
+version = "0.2.0"
+edition = "2021"
 authors = ["Chris Liebert <liebert@pdx.edu>"]
 build = "build.rs"
+
+[features]
+default = []
+sqlite = []
 
 [build-dependencies]
 cmake = "0.1"

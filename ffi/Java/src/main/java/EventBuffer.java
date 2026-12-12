@@ -1,20 +1,95 @@
-// Copyright (C) 2016 Chris Liebert
+// Copyright (C) 2016-2026 Chris Liebert
 
 public class EventBuffer extends Quick3DNativeWrapper {
-	
-	EventBuffer(Display display) {
+
+	public static final class MousePosition {
+		public final int x;
+		public final int y;
+
+		public MousePosition(int x, int y) {
+			this.x = x;
+			this.y = y;
+		}
+	}
+
+	public EventBuffer(Display display) {
+		if (display == null || display.isDisposed()) {
+			throw new IllegalArgumentException("Display must be open");
+		}
 		data = quick3dwrapper.get_events(display.getPointer());
+		if (data == null) {
+			throw new IllegalStateException("Failed to poll EventBuffer from Display");
+		}
 	}
-	
+
+	@Override
 	public void dispose() {
-		quick3dwrapper.free_events(data);
+		if (data != null) {
+			quick3dwrapper.free_events(data);
+			data = null;
+		}
 	}
-	
+
 	public boolean closed() {
-		return quick3dwrapper.display_closed(data);
+		return quick3dwrapper.display_closed(requireOpen());
+	}
+
+	public boolean isEmpty() {
+		return quick3dwrapper.events_empty(requireOpen());
+	}
+
+	public void printEvents() {
+		quick3dwrapper.print_events(requireOpen());
 	}
 
 	public boolean key_pressed(KeyCode keycode) {
-		return quick3dwrapper.key_pressed(data, keycode);
+		return isKeyPressed(keycode);
+	}
+
+	public boolean isKeyPressed(KeyCode keycode) {
+		if (keycode == null) {
+			return false;
+		}
+		return quick3dwrapper.key_pressed(requireOpen(), keycode);
+	}
+
+	public boolean key_released(KeyCode keycode) {
+		return isKeyReleased(keycode);
+	}
+
+	public boolean isKeyReleased(KeyCode keycode) {
+		if (keycode == null) {
+			return false;
+		}
+		return quick3dwrapper.key_released(requireOpen(), keycode);
+	}
+
+	public boolean isMousePressedLeft() {
+		return quick3dwrapper.mouse_pressed_left(requireOpen());
+	}
+
+	public boolean isMousePressedRight() {
+		return quick3dwrapper.mouse_pressed_right(requireOpen());
+	}
+
+	public boolean isMouseReleasedLeft() {
+		return quick3dwrapper.mouse_released_left(requireOpen());
+	}
+
+	public boolean isMouseReleasedRight() {
+		return quick3dwrapper.mouse_released_right(requireOpen());
+	}
+
+	public MousePosition mouseMoved() {
+		Mouse mouse = quick3dwrapper.mouse_moved(requireOpen());
+		if (mouse == null) {
+			return null;
+		}
+		try {
+			return new MousePosition(mouse.getX(), mouse.getY());
+		} finally {
+			quick3dwrapper.free_mouse(mouse);
+			mouse.delete();
+		}
 	}
 }

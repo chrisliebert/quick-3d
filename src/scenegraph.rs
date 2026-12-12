@@ -9,6 +9,18 @@ use glam::{Mat4, Quat, Vec3};
 use crate::common::{calculate_bounding_sphere, transform_bounding_sphere, BoundingSphere};
 use crate::scene::Scene;
 
+#[inline]
+fn decompose_trs_safe(m: Mat4) -> (Vec3, Quat, Vec3) {
+    let sx = m.x_axis.truncate().length();
+    let sy = m.y_axis.truncate().length();
+    let sz = m.z_axis.truncate().length();
+    if sx > 1e-6 && sy > 1e-6 && sz > 1e-6 && m.determinant().abs() > 1e-12 && m.is_finite() {
+        m.to_scale_rotation_translation()
+    } else {
+        (Vec3::new(sx, sy, sz), Quat::IDENTITY, m.w_axis.truncate())
+    }
+}
+
 /// Hierarchical node in the scene graph with local TRS transform and cached world transform.
 ///
 /// Modeled after `SceneGraphNode` in `sdlgl3-wavefront`.
@@ -92,7 +104,7 @@ impl SceneGraph {
             node.local_radius = sphere.radius.max(0.1);
 
             let initial_matrix = *mesh.matrix.borrow();
-            let (scale, rotation, translation) = initial_matrix.to_scale_rotation_translation();
+            let (scale, rotation, translation) = decompose_trs_safe(initial_matrix);
             node.local_scale = scale;
             node.local_rotation = rotation;
             node.local_translation = translation;
@@ -179,7 +191,7 @@ impl SceneGraph {
         for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
             if let Some(&node_id) = self.mesh_to_node.get(&mesh_index) {
                 let m = *mesh.matrix.borrow();
-                let (scale, rotation, translation) = m.to_scale_rotation_translation();
+                let (scale, rotation, translation) = decompose_trs_safe(m);
                 let node = &mut self.nodes[node_id];
                 if (node.local_translation - translation).length_squared() > 1e-10
                     || (node.local_scale - scale).length_squared() > 1e-10
@@ -448,5 +460,40 @@ impl CullBvh {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::common::{Material, Mesh, Vertex8f32};
+
+    #[test]
+    fn test_scene_graph_handles_singular_mesh_matrix_without_panicking() {
+        let scene = Scene {
+            materials: vec![Material {
+                name: "default".to_string(),
+                diffuse: [1.0, 1.0, 1.0],
+                diffuse_texname: String::new(),
+            }],
+            meshes: vec![Mesh {
+                name: "flat".to_string(),
+                vertices: vec![Vertex8f32::from_f64(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)],
+                indices: vec![0, 0, 0],
+                material_index: 0,
+                radius: 1.0,
+                center: [0.0, 0.0, 0.0],
+                matrix: RefCell::new(Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0))),
+            }],
+            images: Vec::new(),
+        };
+
+        let mut graph = SceneGraph::from_scene(&scene);
+        *scene.meshes[0].matrix.borrow_mut() = Mat4::from_scale(Vec3::ZERO) * Mat4::from_translation(Vec3::X);
+        graph.sync_from_scene(&scene);
+        let id = graph.node_for_mesh(0).unwrap();
+        assert!(graph.world_bounding_sphere(id).radius.is_finite());
     }
 }

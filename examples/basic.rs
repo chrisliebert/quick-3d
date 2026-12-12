@@ -98,9 +98,6 @@ fn main() {
 
     display.show();
 
-    let mut torus_x = 0.0f32;
-    let mut torus_y = 0.0f32;
-
     let mut key_forward = false;
     let mut key_backward = false;
     let mut key_left = false;
@@ -247,10 +244,8 @@ fn main() {
             let torus_v = (torus_up as i32 - torus_down as i32) as f32 * 0.20;
             if torus_h != 0.0 || torus_v != 0.0 {
                 let mut matrix = *torus_mesh.matrix.borrow();
-                torus_x += torus_h * dt;
-                torus_y += torus_v * dt;
-                matrix.w_axis.x = torus_x;
-                matrix.w_axis.y = torus_y;
+                matrix.w_axis.x += torus_h * dt;
+                matrix.w_axis.y += torus_v * dt;
                 *torus_mesh.matrix.borrow_mut() = matrix;
             }
         }
