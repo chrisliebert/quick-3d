@@ -1,21 +1,44 @@
-// Copyright (C) 2016 Chris Liebert
+// Copyright (C) 2016-2026 Chris Liebert
 
-public abstract class Quick3DNativeWrapper {
-	
+public abstract class Quick3DNativeWrapper implements AutoCloseable {
+
 	protected SWIGTYPE_p_void data = null;
-	
+
 	static {
 		try {
-			// Load libquick3dwrapper.so on Unix and libquick3dwrapper.dll on Windows
+			// Load libquick3dwrapper.so on Linux, libquick3dwrapper.dylib on macOS,
+			// and quick3dwrapper.dll on Windows.
 			System.loadLibrary("quick3dwrapper");
-			System.out.println("Loaded quick3dwrapper shared library");
 		} catch (UnsatisfiedLinkError e) {
-			System.err.println("Native code library failed to load. " + e);
-			System.exit(1);
+			System.err.println(
+				"Native quick3dwrapper library failed to load (java.library.path="
+				+ System.getProperty("java.library.path")
+				+ "): "
+				+ e.getMessage()
+			);
+			throw e;
 		}
 	}
-	
+
+	protected final SWIGTYPE_p_void requireOpen() {
+		if (data == null) {
+			throw new IllegalStateException(getClass().getSimpleName() + " has already been disposed");
+		}
+		return data;
+	}
+
+	public boolean isDisposed() {
+		return data == null;
+	}
+
 	public abstract void dispose();
-	public void finalize() { dispose(); };
-	public SWIGTYPE_p_void getPointer() { return data; }
+
+	@Override
+	public void close() {
+		dispose();
+	}
+
+	public SWIGTYPE_p_void getPointer() {
+		return data;
+	}
 }

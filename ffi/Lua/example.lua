@@ -20,7 +20,7 @@ while arg[i] do
   -- Clean shared libraries if "clean" is the first argument
   elseif arg[i] == "clean" then
     print("Cleaning shared libraries")
-    if arg[i] == "release" then
+    if arg[i + 1] == "release" then
       target_build = "release"
     end
     -- Initialize Quick3D
@@ -157,7 +157,7 @@ while not quick3d.console_is_closed(console) do
     mouse_left_pressed = false
   end
   
-  if mouse_left_pressed and not (mouse_dx == 0 or mouse_dy == 0) then
+  if mouse_left_pressed and (mouse_dx ~= 0 or mouse_dy ~= 0) then
     camera:aim(mouse_dx * mouse_factor, mouse_dy * mouse_factor)
   end
   

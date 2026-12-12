@@ -1,0 +1,25 @@
+[package]
+name = "quick3d-android-example"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "quick3d_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Core quick-3d crate (ash 0.38, winit 0.30, glam 0.25, flate2 1.1).
+# Keep default features (do not enable `sqlite` unless cross-compiling SQLite3 via NDK CMake).
+quick3d = { path = "../../../.." }
+ash = "0.38"
+ash-window = "0.13"
+flate2 = "1.1"
+glam = "0.25"
+log = "0.4"
+raw-window-handle = "0.6"
+
+# Select `android-native-activity` (or `android-game-activity` for GameActivity/AppCompat).
+# Do NOT add a separate `android-activity` dependency; winit 0.30 re-exports it at
+# `winit::platform::android::activity::*` to guarantee matching glue versions.
+winit = { version = "0.30", features = ["android-native-activity"] }

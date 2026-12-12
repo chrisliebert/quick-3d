@@ -1,0 +1,10 @@
+target/
+build/
+models/
+textures/
+cache/
+artifacts/
+__pycache__/
+*.pyc
+.gradle/
+*.class

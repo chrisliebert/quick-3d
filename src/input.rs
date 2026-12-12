@@ -1,416 +1,428 @@
-// Copyright (C) 2016 Chris Liebert
+// Copyright (C) 2016-2026 Chris Liebert
 
-extern crate libc;
-
-use std;
 use std::ffi::CString;
 use std::sync::{Arc, Mutex};
 
-use glium::glutin::{ElementState, Event, MouseButton, VirtualKeyCode};
-use glium::backend::glutin_backend::GlutinFacade;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
+
+use crate::display::Display;
 
 #[derive(Debug)]
-pub struct EventBuffer(Vec<Event>);
+pub struct EventBuffer(Vec<WindowEvent>);
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KeyCode {
     KEY1, KEY2, KEY3, KEY4, KEY5, KEY6, KEY7, KEY8, KEY9, KEY0,
-    A, B, C, D, E, F, G, H,I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     ESCAPE,
-    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11,F12, F13, F14, F15,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15,
     SNAPSHOT, SCROLL, PAUSE, INSERT, HOME, DELETE, END, PAGEDOWN, PAGEUP,
-	LEFT, UP, RIGHT, DOWN, BACK, RETURN, SPACE, NUMLOCK,
+    LEFT, UP, RIGHT, DOWN, BACK, RETURN, SPACE, NUMLOCK,
     NUMPAD0, NUMPAD1, NUMPAD2, NUMPAD3, NUMPAD4, NUMPAD5, NUMPAD6, NUMPAD7, NUMPAD8, NUMPAD9,
     ABNTC1, ABNTC2, ADD, APOSTROPHE, APPS, AT, AX, BACKSLASH, CALCULATOR, CAPITAL, COLON, COMMA,
     CONVERT, DECIMAL, DIVIDE, EQUALS, GRAVE, KANA, KANJI, LALT, LBRACKET, LCONTROL, LMENU, LSHIFT, LWIN,
     MAIL, MEDIASELECT, MEDIASTOP, MINUS, MULTIPLY, MUTE, MYCOMPUTER, NAVIGATEFORWARD, NAVIGATEBACKWARD, NEXTTRACK,
-	NOCONVERT, NUMPADCOMMA, NUMPADENTER, NUMPADEQUALS, OEM102, PERIOD, PLAYPAUSE, POWER, PREVTRACK, RALT, RBRACKET,
-	RCONTROL, RMENU, RSHIFT, RWIN, SEMICOLON, SLASH, SLEEP, STOP, SUBTRACT, SYSRQ, TAB, UNDERLINE, UNLABELED,
-	VOLUMEDOWN, VOLUMEUP, WAKE, WEBBACK, WEBFAVORITES, WEBFORWARD, WEBHOME, WEBREFRESH, WEBSEARCH, WEBSTOP, YEN,
+    NOCONVERT, NUMPADCOMMA, NUMPADENTER, NUMPADEQUALS, OEM102, PERIOD, PLAYPAUSE, POWER, PREVTRACK, RALT, RBRACKET,
+    RCONTROL, RMENU, RSHIFT, RWIN, SEMICOLON, SLASH, SLEEP, STOP, SUBTRACT, SYSRQ, TAB, UNDERLINE, UNLABELED,
+    VOLUMEDOWN, VOLUMEUP, WAKE, WEBBACK, WEBFAVORITES, WEBFORWARD, WEBHOME, WEBREFRESH, WEBSEARCH, WEBSTOP, YEN,
 }
 
+const ALL_KEY_CODES: [KeyCode; 149] = [
+    KeyCode::KEY1, KeyCode::KEY2, KeyCode::KEY3, KeyCode::KEY4, KeyCode::KEY5,
+    KeyCode::KEY6, KeyCode::KEY7, KeyCode::KEY8, KeyCode::KEY9, KeyCode::KEY0,
+    KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::D, KeyCode::E, KeyCode::F, KeyCode::G,
+    KeyCode::H, KeyCode::I, KeyCode::J, KeyCode::K, KeyCode::L, KeyCode::M, KeyCode::N,
+    KeyCode::O, KeyCode::P, KeyCode::Q, KeyCode::R, KeyCode::S, KeyCode::T, KeyCode::U,
+    KeyCode::V, KeyCode::W, KeyCode::X, KeyCode::Y, KeyCode::Z,
+    KeyCode::ESCAPE,
+    KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
+    KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+    KeyCode::F13, KeyCode::F14, KeyCode::F15,
+    KeyCode::SNAPSHOT, KeyCode::SCROLL, KeyCode::PAUSE, KeyCode::INSERT, KeyCode::HOME,
+    KeyCode::DELETE, KeyCode::END, KeyCode::PAGEDOWN, KeyCode::PAGEUP,
+    KeyCode::LEFT, KeyCode::UP, KeyCode::RIGHT, KeyCode::DOWN, KeyCode::BACK,
+    KeyCode::RETURN, KeyCode::SPACE, KeyCode::NUMLOCK,
+    KeyCode::NUMPAD0, KeyCode::NUMPAD1, KeyCode::NUMPAD2, KeyCode::NUMPAD3,
+    KeyCode::NUMPAD4, KeyCode::NUMPAD5, KeyCode::NUMPAD6, KeyCode::NUMPAD7,
+    KeyCode::NUMPAD8, KeyCode::NUMPAD9,
+    KeyCode::ABNTC1, KeyCode::ABNTC2, KeyCode::ADD, KeyCode::APOSTROPHE, KeyCode::APPS,
+    KeyCode::AT, KeyCode::AX, KeyCode::BACKSLASH, KeyCode::CALCULATOR, KeyCode::CAPITAL,
+    KeyCode::COLON, KeyCode::COMMA, KeyCode::CONVERT, KeyCode::DECIMAL, KeyCode::DIVIDE,
+    KeyCode::EQUALS, KeyCode::GRAVE, KeyCode::KANA, KeyCode::KANJI, KeyCode::LALT,
+    KeyCode::LBRACKET, KeyCode::LCONTROL, KeyCode::LMENU, KeyCode::LSHIFT, KeyCode::LWIN,
+    KeyCode::MAIL, KeyCode::MEDIASELECT, KeyCode::MEDIASTOP, KeyCode::MINUS, KeyCode::MULTIPLY,
+    KeyCode::MUTE, KeyCode::MYCOMPUTER, KeyCode::NAVIGATEFORWARD, KeyCode::NAVIGATEBACKWARD,
+    KeyCode::NEXTTRACK, KeyCode::NOCONVERT, KeyCode::NUMPADCOMMA, KeyCode::NUMPADENTER,
+    KeyCode::NUMPADEQUALS, KeyCode::OEM102, KeyCode::PERIOD, KeyCode::PLAYPAUSE,
+    KeyCode::POWER, KeyCode::PREVTRACK, KeyCode::RALT, KeyCode::RBRACKET, KeyCode::RCONTROL,
+    KeyCode::RMENU, KeyCode::RSHIFT, KeyCode::RWIN, KeyCode::SEMICOLON, KeyCode::SLASH,
+    KeyCode::SLEEP, KeyCode::STOP, KeyCode::SUBTRACT, KeyCode::SYSRQ, KeyCode::TAB,
+    KeyCode::UNDERLINE, KeyCode::UNLABELED, KeyCode::VOLUMEDOWN, KeyCode::VOLUMEUP,
+    KeyCode::WAKE, KeyCode::WEBBACK, KeyCode::WEBFAVORITES, KeyCode::WEBFORWARD,
+    KeyCode::WEBHOME, KeyCode::WEBREFRESH, KeyCode::WEBSEARCH, KeyCode::WEBSTOP,
+    KeyCode::YEN,
+];
+
 impl KeyCode {
-   pub fn get_enum(&self) -> VirtualKeyCode {
-       match self {
-           &KeyCode::KEY1 => VirtualKeyCode::Key1,
-           &KeyCode::KEY2 => VirtualKeyCode::Key2,
-           &KeyCode::KEY3 => VirtualKeyCode::Key3,
-           &KeyCode::KEY4 => VirtualKeyCode::Key4,
-           &KeyCode::KEY5 => VirtualKeyCode::Key5,
-           &KeyCode::KEY6 => VirtualKeyCode::Key6,
-           &KeyCode::KEY7 => VirtualKeyCode::Key7,
-           &KeyCode::KEY8 => VirtualKeyCode::Key8,
-           &KeyCode::KEY9 => VirtualKeyCode::Key9,
-           &KeyCode::KEY0 => VirtualKeyCode::Key0,
-           &KeyCode::A => VirtualKeyCode::A,
-           &KeyCode::B => VirtualKeyCode::B,
-           &KeyCode::C => VirtualKeyCode::C,
-           &KeyCode::D => VirtualKeyCode::D,
-           &KeyCode::E => VirtualKeyCode::E,
-           &KeyCode::F => VirtualKeyCode::F,
-           &KeyCode::G => VirtualKeyCode::G,
-           &KeyCode::H => VirtualKeyCode::H,
-           &KeyCode::I => VirtualKeyCode::I,
-           &KeyCode::J => VirtualKeyCode::J,
-           &KeyCode::K => VirtualKeyCode::K,
-           &KeyCode::L => VirtualKeyCode::L,
-           &KeyCode::M => VirtualKeyCode::M,
-           &KeyCode::N => VirtualKeyCode::N,
-           &KeyCode::O => VirtualKeyCode::O,
-           &KeyCode::P => VirtualKeyCode::P,
-           &KeyCode::Q => VirtualKeyCode::Q,
-           &KeyCode::R => VirtualKeyCode::R,
-           &KeyCode::S => VirtualKeyCode::S,
-           &KeyCode::T => VirtualKeyCode::T,
-           &KeyCode::U => VirtualKeyCode::U,
-           &KeyCode::V => VirtualKeyCode::V,
-           &KeyCode::W => VirtualKeyCode::W,
-           &KeyCode::X => VirtualKeyCode::X,
-           &KeyCode::Y => VirtualKeyCode::Y,
-           &KeyCode::Z => VirtualKeyCode::Z,
-           &KeyCode::ESCAPE => VirtualKeyCode::Escape,
-           &KeyCode::F1 => VirtualKeyCode::F1,
-           &KeyCode::F2 => VirtualKeyCode::F2,
-           &KeyCode::F3 => VirtualKeyCode::F3,
-           &KeyCode::F4 => VirtualKeyCode::F4,
-           &KeyCode::F5 => VirtualKeyCode::F5,
-           &KeyCode::F6 => VirtualKeyCode::F6,
-           &KeyCode::F7 => VirtualKeyCode::F7,
-           &KeyCode::F8 => VirtualKeyCode::F8,
-           &KeyCode::F9 => VirtualKeyCode::F9,
-           &KeyCode::F10 => VirtualKeyCode::F10,
-           &KeyCode::F11 => VirtualKeyCode::F11,
-           &KeyCode::F12 => VirtualKeyCode::F12,
-           &KeyCode::F13 => VirtualKeyCode::F13,
-           &KeyCode::F14 => VirtualKeyCode::F14,
-           &KeyCode::F15 => VirtualKeyCode::F15,
-           &KeyCode::SNAPSHOT => VirtualKeyCode::Snapshot,
-           &KeyCode::SCROLL => VirtualKeyCode::Scroll,
-           &KeyCode::PAUSE => VirtualKeyCode::Pause,
-           &KeyCode::INSERT => VirtualKeyCode::Insert,
-           &KeyCode::HOME => VirtualKeyCode::Home,
-           &KeyCode::DELETE => VirtualKeyCode::Delete,
-           &KeyCode::END => VirtualKeyCode::End,
-           &KeyCode::PAGEDOWN => VirtualKeyCode::PageDown,
-           &KeyCode::PAGEUP => VirtualKeyCode::PageUp,
-           &KeyCode::LEFT => VirtualKeyCode::Left,
-           &KeyCode::UP => VirtualKeyCode::Up,
-           &KeyCode::RIGHT => VirtualKeyCode::Right,
-           &KeyCode::DOWN => VirtualKeyCode::Down,
-           &KeyCode::BACK => VirtualKeyCode::Back,
-           &KeyCode::RETURN => VirtualKeyCode::Return,
-           &KeyCode::SPACE => VirtualKeyCode::Space,
-           &KeyCode::NUMLOCK => VirtualKeyCode::Numlock,
-           &KeyCode::NUMPAD0 => VirtualKeyCode::Numpad0,
-           &KeyCode::NUMPAD1 => VirtualKeyCode::Numpad1,
-           &KeyCode::NUMPAD2 => VirtualKeyCode::Numpad2,
-           &KeyCode::NUMPAD3 => VirtualKeyCode::Numpad3,
-           &KeyCode::NUMPAD4 => VirtualKeyCode::Numpad4,
-           &KeyCode::NUMPAD5 => VirtualKeyCode::Numpad5,
-           &KeyCode::NUMPAD6 => VirtualKeyCode::Numpad6,
-           &KeyCode::NUMPAD7 => VirtualKeyCode::Numpad7,
-           &KeyCode::NUMPAD8 => VirtualKeyCode::Numpad8,
-           &KeyCode::NUMPAD9 => VirtualKeyCode::Numpad9,
-           &KeyCode::ABNTC1 => VirtualKeyCode::AbntC1,
-           &KeyCode::ABNTC2 => VirtualKeyCode::AbntC2,
-           &KeyCode::ADD => VirtualKeyCode::Add,
-           &KeyCode::APOSTROPHE => VirtualKeyCode::Apostrophe,
-           &KeyCode::APPS => VirtualKeyCode::Apps,
-           &KeyCode::AT => VirtualKeyCode::At,
-           &KeyCode::AX => VirtualKeyCode::Ax,
-           &KeyCode::BACKSLASH => VirtualKeyCode::Backslash,
-           &KeyCode::CALCULATOR => VirtualKeyCode::Calculator,
-           &KeyCode::CAPITAL => VirtualKeyCode::Capital,
-           &KeyCode::COLON => VirtualKeyCode::Colon,
-           &KeyCode::COMMA => VirtualKeyCode::Comma,
-           &KeyCode::CONVERT => VirtualKeyCode::Convert,
-           &KeyCode::DECIMAL => VirtualKeyCode::Decimal,
-           &KeyCode::DIVIDE => VirtualKeyCode::Divide,
-           &KeyCode::EQUALS => VirtualKeyCode::Equals,
-           &KeyCode::GRAVE => VirtualKeyCode::Grave,
-           &KeyCode::KANA => VirtualKeyCode::Kana,
-           &KeyCode::KANJI => VirtualKeyCode::Kanji,
-           &KeyCode::LALT => VirtualKeyCode::LAlt,
-           &KeyCode::LBRACKET => VirtualKeyCode::LBracket,
-           &KeyCode::LCONTROL => VirtualKeyCode::LControl,
-           &KeyCode::LMENU => VirtualKeyCode::LMenu,
-           &KeyCode::LSHIFT => VirtualKeyCode::LShift,
-           &KeyCode::LWIN => VirtualKeyCode::LWin,
-           &KeyCode::MAIL => VirtualKeyCode::Mail,
-           &KeyCode::MEDIASELECT => VirtualKeyCode::MediaSelect,
-           &KeyCode::MEDIASTOP => VirtualKeyCode::MediaStop,
-           &KeyCode::MINUS => VirtualKeyCode::Minus,
-           &KeyCode::MULTIPLY => VirtualKeyCode::Multiply,
-           &KeyCode::MUTE => VirtualKeyCode::Mute,
-           &KeyCode::MYCOMPUTER => VirtualKeyCode::MyComputer,
-           &KeyCode::NAVIGATEFORWARD => VirtualKeyCode::NavigateForward,
-           &KeyCode::NAVIGATEBACKWARD => VirtualKeyCode::NavigateBackward,
-           &KeyCode::NEXTTRACK => VirtualKeyCode::NextTrack,
-           &KeyCode::NOCONVERT => VirtualKeyCode::NoConvert,
-           &KeyCode::NUMPADCOMMA => VirtualKeyCode::NumpadComma,
-           &KeyCode::NUMPADENTER => VirtualKeyCode::NumpadEnter,
-           &KeyCode::NUMPADEQUALS => VirtualKeyCode::NumpadEquals,
-           &KeyCode::OEM102 => VirtualKeyCode::OEM102,
-           &KeyCode::PERIOD => VirtualKeyCode::Period,
-           &KeyCode::PLAYPAUSE => VirtualKeyCode::PlayPause,
-           &KeyCode::POWER => VirtualKeyCode::Power,
-           &KeyCode::PREVTRACK => VirtualKeyCode::PrevTrack,
-           &KeyCode::RALT => VirtualKeyCode::RAlt,
-           &KeyCode::RBRACKET => VirtualKeyCode::RBracket,
-           &KeyCode::RCONTROL => VirtualKeyCode::RControl,
-           &KeyCode::RMENU => VirtualKeyCode::RMenu,
-           &KeyCode::RSHIFT => VirtualKeyCode::RShift,
-           &KeyCode::RWIN => VirtualKeyCode::RWin,
-           &KeyCode::SEMICOLON => VirtualKeyCode::Semicolon,
-           &KeyCode::SLASH => VirtualKeyCode::Slash,
-           &KeyCode::SLEEP => VirtualKeyCode::Sleep,
-           &KeyCode::STOP => VirtualKeyCode::Stop,
-           &KeyCode::SUBTRACT => VirtualKeyCode::Subtract,
-           &KeyCode::SYSRQ => VirtualKeyCode::Sysrq,
-           &KeyCode::TAB => VirtualKeyCode::Tab,
-           &KeyCode::UNDERLINE => VirtualKeyCode::Underline,
-           &KeyCode::UNLABELED => VirtualKeyCode::Unlabeled,
-           &KeyCode::VOLUMEDOWN => VirtualKeyCode::VolumeDown,
-           &KeyCode::VOLUMEUP => VirtualKeyCode::VolumeUp,
-           &KeyCode::WAKE => VirtualKeyCode::Wake,
-           &KeyCode::WEBBACK => VirtualKeyCode::WebBack,
-           &KeyCode::WEBFAVORITES => VirtualKeyCode::WebFavorites,
-           &KeyCode::WEBFORWARD => VirtualKeyCode::WebForward,
-           &KeyCode::WEBHOME => VirtualKeyCode::WebHome,
-           &KeyCode::WEBREFRESH => VirtualKeyCode::WebRefresh,
-           &KeyCode::WEBSEARCH => VirtualKeyCode::WebSearch,
-           &KeyCode::WEBSTOP => VirtualKeyCode::WebStop,
-           &KeyCode::YEN => VirtualKeyCode::Yen, 
-       }
-   }
+    /// Safely map an integer discriminant passed across FFI into a `KeyCode`.
+    pub fn from_raw(raw: libc::c_int) -> Option<Self> {
+        usize::try_from(raw)
+            .ok()
+            .and_then(|idx| ALL_KEY_CODES.get(idx).copied())
+    }
+
+    pub fn get_enum(&self) -> Option<WinitKeyCode> {
+        match self {
+            KeyCode::KEY1 => Some(WinitKeyCode::Digit1),
+            KeyCode::KEY2 => Some(WinitKeyCode::Digit2),
+            KeyCode::KEY3 => Some(WinitKeyCode::Digit3),
+            KeyCode::KEY4 => Some(WinitKeyCode::Digit4),
+            KeyCode::KEY5 => Some(WinitKeyCode::Digit5),
+            KeyCode::KEY6 => Some(WinitKeyCode::Digit6),
+            KeyCode::KEY7 => Some(WinitKeyCode::Digit7),
+            KeyCode::KEY8 => Some(WinitKeyCode::Digit8),
+            KeyCode::KEY9 => Some(WinitKeyCode::Digit9),
+            KeyCode::KEY0 => Some(WinitKeyCode::Digit0),
+            KeyCode::A => Some(WinitKeyCode::KeyA),
+            KeyCode::B => Some(WinitKeyCode::KeyB),
+            KeyCode::C => Some(WinitKeyCode::KeyC),
+            KeyCode::D => Some(WinitKeyCode::KeyD),
+            KeyCode::E => Some(WinitKeyCode::KeyE),
+            KeyCode::F => Some(WinitKeyCode::KeyF),
+            KeyCode::G => Some(WinitKeyCode::KeyG),
+            KeyCode::H => Some(WinitKeyCode::KeyH),
+            KeyCode::I => Some(WinitKeyCode::KeyI),
+            KeyCode::J => Some(WinitKeyCode::KeyJ),
+            KeyCode::K => Some(WinitKeyCode::KeyK),
+            KeyCode::L => Some(WinitKeyCode::KeyL),
+            KeyCode::M => Some(WinitKeyCode::KeyM),
+            KeyCode::N => Some(WinitKeyCode::KeyN),
+            KeyCode::O => Some(WinitKeyCode::KeyO),
+            KeyCode::P => Some(WinitKeyCode::KeyP),
+            KeyCode::Q => Some(WinitKeyCode::KeyQ),
+            KeyCode::R => Some(WinitKeyCode::KeyR),
+            KeyCode::S => Some(WinitKeyCode::KeyS),
+            KeyCode::T => Some(WinitKeyCode::KeyT),
+            KeyCode::U => Some(WinitKeyCode::KeyU),
+            KeyCode::V => Some(WinitKeyCode::KeyV),
+            KeyCode::W => Some(WinitKeyCode::KeyW),
+            KeyCode::X => Some(WinitKeyCode::KeyX),
+            KeyCode::Y => Some(WinitKeyCode::KeyY),
+            KeyCode::Z => Some(WinitKeyCode::KeyZ),
+            KeyCode::ESCAPE => Some(WinitKeyCode::Escape),
+            KeyCode::F1 => Some(WinitKeyCode::F1),
+            KeyCode::F2 => Some(WinitKeyCode::F2),
+            KeyCode::F3 => Some(WinitKeyCode::F3),
+            KeyCode::F4 => Some(WinitKeyCode::F4),
+            KeyCode::F5 => Some(WinitKeyCode::F5),
+            KeyCode::F6 => Some(WinitKeyCode::F6),
+            KeyCode::F7 => Some(WinitKeyCode::F7),
+            KeyCode::F8 => Some(WinitKeyCode::F8),
+            KeyCode::F9 => Some(WinitKeyCode::F9),
+            KeyCode::F10 => Some(WinitKeyCode::F10),
+            KeyCode::F11 => Some(WinitKeyCode::F11),
+            KeyCode::F12 => Some(WinitKeyCode::F12),
+            KeyCode::F13 => Some(WinitKeyCode::F13),
+            KeyCode::F14 => Some(WinitKeyCode::F14),
+            KeyCode::F15 => Some(WinitKeyCode::F15),
+            KeyCode::SNAPSHOT => Some(WinitKeyCode::PrintScreen),
+            KeyCode::SCROLL => Some(WinitKeyCode::ScrollLock),
+            KeyCode::PAUSE => Some(WinitKeyCode::Pause),
+            KeyCode::INSERT => Some(WinitKeyCode::Insert),
+            KeyCode::HOME => Some(WinitKeyCode::Home),
+            KeyCode::DELETE => Some(WinitKeyCode::Delete),
+            KeyCode::END => Some(WinitKeyCode::End),
+            KeyCode::PAGEDOWN => Some(WinitKeyCode::PageDown),
+            KeyCode::PAGEUP => Some(WinitKeyCode::PageUp),
+            KeyCode::LEFT => Some(WinitKeyCode::ArrowLeft),
+            KeyCode::UP => Some(WinitKeyCode::ArrowUp),
+            KeyCode::RIGHT => Some(WinitKeyCode::ArrowRight),
+            KeyCode::DOWN => Some(WinitKeyCode::ArrowDown),
+            KeyCode::BACK => Some(WinitKeyCode::Backspace),
+            KeyCode::RETURN => Some(WinitKeyCode::Enter),
+            KeyCode::SPACE => Some(WinitKeyCode::Space),
+            KeyCode::NUMLOCK => Some(WinitKeyCode::NumLock),
+            KeyCode::NUMPAD0 => Some(WinitKeyCode::Numpad0),
+            KeyCode::NUMPAD1 => Some(WinitKeyCode::Numpad1),
+            KeyCode::NUMPAD2 => Some(WinitKeyCode::Numpad2),
+            KeyCode::NUMPAD3 => Some(WinitKeyCode::Numpad3),
+            KeyCode::NUMPAD4 => Some(WinitKeyCode::Numpad4),
+            KeyCode::NUMPAD5 => Some(WinitKeyCode::Numpad5),
+            KeyCode::NUMPAD6 => Some(WinitKeyCode::Numpad6),
+            KeyCode::NUMPAD7 => Some(WinitKeyCode::Numpad7),
+            KeyCode::NUMPAD8 => Some(WinitKeyCode::Numpad8),
+            KeyCode::NUMPAD9 => Some(WinitKeyCode::Numpad9),
+            KeyCode::ADD => Some(WinitKeyCode::NumpadAdd),
+            KeyCode::APOSTROPHE => Some(WinitKeyCode::Quote),
+            KeyCode::APPS => Some(WinitKeyCode::ContextMenu),
+            KeyCode::BACKSLASH => Some(WinitKeyCode::Backslash),
+            KeyCode::CAPITAL => Some(WinitKeyCode::CapsLock),
+            KeyCode::COMMA => Some(WinitKeyCode::Comma),
+            KeyCode::CONVERT => Some(WinitKeyCode::Convert),
+            KeyCode::DECIMAL => Some(WinitKeyCode::NumpadDecimal),
+            KeyCode::DIVIDE => Some(WinitKeyCode::NumpadDivide),
+            KeyCode::EQUALS => Some(WinitKeyCode::Equal),
+            KeyCode::GRAVE => Some(WinitKeyCode::Backquote),
+            KeyCode::KANA => Some(WinitKeyCode::KanaMode),
+            KeyCode::LALT | KeyCode::LMENU => Some(WinitKeyCode::AltLeft),
+            KeyCode::LBRACKET => Some(WinitKeyCode::BracketLeft),
+            KeyCode::LCONTROL => Some(WinitKeyCode::ControlLeft),
+            KeyCode::LSHIFT => Some(WinitKeyCode::ShiftLeft),
+            KeyCode::LWIN => Some(WinitKeyCode::SuperLeft),
+            KeyCode::MEDIASTOP => Some(WinitKeyCode::MediaStop),
+            KeyCode::MINUS => Some(WinitKeyCode::Minus),
+            KeyCode::MULTIPLY => Some(WinitKeyCode::NumpadMultiply),
+            KeyCode::MUTE => Some(WinitKeyCode::AudioVolumeMute),
+            KeyCode::NEXTTRACK => Some(WinitKeyCode::MediaTrackNext),
+            KeyCode::NOCONVERT => Some(WinitKeyCode::NonConvert),
+            KeyCode::NUMPADCOMMA => Some(WinitKeyCode::NumpadComma),
+            KeyCode::NUMPADENTER => Some(WinitKeyCode::NumpadEnter),
+            KeyCode::NUMPADEQUALS => Some(WinitKeyCode::NumpadEqual),
+            KeyCode::OEM102 => Some(WinitKeyCode::IntlBackslash),
+            KeyCode::PERIOD => Some(WinitKeyCode::Period),
+            KeyCode::PLAYPAUSE => Some(WinitKeyCode::MediaPlayPause),
+            KeyCode::POWER => Some(WinitKeyCode::Power),
+            KeyCode::PREVTRACK => Some(WinitKeyCode::MediaTrackPrevious),
+            KeyCode::RALT | KeyCode::RMENU => Some(WinitKeyCode::AltRight),
+            KeyCode::RBRACKET => Some(WinitKeyCode::BracketRight),
+            KeyCode::RCONTROL => Some(WinitKeyCode::ControlRight),
+            KeyCode::RSHIFT => Some(WinitKeyCode::ShiftRight),
+            KeyCode::RWIN => Some(WinitKeyCode::SuperRight),
+            KeyCode::SEMICOLON => Some(WinitKeyCode::Semicolon),
+            KeyCode::SLASH => Some(WinitKeyCode::Slash),
+            KeyCode::SLEEP => Some(WinitKeyCode::Sleep),
+            KeyCode::SUBTRACT => Some(WinitKeyCode::NumpadSubtract),
+            KeyCode::TAB => Some(WinitKeyCode::Tab),
+            KeyCode::VOLUMEDOWN => Some(WinitKeyCode::AudioVolumeDown),
+            KeyCode::VOLUMEUP => Some(WinitKeyCode::AudioVolumeUp),
+            KeyCode::WAKE => Some(WinitKeyCode::WakeUp),
+            KeyCode::WEBBACK => Some(WinitKeyCode::BrowserBack),
+            KeyCode::WEBFAVORITES => Some(WinitKeyCode::BrowserFavorites),
+            KeyCode::WEBFORWARD => Some(WinitKeyCode::BrowserForward),
+            KeyCode::WEBHOME => Some(WinitKeyCode::BrowserHome),
+            KeyCode::WEBREFRESH => Some(WinitKeyCode::BrowserRefresh),
+            KeyCode::WEBSEARCH => Some(WinitKeyCode::BrowserSearch),
+            KeyCode::WEBSTOP => Some(WinitKeyCode::BrowserStop),
+            KeyCode::YEN => Some(WinitKeyCode::IntlYen),
+            _ => None,
+        }
+    }
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Mouse {
     pub x: i32,
     pub y: i32,
 }
 
 impl EventBuffer {
+    pub fn from_events(events: Vec<WindowEvent>) -> Self {
+        Self(events)
+    }
+
+    pub fn new(display: &mut Display) -> EventBuffer {
+        EventBuffer(display.poll_events())
+    }
+
+    pub fn events(&self) -> &[WindowEvent] {
+        &self.0
+    }
+
     pub fn closed(&self) -> bool {
-       self.0.iter().any(|e| match e {
-           &Event::Closed => true,
-           _ => false,
-       })
+        self.0
+            .iter()
+            .any(|e| matches!(e, WindowEvent::CloseRequested | WindowEvent::Destroyed))
     }
-    
+
     pub fn empty(&self) -> bool {
-        0 == self.0.len()
+        self.0.is_empty()
     }
-    
-    pub fn new(display: &GlutinFacade) -> EventBuffer {
-        let events: Vec<Event> = display.poll_events().collect();
-        EventBuffer(events)
-    }
-    
-    pub fn key_pressed(&self, keycode: u8) -> bool {
-       self.0.iter().any(|e| match e {
-           &Event::KeyboardInput(ElementState::Pressed, _keycode, _) => (_keycode == keycode),
+
+    pub fn pressed(&self, keycode: WinitKeyCode) -> bool {
+        self.0.iter().any(|e| match e {
+            WindowEvent::KeyboardInput { event, .. } => {
+                event.state == ElementState::Pressed
+                    && matches!(event.physical_key, PhysicalKey::Code(c) if c == keycode)
+            }
             _ => false,
-       })
+        })
     }
-    
-    pub fn key_released(&self, keycode: u8) -> bool {
-       self.0.iter().any(|e| match e {
-           &Event::KeyboardInput(ElementState::Released, _keycode, _) => (_keycode == keycode),
+
+    pub fn released(&self, keycode: WinitKeyCode) -> bool {
+        self.0.iter().any(|e| match e {
+            WindowEvent::KeyboardInput { event, .. } => {
+                event.state == ElementState::Released
+                    && matches!(event.physical_key, PhysicalKey::Code(c) if c == keycode)
+            }
             _ => false,
-       })
+        })
     }
-    
-    pub fn pressed(&self, keycode: VirtualKeyCode) -> bool {
-       self.0.iter().any(|e| match e {
-           &Event::KeyboardInput(ElementState::Pressed, _, virtual_keycode) => (virtual_keycode == Some(keycode)),
-            _ => false,
-       })
-    }
-    
-    pub fn released(&self, keycode: VirtualKeyCode) -> bool {
-       self.0.iter().any(|e| match e {
-           &Event::KeyboardInput(ElementState::Pressed, _, virtual_keycode) => (virtual_keycode == Some(keycode)),
-            _ => false,
-       })
-    }
-    
+
     pub fn mouse_moved(&self) -> Mouse {
         let mut mouse_x: i32 = 0;
         let mut mouse_y: i32 = 0;
-        for e in self.0.as_slice() {
-            match e {
-                &Event::MouseMoved(_x, _y) => { mouse_x = _x; mouse_y = _y; },
-                _ => (),
+        for e in &self.0 {
+            if let WindowEvent::CursorMoved { position, .. } = e {
+                mouse_x = position.x.round() as i32;
+                mouse_y = position.y.round() as i32;
             }
         }
-        Mouse { x: mouse_x, y: mouse_y }
+        Mouse {
+            x: mouse_x,
+            y: mouse_y,
+        }
     }
-    
+
     pub fn mouse_pressed_left(&self) -> bool {
-        self.0.iter().any(|e| match e {
-           &Event::MouseInput(ElementState::Pressed, MouseButton::Left) => true,
-            _ => false,
-       })
+        self.0.iter().any(|e| {
+            matches!(
+                e,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                }
+            )
+        })
     }
-    
+
     pub fn mouse_pressed_right(&self) -> bool {
-        self.0.iter().any(|e| match e {
-           &Event::MouseInput(ElementState::Pressed, MouseButton::Left) => true,
-            _ => false,
-       })
+        self.0.iter().any(|e| {
+            matches!(
+                e,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                }
+            )
+        })
     }
-    
+
     pub fn mouse_released_left(&self) -> bool {
-        self.0.iter().any(|e| match e {
-           &Event::MouseInput(ElementState::Released, MouseButton::Left) => true,
-            _ => false,
-       })
+        self.0.iter().any(|e| {
+            matches!(
+                e,
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                }
+            )
+        })
     }
-    
+
     pub fn mouse_released_right(&self) -> bool {
-        self.0.iter().any(|e| match e {
-           &Event::MouseInput(ElementState::Released, MouseButton::Left) => true,
-            _ => false,
-       })
+        self.0.iter().any(|e| {
+            matches!(
+                e,
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Right,
+                    ..
+                }
+            )
+        })
     }
 }
 
-/// Check for user close event
-///
-/// `extern bool display_closed(void* events);`
-///
 #[no_mangle]
-pub extern "C" fn display_closed(buffer: &EventBuffer) -> bool {
-    buffer.closed()
+pub extern "C" fn display_closed(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::closed)
 }
 
-/// Poll the next batch of events
-///
-/// `extern EventBuffer get_events(Display display);`
-///
 #[no_mangle]
-pub extern "C" fn get_events(display: &GlutinFacade) -> Box<EventBuffer> {
+pub extern "C" fn get_events(display: *mut Display) -> Box<EventBuffer> {
+    assert!(!display.is_null(), "display pointer must not be null");
+    let display = unsafe { &mut *display };
     Box::new(EventBuffer::new(display))
 }
 
-/// Checks if the event buffer is empty
-///
-/// `extern EventBuffer events_empty(EventBuffer display);`
-///
 #[no_mangle]
-pub extern "C" fn events_empty(buffer: &EventBuffer) -> bool {
-    buffer.empty()
+pub extern "C" fn events_empty(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_none_or(EventBuffer::empty)
 }
 
-/// Free an event buffer
-///
-/// `extern void free_events(EventBuffer queue);`
-///
 #[no_mangle]
 pub extern "C" fn free_events(ptr: *mut EventBuffer) {
-    let box_ptr: Box<EventBuffer> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr);
+    if !ptr.is_null() {
+        let box_ptr: Box<EventBuffer> = unsafe { Box::from_raw(ptr) };
+        drop(box_ptr);
+    }
 }
 
-/// Free a mouse struct
-///
-/// `extern void free_mouse(Mouse* mouse);`
-///
 #[no_mangle]
 pub extern "C" fn free_mouse(ptr: *mut Mouse) {
-    let box_ptr: Box<Mouse> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr);
+    if !ptr.is_null() {
+        let box_ptr: Box<Mouse> = unsafe { Box::from_raw(ptr) };
+        drop(box_ptr);
+    }
 }
 
-/// Print an event queue
-///
-/// `extern void print_events(EventBuffer queue);`
-///
 #[no_mangle]
-pub extern "C" fn print_events(ptr: &EventBuffer) {
-    println!("{:?}", ptr);
+pub extern "C" fn print_events(ptr: *const EventBuffer) {
+    if let Some(buf) = unsafe { ptr.as_ref() } {
+        println!("{:?}", buf);
+    }
 }
 
-/// Check for user key press input events
-///
-/// `extern bool key_pressed(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn key_pressed(buffer: &EventBuffer, keycode: KeyCode) -> bool {
-    buffer.pressed(keycode.get_enum())
+pub extern "C" fn key_pressed(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
+    let Some(buf) = (unsafe { buffer.as_ref() }) else {
+        return false;
+    };
+    KeyCode::from_raw(keycode)
+        .and_then(|kc| kc.get_enum())
+        .is_some_and(|k| buf.pressed(k))
 }
 
-/// Check for user key release input events
-///
-/// `extern bool key_released(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn key_released(buffer: &EventBuffer, keycode: KeyCode) -> bool {
-   buffer.released(keycode.get_enum())
+pub extern "C" fn key_released(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
+    let Some(buf) = (unsafe { buffer.as_ref() }) else {
+        return false;
+    };
+    KeyCode::from_raw(keycode)
+        .and_then(|kc| kc.get_enum())
+        .is_some_and(|k| buf.released(k))
 }
 
-/// Check if the mouse has moved
-///
-/// `extern Mouse* mouse_moved(void* events);`
-///
 #[no_mangle]
-pub extern "C" fn mouse_moved(buffer: &EventBuffer) -> Box<Mouse> {
-   Box::new(buffer.mouse_moved())
+pub extern "C" fn mouse_moved(buffer: *const EventBuffer) -> Box<Mouse> {
+    let pos = unsafe { buffer.as_ref() }
+        .map(EventBuffer::mouse_moved)
+        .unwrap_or(Mouse { x: 0, y: 0 });
+    Box::new(pos)
 }
 
-/// Check for mouse left button was pressed
-///
-/// `extern bool mouse_pressed_left(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn mouse_pressed_left(buffer: &EventBuffer) -> bool {
-    buffer.mouse_pressed_left()
+pub extern "C" fn mouse_pressed_left(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_left)
 }
 
-/// Check for mouse right button was pressed
-///
-/// `extern bool mouse_pressed_right(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn mouse_pressed_right(buffer: &EventBuffer) -> bool {
-    buffer.mouse_pressed_right()
+pub extern "C" fn mouse_pressed_right(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_right)
 }
 
-/// Check for mouse left button was released
-///
-/// `extern bool mouse_released_left(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn mouse_released_left(buffer: &EventBuffer) -> bool {
-    buffer.mouse_released_left()
+pub extern "C" fn mouse_released_left(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_left)
 }
 
-/// Check for mouse right button was released
-///
-/// `extern bool mouse_released_right(void* events, int keycode);`
-///
 #[no_mangle]
-pub extern "C" fn mouse_released_right(buffer: &EventBuffer) -> bool {
-    buffer.mouse_released_right()
+pub extern "C" fn mouse_released_right(buffer: *const EventBuffer) -> bool {
+    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_right)
 }
 
-/// Structure for querying stdin console input
-///
-/// ```c
-/// /* C representation */
-/// typedef void* ConsoleInput;
-/// ```
-///
 pub struct ConsoleInput {
     pub thread_handle: std::thread::JoinHandle<i32>,
     pub buffer: Arc<Mutex<String>>,
     pub finished: Arc<Mutex<bool>>,
 }
 
-/// `extern ConsoleInput create_console_reader();`
-///
 #[no_mangle]
 pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
     use std::thread;
@@ -418,75 +430,88 @@ pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
     let buffer_arc_copy = buffer_arc.clone();
     let finished_arc: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
     let finished_arc_copy = finished_arc.clone();
-    {
-        // Initialize the finished value
-        let finished = finished_arc.clone();
-        let mut finished_lock = finished.lock().expect("Unable to aquire lock for console reader");
-        *finished_lock = false;
-    }
-    
+
     let child = thread::spawn(move || {
         println!("Enter command, or return to close console");
-        'console: loop {
+        loop {
             let mut buffer = String::new();
             match std::io::stdin().read_line(&mut buffer) {
+                Ok(0) => break,
                 Ok(_) => {
-                    buffer = buffer
-                        .replace("\r", "")
-                        .replace("\n", " ");
-                    if 1 == buffer.len() { break 'console };
-                    let arc = buffer_arc.clone();
-                    let mut writer = arc.lock().expect("Unable to aquire console buffer write lock");
-                    let mut new_string: String = (*writer).clone();
-                    new_string.push_str(&buffer);
-                    *writer = new_string;
+                    buffer = buffer.replace('\r', "").replace('\n', " ");
+                    if buffer.len() == 1 {
+                        break;
+                    }
+                    let mut writer = buffer_arc
+                        .lock()
+                        .expect("Unable to acquire console buffer write lock");
+                    writer.push_str(&buffer);
                     std::thread::yield_now();
-                },
-                Err(e) => println!("Error: {:?}", e),
+                }
+                Err(e) => {
+                    println!("Error: {:?}", e);
+                    break;
+                }
             }
         }
         println!("Console closed");
-        let finished = finished_arc.clone();
-        let mut finished_lock = finished.lock().expect("Unable to aquire console buffer lock");
+        let mut finished_lock = finished_arc
+            .lock()
+            .expect("Unable to acquire console buffer lock");
         *finished_lock = true;
-        return 0;
+        0
     });
-    
+
     std::thread::yield_now();
-    Box::new(ConsoleInput{thread_handle: child, buffer: buffer_arc_copy, finished: finished_arc_copy})
+    Box::new(ConsoleInput {
+        thread_handle: child,
+        buffer: buffer_arc_copy,
+        finished: finished_arc_copy,
+    })
 }
 
-/// `extern bool console_is_closed(ConsoleInput console);`
-///
 #[no_mangle]
-pub extern "C" fn console_is_closed(console: &ConsoleInput) -> bool {
-    let arc = console.finished.clone();
-    let mutex = arc.lock().expect("Unable to aquire console input lock");
-    mutex.clone()
+pub extern "C" fn console_is_closed(console: *const ConsoleInput) -> bool {
+    let Some(console) = (unsafe { console.as_ref() }) else {
+        return true;
+    };
+    *console
+        .finished
+        .lock()
+        .expect("Unable to acquire console input lock")
 }
 
-/// `extern char* read_console_buffer(ConsoleInput console);`
-///
 #[no_mangle]
-pub extern "C" fn read_console_buffer(console: &ConsoleInput) -> *mut libc::c_char {
-    let retval: String;
-    let arc = console.buffer.clone();
-    let mut mutex = arc.lock().expect("Unable to aquire console input lock");
-    retval = (*mutex).clone();
-    *mutex = String::new();
+pub extern "C" fn read_console_buffer(console: *const ConsoleInput) -> *mut libc::c_char {
+    let Some(console) = (unsafe { console.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let mut mutex = console
+        .buffer
+        .lock()
+        .expect("Unable to acquire console input lock");
+    let retval = std::mem::take(&mut *mutex);
     match CString::new(retval) {
         Ok(s) => s.into_raw(),
         Err(e) => panic!("Unable to read console buffer: {:?}", e),
     }
 }
 
-/// `extern void wait_console_quit(ConsoleInput console);`
-///
+/// `extern void free_console_buffer(char* buffer);`
+#[no_mangle]
+pub extern "C" fn free_console_buffer(ptr: *mut libc::c_char) {
+    if !ptr.is_null() {
+        let s = unsafe { CString::from_raw(ptr) };
+        drop(s);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn wait_console_quit(handle: *mut ConsoleInput) {
-    let child: Box<ConsoleInput> = unsafe { Box::from_raw(handle) };
-    match child.thread_handle.join() {
-        Ok(c) => drop(c),
-        Err(e) => println!("Console thread did not return: {:?}", e),
+    if !handle.is_null() {
+        let child: Box<ConsoleInput> = unsafe { Box::from_raw(handle) };
+        if let Err(e) = child.thread_handle.join() {
+            println!("Console thread did not return: {:?}", e);
+        }
     }
 }

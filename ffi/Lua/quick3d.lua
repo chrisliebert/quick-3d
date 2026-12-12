@@ -6,19 +6,35 @@ function require_shared_library()
   wrapper = require "quick3dwrapper"
 end
 
--- Determine whether platform is Windows
+-- Determine whether platform is Windows / macOS
 function isWindows()
-  if package.config:sub(1,1) == "\\" then return true end
+  return package.config:sub(1,1) == "\\"
 end
 
--- Generate the wrapper source and compile the shared libarary
+local function isMacOS()
+  if isWindows() then return false end
+  local p = io.popen("uname -s 2>/dev/null")
+  if not p then return false end
+  local out = p:read("*l") or ""
+  p:close()
+  return out == "Darwin"
+end
+
+local function exec_ok(cmd)
+  local ok, _, code = os.execute(cmd)
+  if type(ok) == "number" then
+    return ok == 0
+  end
+  return ok == true and (code == nil or code == 0)
+end
+
+-- Generate the wrapper source and build the shared library
 function build_wrapper(target_build, sqlite3)
-  -- Generate quick3d_wrapper.c -> quick3dwrapper
-  local make_cmd = "cargo build"
-  if sqlite3 then make_cmd = "cargo build --features sqlite" end
+  -- Build quick3d shared library / wrapper cleanly
+  local make_cmd = "cargo build --lib"
+  if sqlite3 then make_cmd = make_cmd .. " --features sqlite" end
   if target_build == "release" then make_cmd = make_cmd .. " --release" end
-  local make_result = os.execute(make_cmd)
-  if not make_result == 0 then
+  if not exec_ok(make_cmd) then
     os.exit(2)
   end
 end
@@ -54,7 +70,7 @@ function quick3d_relaunch_with_exported_unix_lib_path()
   
   if not ld_lib_path_exported then
     print(rerun_command)
-    if not os.execute(rerun_command) == 0 then
+    if not exec_ok(rerun_command) then
       print("Failed to set current directory in LD_LIBRARY_PATH")
     else
       os.exit(0)
@@ -94,6 +110,8 @@ end
 function get_quick3d_target_path(target)
   if isWindows() then
     return "../../target/" .. target .. "/quick3d.dll"
+  elseif isMacOS() then
+    return "../../target/" .. target .. "/libquick3d.dylib"
   else
     return "../../target/" .. target .. "/libquick3d.so"
   end
@@ -111,23 +129,26 @@ function quick3d_init_luajitffi(target_build, sqlite3)
   quick3d_interface_file:close()
   ffi.cdef(quick3d_interface_file_contents)
   -- LuaJIT doesn't require an additional wrapper library to access the quick3d shared library
-  -- however the LuaJIT FFI library needs to load the native declarations in ../../quick3d.i
-  -- this file is also used to build the wrapper library (not used here)
   local quick3d_shared_lib_path = get_quick3d_target_path(target_build)
   local success
   success, wrapper = pcall(ffi.load, quick3d_shared_lib_path)
   if not success then
-    local cargo_cmd = "cargo build"
+    local cargo_cmd = "cargo build --lib"
     
     if sqlite3 then
-      cargo_cmd = "cargo build --features sqlite" 
+      cargo_cmd = cargo_cmd .. " --features sqlite"
     end
     if target_build == "release" then
       cargo_cmd = cargo_cmd .. " --release"
     end
-    local make_cmd = "cd ../.. && cargo clean -p quick3d && " .. cargo_cmd .. " && cd ffi/Lua"
+    local make_cmd
+    if isWindows() then
+      make_cmd = "cd /d ..\\.. && " .. cargo_cmd
+    else
+      make_cmd = "cd ../.. && " .. cargo_cmd
+    end
     print(make_cmd)
-    if not os.execute(make_cmd) == 0 then
+    if not exec_ok(make_cmd) then
       error("Unable to execute " .. make_cmd)
     end
     
@@ -143,6 +164,8 @@ end
 function append_shared_lib_ext(filename)
   if isWindows() then
     return filename .. ".dll"
+  elseif isMacOS() then
+    return filename .. ".dylib"
   else
     return filename .. ".so"
   end
@@ -178,14 +201,13 @@ function quick3d_clean(target_build)
     table.insert(filenames, "wrapper/" .. quick3d_filename)
   end
 
-  if not os.execute("cargo clean") == 0 then
+  if not exec_ok("cargo clean") then
     print("Unable to run cargo clean")
   end  
 
   local quick3d_clean_cmd = "cargo clean -p quick3d"
   if target_build == "release" then quick3d_clean_cmd = quick3d_clean_cmd .. " --release" end
-  local make_result = os.execute("cd ../.. && " .. quick3d_clean_cmd .. " && cd ffi/Lua")
-  if not make_result == 0 then
+  if not exec_ok("cd ../.. && " .. quick3d_clean_cmd) then
     print("Unable to clean quick3d build target")
     os.exit(3)
   else
@@ -201,12 +223,15 @@ end
 
 function quick3d_read_console_buffer(console)
   local use_luajitffi = not(ffi == nil)
-  local console_command = wrapper.read_console_buffer(console)
-  -- The LuaJIT FFI api must wrap functions returning char* in ffi.string
-  -- The Lua SWIG wrapper version does not require this
+  local raw = wrapper.read_console_buffer(console)
+  -- The LuaJIT FFI api must copy C strings with ffi.string and free the Rust buffer
   if use_luajitffi then
-    console_command = ffi.string(console_command) end
-  return console_command
+    if raw == nil then return "" end
+    local text = ffi.string(raw)
+    wrapper.free_console_buffer(raw)
+    return text
+  end
+  return raw
 end
 
 -- Load LUA code from a string
@@ -244,17 +269,17 @@ io.stdout:setvbuf 'no'
 function eval(command)
   local f = load_string(command)
   if f == nil then
-    -- If f is nill, it could still be an expression in which case we return it and print the value 
+    -- If f is nil, it could still be an expression in which case we return it and print the value 
     f = load_string("return " .. command)
     assert(f)
-    result = f()
-    print("Expression returned "..result)
+    local result = f()
+    print("Expression returned " .. tostring(result))
   else
     -- Otherwise we just call the function
     local result = f()
-    if not result == nil then
+    if result ~= nil then
       -- If the function returns a value, print it
-      print("Function returned ".. result)
+      print("Function returned " .. tostring(result))
     end
   end
 end
@@ -270,7 +295,7 @@ end
 function Camera.create(self, screen_width, screen_height)
   local camera = {}
   setmetatable(camera, Camera)
-  self.struct = wrapper.create_camera(screen_width, screen_height)
+  camera.struct = wrapper.create_camera(screen_width, screen_height)
   return camera
 end
 
@@ -298,7 +323,14 @@ Display.__index = Display
 function Display.create(self, screen_width, screen_height, window_title)
   local display = {}
   setmetatable(display, Display)
-  self.struct = wrapper.create_display(screen_width, screen_height, window_title)
+  display.struct = wrapper.create_display(screen_width, screen_height, window_title)
+  return display
+end
+
+function Display.create_hidden(self, screen_width, screen_height, window_title)
+  local display = {}
+  setmetatable(display, Display)
+  display.struct = wrapper.create_hidden_display(screen_width, screen_height, window_title)
   return display
 end
 
@@ -318,14 +350,14 @@ Renderer.__index = Renderer
 function Renderer.create_from_binary(self, bin_filename, display)
   local renderer = {}
   setmetatable(renderer, Renderer)
-  self.struct = wrapper.create_renderer_from_binary(bin_filename, display.struct)
+  renderer.struct = wrapper.create_renderer_from_binary(bin_filename, display.struct)
   return renderer
 end
 
 function Renderer.create_from_compressed_binary(self, bin_filename, display)
   local renderer = {}
   setmetatable(renderer, Renderer)
-  self.struct = wrapper.create_renderer_from_compressed_binary(bin_filename, display.struct)
+  renderer.struct = wrapper.create_renderer_from_compressed_binary(bin_filename, display.struct)
   return renderer
 end
 
@@ -333,7 +365,7 @@ function Renderer.create_from_database(self, db_filename, display)
   local renderer = {}
   setmetatable(renderer, Renderer)
   local dbloader = wrapper.create_db_loader(db_filename)
-  self.struct = wrapper.create_renderer_from_db_loader(dbloader, display.struct)
+  renderer.struct = wrapper.create_renderer_from_db_loader(dbloader, display.struct)
   wrapper.free_db_loader(dbloader)
   return renderer
 end
@@ -351,7 +383,7 @@ function Shader.create(self, name, db_filename, display)
   local shader = {}
   setmetatable(shader, Shader)
   local dbloader = wrapper.create_db_loader(db_filename)
-  self.struct = wrapper.get_shader_from_dbloader(name, dbloader, display.struct)
+  shader.struct = wrapper.get_shader_from_dbloader(name, dbloader, display.struct)
   wrapper.free_db_loader(dbloader)
   return shader
 end
@@ -359,18 +391,18 @@ end
 function Shader.default(self, display)
   local shader = {}
   setmetatable(shader, Shader)
-  self.struct = wrapper.shader_default(display.struct)
+  shader.struct = wrapper.shader_default(display.struct)
   return shader
 end
 
--- Shader object wrapper
+-- EventBuffer object wrapper
 EventBuffer = {}
 EventBuffer.__index = EventBuffer
 
 function EventBuffer.get(self, display)
   local events = {}
   setmetatable(events, EventBuffer)
-  self.struct = wrapper.get_events(display.struct)
+  events.struct = wrapper.get_events(display.struct)
   return events
 end
 
@@ -392,6 +424,10 @@ end
 
 function EventBuffer.key_pressed(self, keycode)
   return wrapper.key_pressed(self.struct, keycode)
+end
+
+function EventBuffer.key_released(self, keycode)
+  return wrapper.key_released(self.struct, keycode)
 end
 
 function EventBuffer.mouse_moved(self, keycode)

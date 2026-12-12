@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Keep windowIsTranslucent=false so SurfaceFlinger composites opaque frames cleanly
+         even when the device swapchain selects VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR. -->
+    <style name="Theme.Quick3d.Fullscreen" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowIsTranslucent">false</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

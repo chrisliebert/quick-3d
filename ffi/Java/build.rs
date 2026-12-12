@@ -1,105 +1,207 @@
-// Copyright (C) 2016 Chris Liebert
+// Copyright (C) 2016-2026 Chris Liebert
 
 extern crate cmake;
 
-use std::fs;
-use std::path::Path;
-use std::process::Command;
 use std::env;
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-#[cfg(target_os = "windows")]
-fn copy_quick3d_shared_library_files(debug: bool) -> std::io::Result<()> {
-	let build_type: String = match debug {
-	    true => String::from("debug"),
-		false => String::from("release"),
-	};
-	let build_dir: String = String::from("../../target/") + &build_type;
-	try!(fs::copy(Path::new(&(build_dir.clone() + "/quick3d.lib")), Path::new("wrapper/quick3d.lib")));
-	let dependencies_dir: String = String::from("../../dependencies/");
-	let _ = fs::copy(Path::new(&(dependencies_dir.clone() + "/sqlite3.lib")), Path::new("wrapper/sqlite3.lib"));
-	Ok(())
+fn cmake_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/")
 }
 
-#[cfg(not(target_os = "windows"))]
-fn copy_quick3d_shared_library_files(debug: bool) -> std::io::Result<()> {
-	let build_type: String = match debug {
-	    true => String::from("debug"),
-		false => String::from("release"),
-	};
-	let build_dir: String = String::from("../../target/") + &build_type;
-	try!(fs::copy(Path::new(&(build_dir.clone() + "/libquick3d.a")), Path::new("wrapper/libquick3d.a")));
-	let dependencies_dir: String = String::from("../../dependencies/");
-	let _ = fs::copy(Path::new(&(dependencies_dir.clone() + "/libsqlite3.a")), Path::new("wrapper/libsqlite3.a"));
-	Ok(())
+fn find_swig() -> Option<String> {
+    if let Some(explicit) = env::var_os("SWIG_EXECUTABLE") {
+        let candidate = explicit.to_string_lossy().into_owned();
+        if !candidate.trim().is_empty()
+            && Command::new(&candidate)
+                .arg("-version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        {
+            return Some(candidate);
+        }
+    }
+
+    if Command::new("swig")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(String::from("swig"));
+    }
+
+    None
 }
 
-fn copy_swig_interface_file() -> std::io::Result<()> {
-	try!(fs::copy(Path::new("../../quick3d.i"), Path::new("wrapper/quick3d.i")));
-	try!(fs::copy(Path::new("../../quick3d.h"), Path::new("wrapper/quick3d.h")));
-	Ok(())
+fn has_jni_headers(jdk_home: &Path) -> bool {
+    jdk_home.join("include").join("jni.h").is_file()
 }
 
-fn copy_runtime_files() -> std::io::Result<()> {
-	for entry in try!(fs::read_dir("build")) {
-		let path = entry.unwrap().path();
-		if !path.is_dir() {
-			let filename = String::from("src/main/java/") + path.file_name().unwrap().to_str().unwrap();
-			try!(fs::copy(path.clone(), Path::new(&filename)));
-		}
-	}
-	Ok(())
+fn find_java_home() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("JAVA_HOME") {
+        let candidate = PathBuf::from(explicit);
+        if has_jni_headers(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    let javac_name = if cfg!(target_os = "windows") {
+        "javac.exe"
+    } else {
+        "javac"
+    };
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let javac_path = dir.join(javac_name);
+            if javac_path.is_file() {
+                if let Ok(resolved) = javac_path.canonicalize() {
+                    if let Some(jdk_home) = resolved.parent().and_then(Path::parent) {
+                        if has_jni_headers(jdk_home) {
+                            return Some(jdk_home.to_path_buf());
+                        }
+                    }
+                }
+                if let Some(jdk_home) = dir.parent() {
+                    if has_jni_headers(jdk_home) {
+                        return Some(jdk_home.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn has_cmake() -> bool {
+    Command::new("cmake")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn main() {
-	let debug = bool::from_str(&env::var("DEBUG").expect("Unable to get DEBUG env")).expect("Unable to parse DEBUG env");
-	
-	// Clean quick3d to ensure copy commands don't fail
-	let clean_cmd_status = match debug {
-		true => Command::new("cargo")
-			.arg("clean")
-			.arg("-p")
-			.arg("quick3d")
-			.current_dir("../../")
-			.output()
-			.expect("Unable to clean shared library"),
-		false => Command::new("cargo")
-			.arg("clean")
-			.arg("-p")
-			.arg("quick3d")
-			.arg("--release")
-			.current_dir("../../")
-			.output()
-			.expect("Unable to clean shared library"),
-	}.status;
-	assert!(clean_cmd_status.success());
-	
-	// build Quick3D
-	let build_cmd_output = match debug {
-		true => Command::new("cargo")
-				.arg("build")
-				.arg("--verbose")
-				.current_dir("../../")
-				.output()
-				.expect("Unable to build debug quick3d static library"),
-		false => Command::new("cargo")
-				.arg("build")
-				.arg("--verbose")
-				.arg("--release")
-				.current_dir("../../")
-				.output()
-				.expect("Unable to build quick3d static library"),
-	};
-		
-	assert!(build_cmd_output.status.success());
-	
-	copy_quick3d_shared_library_files(debug).expect("Unable to copy shared libraries");
-	copy_swig_interface_file().expect("Unable to copy swig interface file");
+    println!("cargo:rerun-if-changed=../../quick3d.h");
+    println!("cargo:rerun-if-changed=../../quick3d.i");
+    println!("cargo:rerun-if-changed=../../src/lib.rs");
+    println!("cargo:rerun-if-changed=wrapper/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=build.gradle");
+    println!("cargo:rerun-if-changed=src/main/java/Camera.java");
+    println!("cargo:rerun-if-changed=src/main/java/Display.java");
+    println!("cargo:rerun-if-changed=src/main/java/EventBuffer.java");
+    println!("cargo:rerun-if-changed=src/main/java/Example.java");
+    println!("cargo:rerun-if-changed=src/main/java/Quick3DNativeWrapper.java");
+    println!("cargo:rerun-if-changed=src/main/java/Quick3DThread.java");
+    println!("cargo:rerun-if-changed=src/main/java/Renderer.java");
+    println!("cargo:rerun-if-changed=src/main/java/Shader.java");
+    println!("cargo:rerun-if-changed=src/main/java/ShaderDebuggerFrame.java");
+    println!("cargo:rerun-if-changed=src/test/java/Quick3DTests.java");
+    println!("cargo:rerun-if-env-changed=SWIG_EXECUTABLE");
+    println!("cargo:rerun-if-env-changed=JAVA_HOME");
 
-	// cmake build for language wrappers
-	let dst = cmake::Config::new("wrapper").build();
-	println!("cargo:rustc-link-search=wrapper");
-	println!("cargo:rustc-link-search=native={}", dst.display());
-	
-	copy_runtime_files().expect("Unable to copy runtime files");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| String::from("debug"));
+    let is_release = profile == "release";
+    let sqlite_enabled = env::var_os("CARGO_FEATURE_SQLITE").is_some();
+
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),
+    );
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("Unable to resolve quick3d repository root from CARGO_MANIFEST_DIR")
+        .to_path_buf();
+
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.arg("build").arg("--lib");
+    if is_release {
+        build_cmd.arg("--release");
+    }
+    if sqlite_enabled {
+        build_cmd.arg("--features").arg("sqlite");
+    }
+    build_cmd.current_dir(&repo_root);
+
+    let output = build_cmd
+        .output()
+        .expect("Unable to invoke cargo build --lib for quick3d");
+    assert!(
+        output.status.success(),
+        "cargo build --lib failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lib_dir = repo_root
+        .join("target")
+        .join(if is_release { "release" } else { "debug" });
+
+    let swig_exe = find_swig();
+    let java_home = find_java_home();
+    let cmake_available = has_cmake();
+
+    println!("cargo:rustc-env=QUICK3D_LIB_DIR={}", lib_dir.display());
+    println!("cargo:rustc-env=QUICK3D_REPO_ROOT={}", repo_root.display());
+    println!(
+        "cargo:rustc-env=QUICK3D_HAS_SWIG={}",
+        if swig_exe.is_some() { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=QUICK3D_HAS_JNI={}",
+        if java_home.is_some() { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=QUICK3D_JAVA_HOME={}",
+        java_home
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+
+    match (swig_exe, java_home, cmake_available) {
+        (Some(swig), Some(jdk), true) => {
+            let mut cfg = cmake::Config::new("wrapper");
+            cfg.define("QUICK3D_INCLUDE_DIR", cmake_path(&repo_root))
+                .define("QUICK3D_LIB_DIR", cmake_path(&lib_dir))
+                .define("JAVA_HOME", cmake_path(&jdk))
+                .env("JAVA_HOME", &jdk);
+            if swig != "swig" {
+                cfg.define("SWIG_EXECUTABLE", cmake_path(Path::new(&swig)));
+            }
+            if sqlite_enabled {
+                cfg.define("QUICK3D_SQLITE", "ON");
+            }
+
+            let dst: PathBuf = cfg.build();
+            println!("cargo:rustc-env=QUICK3D_JAVA_SWIG_BUILT=1");
+            println!("cargo:rustc-env=QUICK3D_JAVA_SWIG_DIR={}", dst.display());
+            println!("cargo:rustc-link-search=native={}", dst.display());
+        }
+        (swig_opt, jdk_opt, cmake_ok) => {
+            let mut missing = Vec::new();
+            if swig_opt.is_none() {
+                missing.push("swig");
+            }
+            if jdk_opt.is_none() {
+                missing.push("JNI (JAVA_HOME/include/jni.h)");
+            }
+            if !cmake_ok {
+                missing.push("cmake");
+            }
+            println!(
+                "cargo:warning={} not found; skipping native quick3dwrapper Java SWIG/JNI CMake build",
+                missing.join(" and ")
+            );
+            println!("cargo:rustc-env=QUICK3D_JAVA_SWIG_BUILT=0");
+            println!("cargo:rustc-env=QUICK3D_JAVA_SWIG_DIR=");
+        }
+    }
 }
