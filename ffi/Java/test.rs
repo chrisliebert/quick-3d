@@ -45,18 +45,26 @@ mod tests {
     }
 
     fn c_type_to_swig_java(c_type: &str) -> String {
-        match normalize_c_type(c_type).as_str() {
-            "void" => String::from("void"),
-            "bool" => String::from("boolean"),
-            "int" => String::from("int"),
-            "float" => String::from("float"),
-            "double" => String::from("double"),
-            "const char*" | "char*" => String::from("String"),
-            "KeyCode" => String::from("KeyCode"),
-            "Mouse*" => String::from("Mouse"),
-            "Camera" | "DBLoader" | "Renderer" | "Shader" | "Display" | "ConsoleInput"
-            | "EventBuffer" | "void*" => String::from("SWIGTYPE_p_void"),
-            other => panic!("Unsupported C ABI type in quick3d.h for Java SWIG mapping: {}", other),
+        let norm = normalize_c_type(c_type);
+        let stripped = norm.strip_prefix("const ").unwrap_or(&norm);
+        match (norm.as_str(), stripped) {
+            ("void", _) => String::from("void"),
+            ("bool", _) => String::from("boolean"),
+            ("int", _) => String::from("int"),
+            ("float", _) => String::from("float"),
+            ("double", _) => String::from("double"),
+            ("const char*", _) | ("char*", _) => String::from("String"),
+            ("KeyCode", _) => String::from("KeyCode"),
+            ("Mouse*", _) => String::from("Mouse"),
+            (_, "Camera*") | ("Camera", _) => String::from("SWIGTYPE_p_Camera"),
+            (_, "DBLoader*") | ("DBLoader", _) => String::from("SWIGTYPE_p_DBLoader"),
+            (_, "Renderer*") | ("Renderer", _) => String::from("SWIGTYPE_p_Renderer"),
+            (_, "Shader*") | ("Shader", _) => String::from("SWIGTYPE_p_Shader"),
+            (_, "Display*") | ("Display", _) => String::from("SWIGTYPE_p_Display"),
+            (_, "ConsoleInput*") | ("ConsoleInput", _) => String::from("SWIGTYPE_p_ConsoleInput"),
+            (_, "EventBuffer*") | ("EventBuffer", _) => String::from("SWIGTYPE_p_EventBuffer"),
+            (_, "void*") => String::from("SWIGTYPE_p_void"),
+            _ => panic!("Unsupported C ABI type in quick3d.h for Java SWIG mapping: {}", norm),
         }
     }
 
@@ -249,12 +257,28 @@ mod tests {
         fs::create_dir_all(stub_dir.join("org").join("junit"))
             .expect("Unable to create JUnit stub directory");
 
-        let swig_type_path = stub_dir.join("SWIGTYPE_p_void.java");
-        fs::write(
-            &swig_type_path,
-            "public class SWIGTYPE_p_void {\n  private transient long swigCPtr;\n  protected SWIGTYPE_p_void(long cPtr, boolean futureUse) { swigCPtr = cPtr; }\n  protected SWIGTYPE_p_void() { swigCPtr = 0; }\n  protected static long getCPtr(SWIGTYPE_p_void obj) { return (obj == null) ? 0 : obj.swigCPtr; }\n}\n",
-        )
-        .expect("write SWIGTYPE_p_void stub");
+        let mut stub_paths = Vec::new();
+        for swig_class in [
+            "SWIGTYPE_p_void",
+            "SWIGTYPE_p_Camera",
+            "SWIGTYPE_p_DBLoader",
+            "SWIGTYPE_p_Renderer",
+            "SWIGTYPE_p_Shader",
+            "SWIGTYPE_p_Display",
+            "SWIGTYPE_p_ConsoleInput",
+            "SWIGTYPE_p_EventBuffer",
+        ] {
+            let swig_type_path = stub_dir.join(format!("{}.java", swig_class));
+            fs::write(
+                &swig_type_path,
+                format!(
+                    "public class {c} {{\n  private transient long swigCPtr;\n  protected {c}(long cPtr, boolean futureUse) {{ swigCPtr = cPtr; }}\n  protected {c}() {{ swigCPtr = 0; }}\n  protected static long getCPtr({c} obj) {{ return (obj == null) ? 0 : obj.swigCPtr; }}\n}}\n",
+                    c = swig_class
+                ),
+            )
+            .unwrap_or_else(|e| panic!("write {} stub: {}", swig_class, e));
+            stub_paths.push(swig_type_path);
+        }
 
         let mut kc_src = String::from("public final class KeyCode {\n");
         for (idx, name) in keycodes.iter().enumerate() {
@@ -320,14 +344,14 @@ mod tests {
         )
         .expect("write org.junit.Assert stub");
 
-        vec![
-            swig_type_path,
+        stub_paths.extend([
             kc_path,
             mouse_path,
             wrap_path,
             junit_test_path,
             junit_assert_path,
-        ]
+        ]);
+        stub_paths
     }
 
     #[test]

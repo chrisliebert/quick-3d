@@ -31,6 +31,7 @@ build = "build.rs"
 
 [build-dependencies]
 cmake = "0.1"
+genbind = { git = "https://github.com/chrisliebert/rust-genbind", tag = "v0.2.2" }
 
 [features]
 # no features by default

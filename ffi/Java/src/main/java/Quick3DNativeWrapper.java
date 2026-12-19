@@ -2,8 +2,6 @@
 
 public abstract class Quick3DNativeWrapper implements AutoCloseable {
 
-	protected SWIGTYPE_p_void data = null;
-
 	static {
 		try {
 			// Load libquick3dwrapper.so on Linux, libquick3dwrapper.dylib on macOS,
@@ -20,25 +18,19 @@ public abstract class Quick3DNativeWrapper implements AutoCloseable {
 		}
 	}
 
-	protected final SWIGTYPE_p_void requireOpen() {
-		if (data == null) {
+	protected final <T> T requireOpen(T handle) {
+		if (handle == null) {
 			throw new IllegalStateException(getClass().getSimpleName() + " has already been disposed");
 		}
-		return data;
+		return handle;
 	}
 
-	public boolean isDisposed() {
-		return data == null;
-	}
+	public abstract boolean isDisposed();
 
 	public abstract void dispose();
 
 	@Override
 	public void close() {
 		dispose();
-	}
-
-	public SWIGTYPE_p_void getPointer() {
-		return data;
 	}
 }

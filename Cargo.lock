@@ -495,6 +495,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "genbind"
+version = "0.2.2"
+source = "git+https://github.com/chrisliebert/rust-genbind?tag=v0.2.2#ea8df4a2c703d8dc0202f04fa2bab1bd98363068"
+dependencies = [
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1177,6 +1185,7 @@ dependencies = [
  "cmake",
  "flate2",
  "frustum_query",
+ "genbind",
  "glam",
  "image",
  "libc",

@@ -2,7 +2,9 @@
 
 public class Camera extends Quick3DNativeWrapper {
 
-	private Camera(SWIGTYPE_p_void ptr) {
+	private SWIGTYPE_p_Camera data = null;
+
+	private Camera(SWIGTYPE_p_Camera ptr) {
 		if (ptr == null) {
 			throw new IllegalStateException("Failed to create quick3d Camera");
 		}
@@ -26,6 +28,19 @@ public class Camera extends Quick3DNativeWrapper {
 		return new Camera(
 			quick3dwrapper.camera_look_at(screenWidth, screenHeight, px, py, pz, tx, ty, tz)
 		);
+	}
+
+	private SWIGTYPE_p_Camera requireOpen() {
+		return requireOpen(data);
+	}
+
+	public SWIGTYPE_p_Camera getPointer() {
+		return data;
+	}
+
+	@Override
+	public boolean isDisposed() {
+		return data == null;
 	}
 
 	@Override

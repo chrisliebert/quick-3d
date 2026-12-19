@@ -574,4 +574,14 @@ mod tests {
     fn test_cstr_to_string_null_panics() {
         let _ = crate::cstr_to_string(std::ptr::null(), "file");
     }
+
+    #[test]
+    fn test_quick3d_header_matches_genbind() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/quick3d.h")).replace("\r\n", "\n");
+        let checked_in = include_str!("../quick3d.h").replace("\r\n", "\n");
+        assert_eq!(
+            checked_in, generated,
+            "quick3d.h is out of sync with genbind output in OUT_DIR/quick3d.h; regenerate and copy it to quick3d.h"
+        );
+    }
 }
