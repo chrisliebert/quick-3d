@@ -48,6 +48,10 @@ crate-type = ["dylib", "staticlib", "rlib"]
 name = "example"
 path = "examples/basic.rs"
 
+[[bench]]
+name = "core_bench"
+harness = false
+
 [dependencies]
 ash = "0.38"
 ash-window = "0.13"

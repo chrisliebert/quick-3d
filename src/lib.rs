@@ -4,6 +4,7 @@
 #![crate_name = "quick3d"]
 #![allow(dead_code)]
 
+pub(crate) mod backend;
 pub mod camera;
 pub mod common;
 pub mod dbloader;

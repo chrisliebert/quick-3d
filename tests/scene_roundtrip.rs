@@ -162,16 +162,8 @@ fn build_synthetic_scene(indices: Vec<u32>) -> Scene {
         * Mat4::from_scale(Vec3::new(1.2, 0.85, 2.0));
 
     let materials = vec![
-        Material {
-            name: "CheckerMat".to_string(),
-            diffuse: [0.25, 0.5, 0.75],
-            diffuse_texname: "checker.png".to_string(),
-        },
-        Material {
-            name: "PlainMat".to_string(),
-            diffuse: [0.9, 0.1, 0.2],
-            diffuse_texname: String::new(),
-        },
+        Material::new("CheckerMat", [0.25, 0.5, 0.75], "checker.png"),
+        Material::new("PlainMat", [0.9, 0.1, 0.2], ""),
     ];
 
     let meshes = vec![

@@ -12,17 +12,159 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use frustum_query::frustum::Frustum;
 use glam::{Mat3, Mat4, Vec3};
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
+use crate::backend::{BackendKind, RendererBackend};
 use crate::camera::Camera;
-use crate::common::{BoundingSphere, Mesh, Vertex8f32};
+use crate::common::{
+    calculate_bounding_sphere, generate_pbr_vertices, AlphaMode, BoundingSphere, Mesh, VertexPbr,
+};
 #[cfg(feature = "sqlite")]
 use crate::dbloader::DBLoader;
 use crate::dbloader::{decode_image_blob, decode_image_bytes};
 use crate::display::{Display, DisplayRendererGuard};
 use crate::scene::Scene;
-use crate::scenegraph::{CullBvh, CullScratch, SceneGraph};
+use crate::scenegraph::{pick_scene_ray, CullBvh, CullScratch, Ray, RayHit, SceneGraph};
 use crate::shader::{Shader, ShaderError};
+
+const OVERLAY_VERT_SPV: &[u8] = include_bytes!("../shaders/overlay.vert.spv");
+const OVERLAY_FRAG_SPV: &[u8] = include_bytes!("../shaders/overlay.frag.spv");
+const INITIAL_OVERLAY_VERTEX_CAP: usize = 4096;
+
+/// Vertex format for unlit editor overlays (world grid, selection wireframes, gizmos).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct OverlayVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct OverlayPushConstants {
+    view_proj: [[f32; 4]; 4],
+}
+
+/// CPU-side batch of editor overlay primitives rendered after the skybox pass.
+#[derive(Clone, Debug, Default)]
+pub struct OverlayBatch {
+    /// Depth-tested line segments (`LINE_LIST`): world grid, bounds, selection wireframes.
+    pub depth_lines: Vec<OverlayVertex>,
+    /// Always-on-top line segments (`LINE_LIST`, depth test disabled): transform gizmo lines.
+    pub gizmo_lines: Vec<OverlayVertex>,
+    /// Always-on-top filled triangles (`TRIANGLE_LIST`, depth test disabled): gizmo handles.
+    pub gizmo_tris: Vec<OverlayVertex>,
+}
+
+impl OverlayBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.depth_lines.clear();
+        self.gizmo_lines.clear();
+        self.gizmo_tris.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.depth_lines.is_empty() && self.gizmo_lines.is_empty() && self.gizmo_tris.is_empty()
+    }
+
+    pub fn total_vertices(&self) -> usize {
+        self.depth_lines.len() + self.gizmo_lines.len() + self.gizmo_tris.len()
+    }
+
+    pub fn push_depth_line(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+        self.depth_lines.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.depth_lines.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+    }
+
+    pub fn push_gizmo_line(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+        self.gizmo_lines.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.gizmo_lines.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+    }
+
+    pub fn push_gizmo_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, color: [f32; 4]) {
+        self.gizmo_tris.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.gizmo_tris.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+        self.gizmo_tris.push(OverlayVertex {
+            position: c.to_array(),
+            color,
+        });
+    }
+
+    /// Append a ground-plane XZ grid centered at the origin.
+    pub fn add_grid(&mut self, half_extent: i32, step: f32, color: [f32; 4]) {
+        let half = half_extent.max(1);
+        let max_coord = half as f32 * step;
+        for i in -half..=half {
+            let offset = i as f32 * step;
+            let x_col = if i == 0 { [0.85, 0.25, 0.25, color[3]] } else { color };
+            let z_col = if i == 0 { [0.25, 0.45, 0.9, color[3]] } else { color };
+            self.push_depth_line(Vec3::new(-max_coord, 0.0, offset), Vec3::new(max_coord, 0.0, offset), x_col);
+            self.push_depth_line(Vec3::new(offset, 0.0, -max_coord), Vec3::new(offset, 0.0, max_coord), z_col);
+        }
+    }
+
+    /// Append an always-on-top RGB XYZ axis gizmo at `origin`.
+    pub fn add_axis_gizmo(&mut self, origin: Vec3, length: f32) {
+        self.push_gizmo_line(origin, origin + Vec3::X * length, [1.0, 0.2, 0.2, 1.0]);
+        self.push_gizmo_line(origin, origin + Vec3::Y * length, [0.2, 1.0, 0.2, 1.0]);
+        self.push_gizmo_line(origin, origin + Vec3::Z * length, [0.2, 0.5, 1.0, 1.0]);
+    }
+
+    /// Append world-space triangle wireframe edges for `mesh` (used for active selection outline).
+    pub fn add_mesh_wireframe(&mut self, mesh: &Mesh, transform: Mat4, color: [f32; 4]) {
+        let tri_count = if mesh.indices.is_empty() {
+            mesh.vertices.len() / 3
+        } else {
+            mesh.indices.len() / 3
+        };
+        for t in 0..tri_count {
+            let (i0, i1, i2) = if mesh.indices.is_empty() {
+                (t * 3, t * 3 + 1, t * 3 + 2)
+            } else {
+                (
+                    mesh.indices[t * 3] as usize,
+                    mesh.indices[t * 3 + 1] as usize,
+                    mesh.indices[t * 3 + 2] as usize,
+                )
+            };
+            let (Some(v0), Some(v1), Some(v2)) = (
+                mesh.vertices.get(i0),
+                mesh.vertices.get(i1),
+                mesh.vertices.get(i2),
+            ) else {
+                continue;
+            };
+            let p0 = transform.transform_point3(Vec3::from(v0.position));
+            let p1 = transform.transform_point3(Vec3::from(v1.position));
+            let p2 = transform.transform_point3(Vec3::from(v2.position));
+            self.push_depth_line(p0, p1, color);
+            self.push_depth_line(p1, p2, color);
+            self.push_depth_line(p2, p0, color);
+        }
+    }
+}
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MIN_DESCRIPTOR_TEXTURES: u32 = 1024;
@@ -45,6 +187,39 @@ struct FrameUniforms {
     view: [[f32; 4]; 4],
     light_space_matrix: [[f32; 4]; 4],
     light_pos: [f32; 4],
+    camera_pos: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct MaterialUniforms {
+    // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
+    pbr_params: [f32; 4],
+    // xy = uvScale, zw = uvOffset
+    uv_transform: [f32; 4],
+    // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
+    map_flags: [f32; 4],
+}
+
+impl Default for MaterialUniforms {
+    fn default() -> Self {
+        Self {
+            pbr_params: [0.0, 0.85, 1.0, -1.0],
+            uv_transform: [1.0, 1.0, 0.0, 0.0],
+            map_flags: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+#[inline]
+fn extract_camera_world_pos(view: &[[f32; 4]; 4]) -> [f32; 4] {
+    let m = Mat4::from_cols_array_2d(view);
+    if m.determinant().abs() > 1e-12 {
+        let p = m.inverse().w_axis;
+        [p.x, p.y, p.z, 1.0]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
 }
 
 #[repr(C)]
@@ -103,12 +278,162 @@ pub fn skybox_cube_geometry() -> (&'static [[f32; 3]; 8], &'static [u32; 36]) {
     (&SKYBOX_CUBE_VERTICES, &SKYBOX_CUBE_INDICES)
 }
 
+/// Stable generational handle referencing a mesh registered with `Renderer`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MeshId {
+    index: u32,
+    generation: u32,
+}
+
+impl MeshId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+/// Stable generational handle referencing a GPU texture registered with `Renderer`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TextureId {
+    index: u32,
+    generation: u32,
+}
+
+impl TextureId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
 #[derive(Clone, Debug)]
-struct MeshRenderInfo {
+struct SlotTable {
+    generations: Vec<u32>,
+    alive: Vec<bool>,
+    free: Vec<u32>,
+}
+
+impl SlotTable {
+    fn new(initial_len: usize) -> Self {
+        Self {
+            generations: vec![0; initial_len],
+            alive: vec![true; initial_len],
+            free: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> (usize, u32, bool) {
+        if let Some(idx) = self.free.pop() {
+            let i = idx as usize;
+            self.alive[i] = true;
+            (i, self.generations[i], true)
+        } else {
+            let i = self.generations.len();
+            self.generations.push(0);
+            self.alive.push(true);
+            (i, 0, false)
+        }
+    }
+
+    fn validate(&self, index: u32, generation: u32) -> Option<usize> {
+        let i = index as usize;
+        if i < self.alive.len() && self.alive[i] && self.generations[i] == generation {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
+    fn free_slot(&mut self, index: u32, generation: u32) -> Option<usize> {
+        let i = self.validate(index, generation)?;
+        self.alive[i] = false;
+        self.generations[i] = self.generations[i].wrapping_add(1);
+        self.free.push(index);
+        Some(i)
+    }
+
+    fn alive_count(&self) -> usize {
+        self.alive.iter().filter(|&&a| a).count()
+    }
+}
+
+struct GpuMeshBuffer {
+    vertex_buffer: vk::Buffer,
+    vertex_memory: vk::DeviceMemory,
+    index_buffer: vk::Buffer,
+    index_memory: vk::DeviceMemory,
+}
+
+struct GpuInstanceBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct InstanceData {
+    model: [[f32; 4]; 4],
+}
+
+impl InstanceData {
+    #[inline]
+    fn from_mat4(m: Mat4) -> Self {
+        Self {
+            model: m.to_cols_array_2d(),
+        }
+    }
+}
+
+struct RetiredBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+struct RetiredTexture {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+}
+
+fn validate_mesh_indices(mesh: &Mesh) -> Result<(), RendererError> {
+    let vlen = mesh.vertices.len();
+    if let Some(&bad_idx) = mesh.indices.iter().find(|&&idx| (idx as usize) >= vlen) {
+        return Err(RendererError::VulkanError(format!(
+            "mesh '{}' has out-of-bounds vertex index {} (vertices: {})",
+            mesh.name, bad_idx, vlen
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MeshRenderInfo {
     first_index: u32,
     index_count: u32,
     texture_index: usize,
+    material_index: Option<usize>,
+    alpha_mode: AlphaMode,
     material_diffuse: [f32; 4],
+    alive: bool,
+    has_custom_buffers: bool,
+}
+
+struct VulkanMaterial {
+    ubo_buffer: vk::Buffer,
+    ubo_memory: vk::DeviceMemory,
+    descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
 }
 
 #[derive(Clone)]
@@ -166,6 +491,33 @@ impl From<image::ImageError> for RendererError {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SwapchainExtentAction {
+    SkipZero,
+    Keep,
+    Recreate(u32, u32),
+}
+
+#[inline]
+fn classify_swapchain_extent(
+    swapchain_dirty: bool,
+    current_extent: vk::Extent2D,
+    requested_width: u32,
+    requested_height: u32,
+) -> SwapchainExtentAction {
+    if requested_width == 0 || requested_height == 0 {
+        return SwapchainExtentAction::SkipZero;
+    }
+    if swapchain_dirty
+        || requested_width != current_extent.width
+        || requested_height != current_extent.height
+    {
+        SwapchainExtentAction::Recreate(requested_width, requested_height)
+    } else {
+        SwapchainExtentAction::Keep
+    }
+}
+
 struct VulkanState {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -198,6 +550,7 @@ struct VulkanState {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     graphics_pipeline: vk::Pipeline,
+    blend_pipeline: vk::Pipeline,
 
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
@@ -219,7 +572,20 @@ struct VulkanState {
 
     descriptor_pool: vk::DescriptorPool,
     shared_sampler: vk::Sampler,
-    textures: Vec<VulkanTexture>,
+    default_normal_image: vk::Image,
+    default_normal_memory: vk::DeviceMemory,
+    default_normal_view: vk::ImageView,
+    default_material_ubo: vk::Buffer,
+    default_material_ubo_mem: vk::DeviceMemory,
+    default_instance_buffer: vk::Buffer,
+    default_instance_memory: vk::DeviceMemory,
+    textures: Vec<Option<VulkanTexture>>,
+    materials: Vec<VulkanMaterial>,
+    transparent_scratch: Vec<(f32, usize)>,
+    custom_mesh_buffers: Vec<Option<GpuMeshBuffer>>,
+    instance_buffers: Vec<Option<GpuInstanceBuffer>>,
+    retired_buffers: [Vec<RetiredBuffer>; MAX_FRAMES_IN_FLIGHT],
+    retired_textures: [Vec<RetiredTexture>; MAX_FRAMES_IN_FLIGHT],
 
     // Shadow resources
     shadow_depth_format: vk::Format,
@@ -246,6 +612,19 @@ struct VulkanState {
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
 
+    // Editor overlay resources (grid, selection wireframes, always-on-top gizmos)
+    overlay_pipeline_layout: vk::PipelineLayout,
+    overlay_depth_line_pipeline: vk::Pipeline,
+    overlay_xray_line_pipeline: vk::Pipeline,
+    overlay_xray_tri_pipeline: vk::Pipeline,
+    overlay_vertex_buffers: [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    overlay_vertex_memories: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    overlay_vertex_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
+    overlay_vertex_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    overlay_batch: OverlayBatch,
+    selected_mesh_indices: Vec<usize>,
+    overlay_scratch: Vec<OverlayVertex>,
+
     shadow_dirty: bool,
     swapchain_dirty: bool,
     last_light_pos: Vec3,
@@ -262,7 +641,7 @@ struct VulkanState {
     active_skybox_vert_hash: u64,
     active_skybox_frag_hash: u64,
     // Keep last so `Drop` destroys Vulkan device/surface before releasing the display slot.
-    _renderer_guard: DisplayRendererGuard,
+    _renderer_guard: Option<DisplayRendererGuard>,
 }
 
 impl VulkanState {
@@ -271,7 +650,44 @@ impl VulkanState {
         scene: &Scene,
         shader: &Shader,
     ) -> Result<(Self, Vec<MeshRenderInfo>), RendererError> {
-        // Validate geometry and index bounds up front so invalid scenes fail before allocating GPU resources.
+        let renderer_guard = display
+            .acquire_renderer_guard()
+            .map_err(RendererError::VulkanError)?;
+        let raw_display = display
+            .window()
+            .display_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        let raw_window = display
+            .window()
+            .window_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        let (win_w, win_h) = display.inner_size();
+        unsafe {
+            Self::new_from_raw_handles(
+                raw_display,
+                raw_window,
+                win_w,
+                win_h,
+                scene,
+                shader,
+                Some(renderer_guard),
+            )
+        }
+    }
+
+    unsafe fn new_from_raw_handles(
+        raw_display: RawDisplayHandle,
+        raw_window: RawWindowHandle,
+        win_w: u32,
+        win_h: u32,
+        scene: &Scene,
+        shader: &Shader,
+        renderer_guard: Option<DisplayRendererGuard>,
+    ) -> Result<(Self, Vec<MeshRenderInfo>), RendererError> {
+        // Validate index bounds up front so invalid meshes fail before allocating GPU resources.
+        // Empty scenes (0 meshes or 0 vertices) are allowed so editors can render skybox/overlays.
         let total_verts: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
         let total_indices: usize = scene
             .meshes
@@ -284,36 +700,12 @@ impl VulkanState {
                 }
             })
             .sum();
-        if total_verts == 0 || total_indices == 0 {
-            return Err(RendererError::EmptySceneError);
-        }
         for mesh in &scene.meshes {
-            let vlen = mesh.vertices.len();
-            if let Some(&bad_idx) = mesh.indices.iter().find(|&&idx| (idx as usize) >= vlen) {
-                return Err(RendererError::VulkanError(format!(
-                    "mesh '{}' has out-of-bounds vertex index {} (vertices: {})",
-                    mesh.name, bad_idx, vlen
-                )));
-            }
+            validate_mesh_indices(mesh)?;
         }
 
-        let renderer_guard = display
-            .acquire_renderer_guard()
-            .map_err(RendererError::VulkanError)?;
-
-        let entry = unsafe { ash::Entry::load() }
+        let entry = ash::Entry::load()
             .map_err(|e| RendererError::VulkanError(format!("Failed to load Vulkan: {}", e)))?;
-
-        let raw_display = display
-            .window()
-            .display_handle()
-            .map_err(|e| RendererError::VulkanError(e.to_string()))?
-            .as_raw();
-        let raw_window = display
-            .window()
-            .window_handle()
-            .map_err(|e| RendererError::VulkanError(e.to_string()))?
-            .as_raw();
 
         let required_extensions = ash_window::enumerate_required_extensions(raw_display)?;
         let app_name = CString::new("quick3d").unwrap();
@@ -361,7 +753,6 @@ impl VulkanState {
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
-        let (win_w, win_h) = display.inner_size();
         let (swapchain, swapchain_format, swapchain_extent, swapchain_images) =
             create_swapchain(&surface_loader, &swapchain_loader, physical_device, surface, win_w, win_h, vk::SwapchainKHR::null())?;
         let swapchain_image_views = create_swapchain_image_views(&device, &swapchain_images, swapchain_format)?;
@@ -405,7 +796,7 @@ impl VulkanState {
         )?;
 
         let descriptor_set_layout = create_main_descriptor_set_layout(&device)?;
-        let (pipeline_layout, graphics_pipeline) = create_main_pipeline(
+        let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
             &device,
             render_pass,
             descriptor_set_layout,
@@ -462,18 +853,20 @@ impl VulkanState {
             frame_ubo_mapped[i] = mapped;
         }
 
-        let pool_texture_cap = (scene.images.len() as u32 + 8).max(MIN_DESCRIPTOR_TEXTURES);
+        let pool_texture_cap =
+            (scene.images.len() as u32 + scene.materials.len() as u32 + 16).max(MIN_DESCRIPTOR_TEXTURES);
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((pool_texture_cap * 2 + 8) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 6 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count((pool_texture_cap + 8) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
             .pool_sizes(&pool_sizes)
-            .max_sets((pool_texture_cap + 8) * MAX_FRAMES_IN_FLIGHT as u32);
+            .max_sets((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32);
         let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
 
         let sampler_info = vk::SamplerCreateInfo::default()
@@ -567,6 +960,33 @@ impl VulkanState {
             msaa_samples,
             shader,
         )?;
+        let (
+            overlay_pipeline_layout,
+            overlay_depth_line_pipeline,
+            overlay_xray_line_pipeline,
+            overlay_xray_tri_pipeline,
+        ) = create_overlay_pipelines(&device, render_pass, msaa_samples)?;
+        let overlay_byte_cap =
+            (INITIAL_OVERLAY_VERTEX_CAP * std::mem::size_of::<OverlayVertex>()) as vk::DeviceSize;
+        let mut overlay_vertex_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut overlay_vertex_memories = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut overlay_vertex_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (buf, mem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                overlay_byte_cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mapped = unsafe {
+                device.map_memory(mem, 0, overlay_byte_cap, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            overlay_vertex_buffers[i] = buf;
+            overlay_vertex_memories[i] = mem;
+            overlay_vertex_mapped[i] = mapped;
+        }
         let (skybox_size, skybox_pixels, skybox_has_cubemap) =
             if let Some((size, pixels)) = try_load_skybox_dir(Path::new("textures/skybox")) {
                 (size, pixels, true)
@@ -586,13 +1006,14 @@ impl VulkanState {
             &skybox_pixels,
         )?;
 
-        // Upload unified vertex and index buffers with exact pre-allocation
-        let mut all_vertices: Vec<Vertex8f32> = Vec::with_capacity(total_verts);
-        let mut all_indices: Vec<u32> = Vec::with_capacity(total_indices);
+        // Upload unified PBR vertex (with tangents) and index buffers (1-element placeholder when empty).
+        let mut all_vertices: Vec<VertexPbr> = Vec::with_capacity(total_verts.max(1));
+        let mut all_indices: Vec<u32> = Vec::with_capacity(total_indices.max(1));
         let mut mesh_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.meshes.len());
         for mesh in &scene.meshes {
             let base_vertex = all_vertices.len() as u32;
-            all_vertices.extend_from_slice(&mesh.vertices);
+            let pbr_verts = generate_pbr_vertices(&mesh.vertices, &mesh.indices);
+            all_vertices.extend_from_slice(&pbr_verts);
             let first_index = all_indices.len() as u32;
             if mesh.indices.is_empty() {
                 let count = mesh.vertices.len() as u32;
@@ -603,6 +1024,17 @@ impl VulkanState {
                 all_indices.extend(mesh.indices.iter().map(|&idx| base_vertex + idx));
                 mesh_ranges.push((first_index, count));
             }
+        }
+        if all_vertices.is_empty() {
+            all_vertices.push(VertexPbr {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                texcoord: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            });
+        }
+        if all_indices.is_empty() {
+            all_indices.push(0);
         }
         let (vertex_buffer, vertex_memory) = upload_device_local_buffer(
             &instance,
@@ -640,7 +1072,43 @@ impl VulkanState {
                 texture_by_name.insert(name.name.clone(), idx);
             }
         }
-        let textures = upload_rgba_textures_batch(
+        let identity_instance = InstanceData::from_mat4(Mat4::IDENTITY);
+        let (default_instance_buffer, default_instance_memory) = upload_device_local_buffer(
+            &instance,
+            physical_device,
+            &device,
+            command_pool,
+            graphics_queue,
+            bytemuck::bytes_of(&identity_instance),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        let default_mat_ubo = MaterialUniforms::default();
+        let (default_material_ubo, default_material_ubo_mem) = upload_device_local_buffer(
+            &instance,
+            physical_device,
+            &device,
+            command_pool,
+            graphics_queue,
+            bytemuck::bytes_of(&default_mat_ubo),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let (default_normal_image, default_normal_memory, default_normal_view) = {
+            let mut norm_batch = upload_raw_texture_images(
+                &instance,
+                physical_device,
+                &device,
+                command_pool,
+                graphics_queue,
+                &[DecodedRgba {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![128, 128, 255, 255],
+                }],
+            )?;
+            norm_batch.pop().expect("default normal texture")
+        };
+
+        let textures: Vec<Option<VulkanTexture>> = upload_rgba_textures_batch(
             &instance,
             physical_device,
             &device,
@@ -651,15 +1119,123 @@ impl VulkanState {
             shared_sampler,
             shadow_depth_view,
             shadow_sampler,
+            default_normal_view,
+            default_material_ubo,
             &frame_ubo_buffers,
             &texture_inputs,
-        )?;
+        )?
+        .into_iter()
+        .map(Some)
+        .collect();
+
+        let white_view = textures[0].as_ref().unwrap().view;
+        let mut materials = Vec::with_capacity(scene.materials.len());
+        for mat in &scene.materials {
+            let lookup = |name: &str| -> Option<usize> {
+                if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
+                    None
+                } else {
+                    texture_by_name.get(name).copied()
+                }
+            };
+            let albedo_idx = lookup(&mat.diffuse_texname);
+            let normal_idx = lookup(&mat.normal_texname);
+            let rough_idx = lookup(&mat.roughness_texname);
+            let metal_idx = lookup(&mat.metallic_texname);
+
+            let alpha_cutoff = match mat.alpha_mode {
+                AlphaMode::Mask(c) => c,
+                AlphaMode::Opaque | AlphaMode::Blend => -1.0,
+            };
+            let mat_uniforms = MaterialUniforms {
+                pbr_params: [
+                    mat.metallic_factor.clamp(0.0, 1.0),
+                    mat.roughness_factor.clamp(0.04, 1.0),
+                    mat.opacity.clamp(0.0, 1.0),
+                    alpha_cutoff,
+                ],
+                uv_transform: [
+                    mat.uv_scale[0],
+                    mat.uv_scale[1],
+                    mat.uv_offset[0],
+                    mat.uv_offset[1],
+                ],
+                map_flags: [
+                    if albedo_idx.is_some() { 1.0 } else { 0.0 },
+                    if normal_idx.is_some() { 1.0 } else { 0.0 },
+                    if rough_idx.is_some() { 1.0 } else { 0.0 },
+                    if metal_idx.is_some() { 1.0 } else { 0.0 },
+                ],
+            };
+            let (ubo_buffer, ubo_memory) = upload_device_local_buffer(
+                &instance,
+                physical_device,
+                &device,
+                command_pool,
+                graphics_queue,
+                bytemuck::bytes_of(&mat_uniforms),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?;
+            let albedo_view = albedo_idx
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
+            let normal_view = normal_idx
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(default_normal_view);
+            let rough_view = rough_idx
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
+            let metal_view = metal_idx
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
+
+            let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
+            let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(descriptor_pool)
+                .set_layouts(&ds_layouts);
+            let ds_vec = unsafe { device.allocate_descriptor_sets(&ds_alloc)? };
+            let descriptor_sets = [ds_vec[0], ds_vec[1]];
+            write_pbr_descriptor_sets(
+                &device,
+                &descriptor_sets,
+                shared_sampler,
+                shadow_depth_view,
+                shadow_sampler,
+                albedo_view,
+                normal_view,
+                rough_view,
+                metal_view,
+                &frame_ubo_buffers,
+                ubo_buffer,
+            );
+            materials.push(VulkanMaterial {
+                ubo_buffer,
+                ubo_memory,
+                descriptor_sets,
+            });
+        }
 
         let mut mesh_infos = Vec::with_capacity(scene.meshes.len());
+        let mut custom_mesh_buffers = Vec::with_capacity(scene.meshes.len());
+        let mut instance_buffers = Vec::with_capacity(scene.meshes.len());
         for (i, mesh) in scene.meshes.iter().enumerate() {
             let (first_index, index_count) = mesh_ranges[i];
             let mat = scene.materials.get(mesh.material_index);
+            let mat_opt = if mat.is_some() {
+                Some(mesh.material_index)
+            } else {
+                None
+            };
             let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+            let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
             let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
             let is_blank_name = tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
             let tex_idx = if tex_name.is_empty() {
@@ -672,13 +1248,19 @@ impl VulkanState {
                 first_index,
                 index_count,
                 texture_index: tex_idx,
+                material_index: mat_opt,
+                alpha_mode,
                 material_diffuse: [
                     diffuse[0],
                     diffuse[1],
                     diffuse[2],
                     if has_custom_texture { 1.0 } else { 0.0 },
                 ],
+                alive: true,
+                has_custom_buffers: false,
             });
+            custom_mesh_buffers.push(None);
+            instance_buffers.push(None);
         }
 
         let initial_matrices: Vec<Mat4> = scene.meshes.iter().map(|m| *m.matrix.borrow()).collect();
@@ -718,6 +1300,7 @@ impl VulkanState {
                 descriptor_set_layout,
                 pipeline_layout,
                 graphics_pipeline,
+                blend_pipeline,
                 command_pool,
                 command_buffers,
                 image_available_semaphores,
@@ -734,7 +1317,20 @@ impl VulkanState {
                 frame_ubo_mapped,
                 descriptor_pool,
                 shared_sampler,
+                default_normal_image,
+                default_normal_memory,
+                default_normal_view,
+                default_material_ubo,
+                default_material_ubo_mem,
+                default_instance_buffer,
+                default_instance_memory,
                 textures,
+                materials,
+                transparent_scratch: Vec::new(),
+                custom_mesh_buffers,
+                instance_buffers,
+                retired_buffers: [Vec::new(), Vec::new()],
+                retired_textures: [Vec::new(), Vec::new()],
                 shadow_depth_format,
                 shadow_render_pass,
                 shadow_depth_image,
@@ -756,6 +1352,17 @@ impl VulkanState {
                 skybox_cubemap,
                 skybox_enabled: true,
                 skybox_has_cubemap,
+                overlay_pipeline_layout,
+                overlay_depth_line_pipeline,
+                overlay_xray_line_pipeline,
+                overlay_xray_tri_pipeline,
+                overlay_vertex_buffers,
+                overlay_vertex_memories,
+                overlay_vertex_mapped,
+                overlay_vertex_caps: [INITIAL_OVERLAY_VERTEX_CAP; MAX_FRAMES_IN_FLIGHT],
+                overlay_batch: OverlayBatch::new(),
+                selected_mesh_indices: Vec::new(),
+                overlay_scratch: Vec::new(),
                 shadow_dirty: true,
                 swapchain_dirty: false,
                 last_light_pos: Vec3::ZERO,
@@ -780,8 +1387,7 @@ impl VulkanState {
         ))
     }
 
-    fn recreate_swapchain(&mut self, display: &Display) -> Result<bool, RendererError> {
-        let (w, h) = display.inner_size();
+    fn recreate_swapchain(&mut self, w: u32, h: u32) -> Result<bool, RendererError> {
         if w == 0 || h == 0 {
             return Ok(false);
         }
@@ -905,10 +1511,11 @@ impl VulkanState {
         }
         if !main_unchanged {
             unsafe {
+                self.device.destroy_pipeline(self.blend_pipeline, None);
                 self.device.destroy_pipeline(self.graphics_pipeline, None);
                 self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             }
-            let (pipeline_layout, graphics_pipeline) = create_main_pipeline(
+            let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
                 &self.device,
                 self.render_pass,
                 self.descriptor_set_layout,
@@ -917,6 +1524,7 @@ impl VulkanState {
             )?;
             self.pipeline_layout = pipeline_layout;
             self.graphics_pipeline = graphics_pipeline;
+            self.blend_pipeline = blend_pipeline;
             self.active_shader_name = shader.name.clone();
             self.active_shader_vert_hash = vert_hash;
             self.active_shader_frag_hash = frag_hash;
@@ -959,6 +1567,153 @@ impl VulkanState {
         Ok(())
     }
 
+    fn ensure_overlay_buffer_capacity(
+        &mut self,
+        frame: usize,
+        needed_verts: usize,
+    ) -> Result<(), RendererError> {
+        if needed_verts <= self.overlay_vertex_caps[frame] {
+            return Ok(());
+        }
+        let new_cap = needed_verts.next_power_of_two().max(INITIAL_OVERLAY_VERTEX_CAP);
+        let byte_size = (new_cap * std::mem::size_of::<OverlayVertex>()) as vk::DeviceSize;
+        let (new_buf, new_mem) = create_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            byte_size,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let new_mapped = unsafe {
+            self.device
+                .map_memory(new_mem, 0, byte_size, vk::MemoryMapFlags::empty())?
+        } as *mut u8;
+        unsafe {
+            if !self.overlay_vertex_mapped[frame].is_null() {
+                self.device.unmap_memory(self.overlay_vertex_memories[frame]);
+            }
+            self.device.destroy_buffer(self.overlay_vertex_buffers[frame], None);
+            self.device.free_memory(self.overlay_vertex_memories[frame], None);
+        }
+        self.overlay_vertex_buffers[frame] = new_buf;
+        self.overlay_vertex_memories[frame] = new_mem;
+        self.overlay_vertex_mapped[frame] = new_mapped;
+        self.overlay_vertex_caps[frame] = new_cap;
+        Ok(())
+    }
+
+    fn record_overlay_pass(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        camera: &Camera,
+        scene: &Scene,
+        mesh_infos: &[MeshRenderInfo],
+    ) -> Result<(), RendererError> {
+        let has_selection = !self.selected_mesh_indices.is_empty();
+        if self.overlay_batch.is_empty() && !has_selection {
+            return Ok(());
+        }
+
+        // Build unified vertex buffer slice: [depth_lines | selection_wireframes | gizmo_lines | gizmo_tris]
+        self.overlay_scratch.clear();
+        self.overlay_scratch
+            .extend_from_slice(&self.overlay_batch.depth_lines);
+        if has_selection {
+            let mut tmp = OverlayBatch::new();
+            for &mesh_idx in &self.selected_mesh_indices {
+                if !mesh_infos.get(mesh_idx).map(|m| m.alive).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(mesh) = scene.meshes.get(mesh_idx) {
+                    let world = self
+                        .last_mesh_matrices
+                        .get(mesh_idx)
+                        .copied()
+                        .unwrap_or_else(|| *mesh.matrix.borrow());
+                    tmp.add_mesh_wireframe(mesh, world, [1.0, 0.72, 0.15, 0.95]);
+                }
+            }
+            self.overlay_scratch.extend_from_slice(&tmp.depth_lines);
+        }
+        let depth_line_count = self.overlay_scratch.len() as u32;
+
+        let gizmo_line_start = self.overlay_scratch.len() as u32;
+        self.overlay_scratch
+            .extend_from_slice(&self.overlay_batch.gizmo_lines);
+        let gizmo_line_count = self.overlay_batch.gizmo_lines.len() as u32;
+
+        let gizmo_tri_start = self.overlay_scratch.len() as u32;
+        self.overlay_scratch
+            .extend_from_slice(&self.overlay_batch.gizmo_tris);
+        let gizmo_tri_count = self.overlay_batch.gizmo_tris.len() as u32;
+
+        let total = self.overlay_scratch.len();
+        if total == 0 {
+            return Ok(());
+        }
+
+        self.ensure_overlay_buffer_capacity(frame, total)?;
+        let byte_len = total * std::mem::size_of::<OverlayVertex>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::cast_slice::<OverlayVertex, u8>(&self.overlay_scratch).as_ptr(),
+                self.overlay_vertex_mapped[frame],
+                byte_len,
+            );
+        }
+
+        let vp = Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * Mat4::from_cols_array_2d(&camera.modelview_matrix);
+        let pc = OverlayPushConstants {
+            view_proj: vp.to_cols_array_2d(),
+        };
+
+        unsafe {
+            self.device.cmd_bind_vertex_buffers(
+                cmd,
+                0,
+                &[self.overlay_vertex_buffers[frame]],
+                &[0],
+            );
+            self.device.cmd_push_constants(
+                cmd,
+                self.overlay_pipeline_layout,
+                vk::ShaderStageFlags::VERTEX,
+                0,
+                bytemuck::bytes_of(&pc),
+            );
+            if depth_line_count > 0 {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.overlay_depth_line_pipeline,
+                );
+                self.device.cmd_draw(cmd, depth_line_count, 1, 0, 0);
+            }
+            if gizmo_tri_count > 0 {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.overlay_xray_tri_pipeline,
+                );
+                self.device
+                    .cmd_draw(cmd, gizmo_tri_count, 1, gizmo_tri_start, 0);
+            }
+            if gizmo_line_count > 0 {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.overlay_xray_line_pipeline,
+                );
+                self.device
+                    .cmd_draw(cmd, gizmo_line_count, 1, gizmo_line_start, 0);
+            }
+        }
+        Ok(())
+    }
+
     fn set_skybox_cubemap(&mut self, size: u32, pixels: &[u8]) -> Result<(), RendererError> {
         unsafe {
             self.device.device_wait_idle()?;
@@ -990,6 +1745,168 @@ impl VulkanState {
         self.skybox_has_cubemap = true;
         self.skybox_enabled = true;
         Ok(())
+    }
+
+    fn flush_retired_for_frame(&mut self, frame: usize) {
+        unsafe {
+            for buf in self.retired_buffers[frame].drain(..) {
+                self.device.destroy_buffer(buf.buffer, None);
+                self.device.free_memory(buf.memory, None);
+            }
+            for tex in self.retired_textures[frame].drain(..) {
+                let _ = self
+                    .device
+                    .free_descriptor_sets(self.descriptor_pool, &tex.descriptor_sets);
+                self.device.destroy_image_view(tex.view, None);
+                self.device.destroy_image(tex.image, None);
+                self.device.free_memory(tex.memory, None);
+            }
+        }
+    }
+
+    fn upload_mesh_buffer(&self, mesh: &Mesh) -> Result<(GpuMeshBuffer, u32), RendererError> {
+        validate_mesh_indices(mesh)?;
+        let (verts, indices): (Vec<VertexPbr>, Vec<u32>) = if mesh.vertices.is_empty() {
+            (
+                vec![VertexPbr {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    texcoord: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                }],
+                vec![0],
+            )
+        } else if mesh.indices.is_empty() {
+            (
+                generate_pbr_vertices(&mesh.vertices, &[]),
+                (0..mesh.vertices.len() as u32).collect(),
+            )
+        } else {
+            (
+                generate_pbr_vertices(&mesh.vertices, &mesh.indices),
+                mesh.indices.clone(),
+            )
+        };
+        let index_count = if mesh.vertices.is_empty() {
+            0
+        } else {
+            indices.len() as u32
+        };
+        let (vertex_buffer, vertex_memory) = upload_device_local_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            bytemuck::cast_slice(&verts),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        let (index_buffer, index_memory) = upload_device_local_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            bytemuck::cast_slice(&indices),
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        )?;
+        Ok((
+            GpuMeshBuffer {
+                vertex_buffer,
+                vertex_memory,
+                index_buffer,
+                index_memory,
+            },
+            index_count,
+        ))
+    }
+
+    fn retire_mesh_buffer(&mut self, slot_idx: usize) {
+        if let Some(Some(old)) = self.custom_mesh_buffers.get_mut(slot_idx).map(Option::take) {
+            let f = self.current_frame;
+            self.retired_buffers[f].push(RetiredBuffer {
+                buffer: old.vertex_buffer,
+                memory: old.vertex_memory,
+            });
+            self.retired_buffers[f].push(RetiredBuffer {
+                buffer: old.index_buffer,
+                memory: old.index_memory,
+            });
+        }
+    }
+
+    fn retire_instance_buffer(&mut self, slot_idx: usize) {
+        if let Some(Some(old)) = self.instance_buffers.get_mut(slot_idx).map(Option::take) {
+            let f = self.current_frame;
+            self.retired_buffers[f].push(RetiredBuffer {
+                buffer: old.buffer,
+                memory: old.memory,
+            });
+        }
+    }
+
+    fn upload_instance_buffer(
+        &self,
+        transforms: &[Mat4],
+    ) -> Result<GpuInstanceBuffer, RendererError> {
+        let data: Vec<InstanceData> = transforms
+            .iter()
+            .copied()
+            .map(InstanceData::from_mat4)
+            .collect();
+        let (buffer, memory) = upload_device_local_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            bytemuck::cast_slice(&data),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        Ok(GpuInstanceBuffer {
+            buffer,
+            memory,
+            count: transforms.len() as u32,
+        })
+    }
+
+    fn upload_single_texture(&self, rgba: &[u8], width: u32, height: u32) -> Result<VulkanTexture, RendererError> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| RendererError::VulkanError("texture dimensions overflow".to_string()))?;
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Err(RendererError::VulkanError(format!(
+                "invalid RGBA texture data: {}x{} expects {} bytes, got {}",
+                width,
+                height,
+                expected,
+                rgba.len()
+            )));
+        }
+        let mut uploaded = upload_rgba_textures_batch(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            self.descriptor_pool,
+            self.descriptor_set_layout,
+            self.shared_sampler,
+            self.shadow_depth_view,
+            self.shadow_sampler,
+            self.default_normal_view,
+            self.default_material_ubo,
+            &self.frame_ubo_buffers,
+            &[DecodedRgba {
+                width,
+                height,
+                pixels: rgba.to_vec(),
+            }],
+        )?;
+        uploaded.pop().ok_or_else(|| {
+            RendererError::VulkanError("failed to upload dynamic texture".to_string())
+        })
     }
 
     fn record_shadow_pass(
@@ -1029,14 +1946,36 @@ impl VulkanState {
                 &[self.shadow_descriptor_sets[frame_idx]],
                 &[],
             );
+            let mut using_shared_buffers = true;
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
             self.device
                 .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
 
             for (idx, info) in mesh_infos.iter().enumerate() {
-                if info.index_count == 0 {
+                if !info.alive || info.index_count == 0 {
                     continue;
+                }
+                if info.has_custom_buffers {
+                    if let Some(Some(custom)) = self.custom_mesh_buffers.get(idx) {
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[custom.vertex_buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            custom.index_buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        using_shared_buffers = false;
+                    } else {
+                        continue;
+                    }
+                } else if !using_shared_buffers {
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
+                    self.device
+                        .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
+                    using_shared_buffers = true;
                 }
                 let model = self.last_mesh_matrices[idx].to_cols_array_2d();
                 let pc = PushConstants {
@@ -1051,8 +1990,16 @@ impl VulkanState {
                     0,
                     bytemuck::bytes_of(&pc),
                 );
+                let (inst_buf, inst_count) = self
+                    .instance_buffers
+                    .get(idx)
+                    .and_then(|o| o.as_ref())
+                    .map(|b| (b.buffer, b.count))
+                    .unwrap_or((self.default_instance_buffer, 1));
                 self.device
-                    .cmd_draw_indexed(cmd, info.index_count, 1, info.first_index, 0, 0);
+                    .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
+                self.device
+                    .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
             }
 
             self.device.cmd_end_render_pass(cmd);
@@ -1061,7 +2008,8 @@ impl VulkanState {
 
     fn render_frame(
         &mut self,
-        display: &Display,
+        win_w: u32,
+        win_h: u32,
         shader: &Shader,
         camera: &Camera,
         scene: &Scene,
@@ -1069,20 +2017,8 @@ impl VulkanState {
         cull_bvh: &mut CullBvh,
         mesh_infos: &[MeshRenderInfo],
     ) -> Result<RenderStats, RendererError> {
-        let (win_w, win_h) = display.inner_size();
-        if win_w == 0 || win_h == 0 {
-            return Ok(RenderStats {
-                total_objects: scene.meshes.len(),
-                culled_objects: scene.meshes.len(),
-                msaa_samples: self.msaa_samples.as_raw(),
-                ..Default::default()
-            });
-        }
-        if self.swapchain_dirty
-            || win_w != self.swapchain_extent.width
-            || win_h != self.swapchain_extent.height
-        {
-            if !self.recreate_swapchain(display)? {
+        match classify_swapchain_extent(self.swapchain_dirty, self.swapchain_extent, win_w, win_h) {
+            SwapchainExtentAction::SkipZero => {
                 return Ok(RenderStats {
                     total_objects: scene.meshes.len(),
                     culled_objects: scene.meshes.len(),
@@ -1090,7 +2026,18 @@ impl VulkanState {
                     ..Default::default()
                 });
             }
-            self.swapchain_dirty = false;
+            SwapchainExtentAction::Recreate(w, h) => {
+                if !self.recreate_swapchain(w, h)? {
+                    return Ok(RenderStats {
+                        total_objects: scene.meshes.len(),
+                        culled_objects: scene.meshes.len(),
+                        msaa_samples: self.msaa_samples.as_raw(),
+                        ..Default::default()
+                    });
+                }
+                self.swapchain_dirty = false;
+            }
+            SwapchainExtentAction::Keep => {}
         }
 
         self.ensure_shader(shader)?;
@@ -1100,6 +2047,7 @@ impl VulkanState {
             self.device
                 .wait_for_fences(&[self.in_flight_fences[frame]], true, u64::MAX)?;
         }
+        self.flush_retired_for_frame(frame);
 
         let mut acquired_image_index = None;
         for attempt in 0..2 {
@@ -1121,7 +2069,7 @@ impl VulkanState {
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
                     self.swapchain_dirty = true;
-                    if !self.recreate_swapchain(display)? {
+                    if !self.recreate_swapchain(win_w, win_h)? {
                         return Ok(RenderStats {
                             total_objects: scene.meshes.len(),
                             culled_objects: scene.meshes.len(),
@@ -1168,26 +2116,43 @@ impl VulkanState {
 
         let cpu_start = std::time::Instant::now();
 
-        // Detect mesh matrix updates (e.g. movable Torus) and sync scene graph + BVH + normal matrices.
+        // Detect mesh matrix updates (e.g. movable Torus) and incrementally refit BVH + normal matrices.
         let mut meshes_moved = false;
         for (idx, mesh) in scene.meshes.iter().enumerate() {
+            if !mesh_infos.get(idx).map(|m| m.alive).unwrap_or(false) {
+                continue;
+            }
             let current = *mesh.matrix.borrow();
             if self.last_mesh_matrices.get(idx).copied() != Some(current) {
                 if idx < self.last_mesh_matrices.len() {
                     self.last_mesh_matrices[idx] = current;
                     self.last_mesh_normal_cols[idx] = compute_normal_matrix_cols(current);
                 }
+                if let Some(sphere) = scene_graph.sync_mesh_matrix(idx, current) {
+                    cull_bvh.update_mesh_bounds(idx, sphere);
+                } else {
+                    cull_bvh.mark_dirty();
+                }
                 meshes_moved = true;
             }
         }
-        if meshes_moved {
-            scene_graph.sync_from_scene(scene);
+        if cull_bvh.is_dirty() {
             *cull_bvh = CullBvh::build(scene_graph, 16);
+            self.cached_scene_bounds = scene_graph.compute_scene_bounds();
+            self.shadow_dirty = true;
+        } else if meshes_moved {
             self.cached_scene_bounds = scene_graph.compute_scene_bounds();
             self.shadow_dirty = true;
         }
 
-        let scene_bounds = self.cached_scene_bounds;
+        let scene_bounds = if self.cached_scene_bounds.radius > 0.0 {
+            self.cached_scene_bounds
+        } else {
+            BoundingSphere {
+                center: Vec3::ZERO,
+                radius: 1.0,
+            }
+        };
         let light_pos = Vec3::new(30.0, 60.0, 20.0);
         let light_moved = self.last_light_pos.distance(light_pos) > 0.001;
         let light_space_matrix = fit_directional_shadow_matrix(camera, &scene_bounds, light_pos);
@@ -1197,6 +2162,7 @@ impl VulkanState {
             view: camera.modelview_matrix,
             light_space_matrix: light_space_matrix.to_cols_array_2d(),
             light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
+            camera_pos: extract_camera_world_pos(&camera.modelview_matrix),
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -1283,33 +2249,84 @@ impl VulkanState {
 
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.graphics_pipeline);
+            let mut using_shared_buffers = true;
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
             self.device
                 .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
 
-            let mut last_bound_tex_idx: Option<usize> = None;
+            self.transparent_scratch.clear();
+            let cam_pos = Vec3::new(
+                uniforms.camera_pos[0],
+                uniforms.camera_pos[1],
+                uniforms.camera_pos[2],
+            );
+
+            let mut last_bound_ds: Option<vk::DescriptorSet> = None;
             let tex_len = self.textures.len();
             for &mesh_idx in &self.visible_meshes {
-                let info = &mesh_infos[mesh_idx];
-                if info.index_count == 0 {
+                let Some(info) = mesh_infos.get(mesh_idx) else {
                     continue;
+                };
+                if !info.alive || info.index_count == 0 {
+                    continue;
+                }
+                if info.alpha_mode == AlphaMode::Blend {
+                    let center = self.last_mesh_matrices[mesh_idx].w_axis.truncate();
+                    let dist_sq = center.distance_squared(cam_pos);
+                    self.transparent_scratch.push((dist_sq, mesh_idx));
+                    continue;
+                }
+                if info.has_custom_buffers {
+                    if let Some(Some(custom)) = self.custom_mesh_buffers.get(mesh_idx) {
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[custom.vertex_buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            custom.index_buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        using_shared_buffers = false;
+                    } else {
+                        continue;
+                    }
+                } else if !using_shared_buffers {
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
+                    self.device
+                        .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
+                    using_shared_buffers = true;
                 }
                 draw_calls += 1;
                 visible_indices += info.index_count as usize;
 
-                let tex_idx = info.texture_index.min(tex_len - 1);
-                if last_bound_tex_idx != Some(tex_idx) {
-                    let tex = &self.textures[tex_idx];
-                    self.device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline_layout,
-                        0,
-                        &[tex.descriptor_sets[frame]],
-                        &[],
-                    );
-                    last_bound_tex_idx = Some(tex_idx);
+                let ds = info
+                    .material_index
+                    .and_then(|mi| self.materials.get(mi))
+                    .map(|m| m.descriptor_sets[frame])
+                    .or_else(|| {
+                        let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
+                        if self.textures.get(tex_idx).and_then(|t| t.as_ref()).is_none() {
+                            tex_idx = 0;
+                        }
+                        self.textures
+                            .get(tex_idx)
+                            .and_then(|t| t.as_ref())
+                            .map(|t| t.descriptor_sets[frame])
+                    });
+                if let Some(ds) = ds {
+                    if last_bound_ds != Some(ds) {
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline_layout,
+                            0,
+                            &[ds],
+                            &[],
+                        );
+                        last_bound_ds = Some(ds);
+                    }
                 }
 
                 let pc = PushConstants {
@@ -1324,8 +2341,16 @@ impl VulkanState {
                     0,
                     bytemuck::bytes_of(&pc),
                 );
+                let (inst_buf, inst_count) = self
+                    .instance_buffers
+                    .get(mesh_idx)
+                    .and_then(|o| o.as_ref())
+                    .map(|b| (b.buffer, b.count))
+                    .unwrap_or((self.default_instance_buffer, 1));
                 self.device
-                    .cmd_draw_indexed(cmd, info.index_count, 1, info.first_index, 0, 0);
+                    .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
+                self.device
+                    .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
             }
 
             // Draw skybox after opaque geometry so early-Z rejects occluded background fragments.
@@ -1376,6 +2401,100 @@ impl VulkanState {
                 );
             }
 
+            // Draw alpha-blended transparent meshes back-to-front after skybox.
+            if !self.transparent_scratch.is_empty() {
+                self.transparent_scratch
+                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.blend_pipeline,
+                );
+                let mut using_shared_t = false;
+                let mut last_bound_ds_t: Option<vk::DescriptorSet> = None;
+                for &(_, mesh_idx) in &self.transparent_scratch {
+                    let info = &mesh_infos[mesh_idx];
+                    if info.has_custom_buffers {
+                        if let Some(Some(custom)) = self.custom_mesh_buffers.get(mesh_idx) {
+                            self.device
+                                .cmd_bind_vertex_buffers(cmd, 0, &[custom.vertex_buffer], &[0]);
+                            self.device.cmd_bind_index_buffer(
+                                cmd,
+                                custom.index_buffer,
+                                0,
+                                vk::IndexType::UINT32,
+                            );
+                            using_shared_t = false;
+                        } else {
+                            continue;
+                        }
+                    } else if !using_shared_t {
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.index_buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        using_shared_t = true;
+                    }
+                    draw_calls += 1;
+                    visible_indices += info.index_count as usize;
+                    let ds = info
+                        .material_index
+                        .and_then(|mi| self.materials.get(mi))
+                        .map(|m| m.descriptor_sets[frame])
+                        .or_else(|| {
+                            let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
+                            if self.textures.get(tex_idx).and_then(|t| t.as_ref()).is_none() {
+                                tex_idx = 0;
+                            }
+                            self.textures
+                                .get(tex_idx)
+                                .and_then(|t| t.as_ref())
+                                .map(|t| t.descriptor_sets[frame])
+                        });
+                    if let Some(ds) = ds {
+                        if last_bound_ds_t != Some(ds) {
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.pipeline_layout,
+                                0,
+                                &[ds],
+                                &[],
+                            );
+                            last_bound_ds_t = Some(ds);
+                        }
+                    }
+                    let pc = PushConstants {
+                        model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
+                        normal_cols: self.last_mesh_normal_cols[mesh_idx],
+                        material_diffuse: info.material_diffuse,
+                    };
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.pipeline_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&pc),
+                    );
+                    let (inst_buf, inst_count) = self
+                        .instance_buffers
+                        .get(mesh_idx)
+                        .and_then(|o| o.as_ref())
+                        .map(|b| (b.buffer, b.count))
+                        .unwrap_or((self.default_instance_buffer, 1));
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
+                    self.device
+                        .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
+                }
+            }
+
+            self.record_overlay_pass(cmd, frame, camera, scene, mesh_infos)?;
+
             self.device.cmd_end_render_pass(cmd);
             self.device.end_command_buffer(cmd)?;
         }
@@ -1421,7 +2540,7 @@ impl VulkanState {
         }
 
         self.current_frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
-        let total_objects = scene.meshes.len();
+        let total_objects = mesh_infos.iter().filter(|m| m.alive).count();
         Ok(RenderStats {
             visible_objects: draw_calls,
             total_objects,
@@ -1458,6 +2577,19 @@ impl Drop for VulkanState {
             self.device
                 .destroy_render_pass(self.shadow_render_pass, None);
 
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                if !self.overlay_vertex_mapped[i].is_null() {
+                    self.device.unmap_memory(self.overlay_vertex_memories[i]);
+                    self.overlay_vertex_mapped[i] = std::ptr::null_mut();
+                }
+                self.device.destroy_buffer(self.overlay_vertex_buffers[i], None);
+                self.device.free_memory(self.overlay_vertex_memories[i], None);
+            }
+            self.device.destroy_pipeline(self.overlay_xray_tri_pipeline, None);
+            self.device.destroy_pipeline(self.overlay_xray_line_pipeline, None);
+            self.device.destroy_pipeline(self.overlay_depth_line_pipeline, None);
+            self.device.destroy_pipeline_layout(self.overlay_pipeline_layout, None);
+
             self.device.destroy_pipeline(self.skybox_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.skybox_pipeline_layout, None);
@@ -1472,11 +2604,35 @@ impl Drop for VulkanState {
             self.device.destroy_buffer(self.skybox_vertex_buffer, None);
             self.device.free_memory(self.skybox_vertex_memory, None);
 
-            for tex in &self.textures {
+            for f in 0..MAX_FRAMES_IN_FLIGHT {
+                self.flush_retired_for_frame(f);
+            }
+            for buf in self.instance_buffers.drain(..).flatten() {
+                self.device.destroy_buffer(buf.buffer, None);
+                self.device.free_memory(buf.memory, None);
+            }
+            for buf in self.custom_mesh_buffers.drain(..).flatten() {
+                self.device.destroy_buffer(buf.index_buffer, None);
+                self.device.free_memory(buf.index_memory, None);
+                self.device.destroy_buffer(buf.vertex_buffer, None);
+                self.device.free_memory(buf.vertex_memory, None);
+            }
+            for mat in self.materials.drain(..) {
+                self.device.destroy_buffer(mat.ubo_buffer, None);
+                self.device.free_memory(mat.ubo_memory, None);
+            }
+            for tex in self.textures.drain(..).flatten() {
                 self.device.destroy_image_view(tex.view, None);
                 self.device.destroy_image(tex.image, None);
                 self.device.free_memory(tex.memory, None);
             }
+            self.device.destroy_image_view(self.default_normal_view, None);
+            self.device.destroy_image(self.default_normal_image, None);
+            self.device.free_memory(self.default_normal_memory, None);
+            self.device.destroy_buffer(self.default_instance_buffer, None);
+            self.device.free_memory(self.default_instance_memory, None);
+            self.device.destroy_buffer(self.default_material_ubo, None);
+            self.device.free_memory(self.default_material_ubo_mem, None);
             self.device.destroy_sampler(self.shared_sampler, None);
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
 
@@ -1518,6 +2674,7 @@ impl Drop for VulkanState {
             self.device.destroy_image(self.depth_image, None);
             self.device.free_memory(self.depth_memory, None);
 
+            self.device.destroy_pipeline(self.blend_pipeline, None);
             self.device.destroy_pipeline(self.graphics_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
@@ -1613,30 +2770,232 @@ pub fn fit_directional_shadow_matrix(
     clip * light_proj * light_view
 }
 
-/// Vulkan-backed 3D renderer owning the `Scene`, `SceneGraph`, BVH cull tree,
-/// GPU buffers/textures, and directional shadow pass.
+impl RendererBackend for VulkanState {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Vulkan
+    }
+
+    fn extent(&self) -> (u32, u32) {
+        (self.swapchain_extent.width, self.swapchain_extent.height)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<bool, RendererError> {
+        match classify_swapchain_extent(self.swapchain_dirty, self.swapchain_extent, width, height) {
+            SwapchainExtentAction::SkipZero => Ok(false),
+            SwapchainExtentAction::Keep => Ok(true),
+            SwapchainExtentAction::Recreate(w, h) => {
+                let recreated = self.recreate_swapchain(w, h)?;
+                if recreated {
+                    self.swapchain_dirty = false;
+                }
+                Ok(recreated)
+            }
+        }
+    }
+
+    fn scene_bounds(&self) -> BoundingSphere {
+        self.cached_scene_bounds
+    }
+
+    fn set_scene_bounds(&mut self, bounds: BoundingSphere) {
+        self.cached_scene_bounds = bounds;
+    }
+
+    fn mark_shadow_dirty(&mut self) {
+        self.shadow_dirty = true;
+    }
+
+    fn set_skybox_enabled(&mut self, enabled: bool) {
+        self.skybox_enabled = enabled;
+    }
+
+    fn is_skybox_enabled(&self) -> bool {
+        self.skybox_enabled
+    }
+
+    fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
+        VulkanState::set_skybox_cubemap(self, size, packed_rgba)
+    }
+
+    fn use_procedural_skybox(&mut self) {
+        self.skybox_has_cubemap = false;
+        self.skybox_enabled = true;
+    }
+
+    fn set_overlay_batch(&mut self, batch: OverlayBatch) {
+        self.overlay_batch = batch;
+    }
+
+    fn clear_overlay(&mut self) {
+        self.overlay_batch.clear();
+    }
+
+    fn set_selected_mesh_indices(&mut self, indices: Vec<usize>) {
+        self.selected_mesh_indices = indices;
+    }
+
+    fn upload_texture_slot(
+        &mut self,
+        slot_idx: usize,
+        reused: bool,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), RendererError> {
+        let tex = self.upload_single_texture(rgba, width, height)?;
+        if reused {
+            if let Some(old) = self.textures[slot_idx].replace(tex) {
+                let f = self.current_frame;
+                self.retired_textures[f].push(RetiredTexture {
+                    image: old.image,
+                    memory: old.memory,
+                    view: old.view,
+                    descriptor_sets: old.descriptor_sets,
+                });
+            }
+        } else {
+            self.textures.push(Some(tex));
+        }
+        Ok(())
+    }
+
+    fn remove_texture_slot(&mut self, slot_idx: usize) {
+        if let Some(Some(old)) = self.textures.get_mut(slot_idx).map(Option::take) {
+            let f = self.current_frame;
+            self.retired_textures[f].push(RetiredTexture {
+                image: old.image,
+                memory: old.memory,
+                view: old.view,
+                descriptor_sets: old.descriptor_sets,
+            });
+        }
+    }
+
+    fn upsert_mesh_slot(
+        &mut self,
+        slot_idx: usize,
+        is_new_slot: bool,
+        mesh: &Mesh,
+        transform: Mat4,
+        normal_cols: [[f32; 4]; 3],
+    ) -> Result<u32, RendererError> {
+        let (gpu_buf, index_count) = self.upload_mesh_buffer(mesh)?;
+        if is_new_slot {
+            self.custom_mesh_buffers.push(Some(gpu_buf));
+            self.instance_buffers.push(None);
+            self.last_mesh_matrices.push(transform);
+            self.last_mesh_normal_cols.push(normal_cols);
+        } else {
+            self.retire_mesh_buffer(slot_idx);
+            self.custom_mesh_buffers[slot_idx] = Some(gpu_buf);
+            self.last_mesh_matrices[slot_idx] = transform;
+            self.last_mesh_normal_cols[slot_idx] = normal_cols;
+        }
+        Ok(index_count)
+    }
+
+    fn update_mesh_transform(
+        &mut self,
+        slot_idx: usize,
+        transform: Mat4,
+        normal_cols: [[f32; 4]; 3],
+    ) {
+        self.last_mesh_matrices[slot_idx] = transform;
+        self.last_mesh_normal_cols[slot_idx] = normal_cols;
+    }
+
+    fn remove_mesh_slot(&mut self, slot_idx: usize) {
+        self.retire_mesh_buffer(slot_idx);
+        self.retire_instance_buffer(slot_idx);
+    }
+
+    fn set_mesh_instances(
+        &mut self,
+        slot_idx: usize,
+        transforms: &[Mat4],
+    ) -> Result<(), RendererError> {
+        if transforms.is_empty() {
+            self.retire_instance_buffer(slot_idx);
+            self.shadow_dirty = true;
+            return Ok(());
+        }
+        let gpu_inst = self.upload_instance_buffer(transforms)?;
+        self.retire_instance_buffer(slot_idx);
+        if slot_idx >= self.instance_buffers.len() {
+            self.instance_buffers.resize_with(slot_idx + 1, || None);
+        }
+        self.instance_buffers[slot_idx] = Some(gpu_inst);
+        self.shadow_dirty = true;
+        Ok(())
+    }
+
+    fn mesh_instance_count(&self, slot_idx: usize) -> usize {
+        self.instance_buffers
+            .get(slot_idx)
+            .and_then(|o| o.as_ref())
+            .map(|b| b.count as usize)
+            .unwrap_or(1)
+    }
+
+    fn render_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+    ) -> Result<RenderStats, RendererError> {
+        VulkanState::render_frame(
+            self,
+            width,
+            height,
+            shader,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+        )
+    }
+}
+
+/// 3D renderer owning the `Scene`, `SceneGraph`, BVH cull tree, and GPU backend
+/// (`VulkanState` today, abstracted behind `RendererBackend` for future Apple Metal support).
 pub struct Renderer {
     pub scene: Scene,
     scene_graph: RefCell<SceneGraph>,
     cull_bvh: RefCell<CullBvh>,
     mesh_infos: Vec<MeshRenderInfo>,
-    vulkan: RefCell<VulkanState>,
+    mesh_slots: SlotTable,
+    texture_slots: SlotTable,
+    texture_names: Vec<Option<String>>,
+    backend: RefCell<Box<dyn RendererBackend>>,
     last_stats: RefCell<RenderStats>,
 }
 
 impl Renderer {
-    /// Create a new Vulkan renderer from a `Scene`.
+    /// Active rendering backend identifier (e.g. `"vulkan"` or `"metal"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.borrow().kind().as_str()
+    }
+
+    /// Create a new Vulkan renderer from a `Scene` owned by a `quick3d::display::Display`.
+    /// Empty scenes (0 meshes) are allowed and render the skybox / clear color.
     pub fn new(display: &Display, scene: Scene) -> Result<Self, RendererError> {
-        if scene.meshes.is_empty() {
-            return Err(RendererError::EmptySceneError);
-        }
         let shader = Shader::default_vulkan()?;
         let scene_graph = SceneGraph::from_scene(&scene);
         let cull_bvh = CullBvh::build(&scene_graph, 16);
         let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
+        let mesh_slots = SlotTable::new(mesh_infos.len());
+        let texture_slots = SlotTable::new(vulkan.textures.len());
+        let mut texture_names = vec![None; vulkan.textures.len()];
+        texture_names[0] = Some("__default_white__".to_string());
         vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
         let initial_stats = RenderStats {
-            total_objects: scene.meshes.len(),
+            total_objects: mesh_slots.alive_count(),
             msaa_samples: vulkan.msaa_samples.as_raw(),
             ..Default::default()
         };
@@ -1646,9 +3005,91 @@ impl Renderer {
             scene_graph: RefCell::new(scene_graph),
             cull_bvh: RefCell::new(cull_bvh),
             mesh_infos,
-            vulkan: RefCell::new(vulkan),
+            mesh_slots,
+            texture_slots,
+            texture_names,
+            backend: RefCell::new(Box::new(vulkan)),
             last_stats: RefCell::new(initial_stats),
         })
+    }
+
+    /// Create a new Vulkan renderer bound to an external window/surface implementing
+    /// `raw-window-handle` 0.6 (`HasDisplayHandle + HasWindowHandle`).
+    pub fn from_window_handle<W: HasDisplayHandle + HasWindowHandle>(
+        window: &W,
+        width: u32,
+        height: u32,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let raw_display = window
+            .display_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        let raw_window = window
+            .window_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        unsafe { Self::from_raw_handles(raw_display, raw_window, width, height, scene) }
+    }
+
+    /// Create a new Vulkan renderer from raw `raw-window-handle` 0.6 handles and an initial extent.
+    /// Empty scenes (0 meshes) are allowed and render the skybox / clear color.
+    ///
+    /// # Safety
+    /// The caller must ensure `raw_display` and `raw_window` refer to valid native handles
+    /// that outlive the returned `Renderer`.
+    pub unsafe fn from_raw_handles(
+        raw_display: RawDisplayHandle,
+        raw_window: RawWindowHandle,
+        width: u32,
+        height: u32,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let shader = Shader::default_vulkan()?;
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        let (mut vulkan, mesh_infos) = VulkanState::new_from_raw_handles(
+            raw_display,
+            raw_window,
+            width,
+            height,
+            &scene,
+            &shader,
+            None,
+        )?;
+        let mesh_slots = SlotTable::new(mesh_infos.len());
+        let texture_slots = SlotTable::new(vulkan.textures.len());
+        let mut texture_names = vec![None; vulkan.textures.len()];
+        texture_names[0] = Some("__default_white__".to_string());
+        vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+        let initial_stats = RenderStats {
+            total_objects: mesh_slots.alive_count(),
+            msaa_samples: vulkan.msaa_samples.as_raw(),
+            ..Default::default()
+        };
+
+        Ok(Self {
+            scene,
+            scene_graph: RefCell::new(scene_graph),
+            cull_bvh: RefCell::new(cull_bvh),
+            mesh_infos,
+            mesh_slots,
+            texture_slots,
+            texture_names,
+            backend: RefCell::new(Box::new(vulkan)),
+            last_stats: RefCell::new(initial_stats),
+        })
+    }
+
+    /// Current swapchain extent `(width, height)` in physical pixels.
+    pub fn extent(&self) -> (u32, u32) {
+        self.backend.borrow().extent()
+    }
+
+    /// Recreate the swapchain for an explicit physical pixel extent.
+    /// Returns `Ok(false)` without modifying GPU resources when either dimension is zero.
+    pub fn resize(&self, width: u32, height: u32) -> Result<bool, RendererError> {
+        self.backend.borrow_mut().resize(width, height)
     }
 
     /// Per-frame rendering and visibility culling statistics from the last rendered frame.
@@ -1658,17 +3099,17 @@ impl Renderer {
 
     /// Aggregate world-space bounding sphere of the loaded scene.
     pub fn scene_bounds(&self) -> BoundingSphere {
-        self.vulkan.borrow().cached_scene_bounds
+        self.backend.borrow().scene_bounds()
     }
 
     /// Enable or disable skybox rendering.
     pub fn set_skybox_enabled(&self, enabled: bool) {
-        self.vulkan.borrow_mut().skybox_enabled = enabled;
+        self.backend.borrow_mut().set_skybox_enabled(enabled);
     }
 
     /// Returns whether skybox rendering is currently enabled.
     pub fn is_skybox_enabled(&self) -> bool {
-        self.vulkan.borrow().skybox_enabled
+        self.backend.borrow().is_skybox_enabled()
     }
 
     /// Upload 6 square RGBA8 cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) for skybox rendering.
@@ -1702,38 +3143,389 @@ impl Renderer {
             }
             packed.extend_from_slice(face);
         }
-        self.vulkan.borrow_mut().set_skybox_cubemap(size, &packed)
+        self.backend.borrow_mut().set_skybox_cubemap(size, &packed)
     }
 
     /// Switch back to the built-in procedural atmospheric skybox shader.
     pub fn use_procedural_skybox(&self) {
-        let mut vk_state = self.vulkan.borrow_mut();
-        vk_state.skybox_has_cubemap = false;
-        vk_state.skybox_enabled = true;
+        self.backend.borrow_mut().use_procedural_skybox();
     }
 
-    /// Look up a `Mesh` by name.
+    /// Replace the editor overlay batch (grid lines, bounding lines, gizmo lines/tris).
+    pub fn set_overlay_batch(&self, batch: OverlayBatch) {
+        self.backend.borrow_mut().set_overlay_batch(batch);
+    }
+
+    /// Clear all editor overlay geometry.
+    pub fn clear_overlay(&self) {
+        self.backend.borrow_mut().clear_overlay();
+    }
+
+    /// Configure active selected mesh IDs to highlight with an automatic wireframe overlay.
+    pub fn set_selected_meshes(&self, ids: &[MeshId]) {
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(idx) = self.mesh_slots.validate(id.index, id.generation) {
+                indices.push(idx);
+            }
+        }
+        self.backend.borrow_mut().set_selected_mesh_indices(indices);
+    }
+
+    /// Perform BVH-accelerated CPU ray-triangle object picking from normalized device coordinates `[-1, 1]`.
+    pub fn pick_ray(&self, camera: &Camera, ndc_x: f32, ndc_y: f32) -> Option<(MeshId, RayHit)> {
+        let ray = Ray::from_ndc(
+            ndc_x,
+            ndc_y,
+            &camera.modelview_matrix,
+            &camera.projection_matrix,
+        )?;
+        let graph = self.scene_graph.borrow();
+        let bvh = self.cull_bvh.borrow();
+        let hit = pick_scene_ray(&self.scene, &graph, &bvh, &ray)?;
+        let alive = self.mesh_infos.get(hit.mesh_index).map(|m| m.alive).unwrap_or(false);
+        if !alive {
+            return None;
+        }
+        let mesh_id = MeshId {
+            index: hit.mesh_index as u32,
+            generation: *self.mesh_slots.generations.get(hit.mesh_index)?,
+        };
+        Some((mesh_id, hit))
+    }
+
+    /// Look up a live `Mesh` by name.
     pub fn get_mesh(&self, name: &str) -> Result<&Mesh, Error> {
-        for mesh in &self.scene.meshes {
-            if mesh.name == name {
+        for (idx, mesh) in self.scene.meshes.iter().enumerate() {
+            if self.mesh_infos.get(idx).map(|m| m.alive).unwrap_or(false) && mesh.name == name {
                 return Ok(mesh);
             }
         }
         Err(Error::new(ErrorKind::NotFound, "Unable to load mesh"))
     }
 
-    /// Render the scene using the provided `Shader` and `Camera`.
+    /// Return all currently live `MeshId` handles.
+    pub fn mesh_ids(&self) -> Vec<MeshId> {
+        self.mesh_slots
+            .alive
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &alive)| {
+                if alive {
+                    Some(MeshId {
+                        index: i as u32,
+                        generation: self.mesh_slots.generations[i],
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Look up a live `MeshId` by mesh name.
+    pub fn mesh_id_by_name(&self, name: &str) -> Option<MeshId> {
+        for (i, mesh) in self.scene.meshes.iter().enumerate() {
+            if self.mesh_infos.get(i).map(|m| m.alive).unwrap_or(false) && mesh.name == name {
+                return Some(MeshId {
+                    index: i as u32,
+                    generation: self.mesh_slots.generations[i],
+                });
+            }
+        }
+        None
+    }
+
+    /// Upload a new RGBA8 GPU texture and return its stable `TextureId`.
+    pub fn upload_texture(
+        &mut self,
+        name: impl Into<String>,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<TextureId, RendererError> {
+        let (slot_idx, generation, reused) = self.texture_slots.alloc();
+        if let Err(err) = self
+            .backend
+            .borrow_mut()
+            .upload_texture_slot(slot_idx, reused, rgba, width, height)
+        {
+            let _ = self.texture_slots.free_slot(slot_idx as u32, generation);
+            return Err(err);
+        }
+        if reused {
+            self.texture_names[slot_idx] = Some(name.into());
+        } else {
+            self.texture_names.push(Some(name.into()));
+        }
+        Ok(TextureId {
+            index: slot_idx as u32,
+            generation,
+        })
+    }
+
+    /// Remove a dynamically uploaded texture, deferring GPU destruction until safe.
+    /// Slot 0 (the built-in 1x1 white fallback texture) cannot be removed.
+    pub fn remove_texture(&mut self, id: TextureId) -> Result<(), RendererError> {
+        if id.index == 0 {
+            return Err(RendererError::VulkanError(
+                "cannot remove built-in default white texture".to_string(),
+            ));
+        }
+        let slot_idx = self
+            .texture_slots
+            .free_slot(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid TextureId".to_string()))?;
+        self.backend.borrow_mut().remove_texture_slot(slot_idx);
+        if let Some(n) = self.texture_names.get_mut(slot_idx) {
+            *n = None;
+        }
+        // Reset any live mesh still pointing at this texture back to fallback slot 0.
+        for info in &mut self.mesh_infos {
+            if info.texture_index == slot_idx {
+                info.texture_index = 0;
+                info.material_diffuse[3] = 0.0;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_texture_slot(&self, texture_id: Option<TextureId>) -> Result<(usize, bool), RendererError> {
+        match texture_id {
+            None => Ok((0, false)),
+            Some(tid) => {
+                let idx = self
+                    .texture_slots
+                    .validate(tid.index, tid.generation)
+                    .ok_or_else(|| {
+                        RendererError::VulkanError("stale or invalid TextureId".to_string())
+                    })?;
+                Ok((idx, idx > 0))
+            }
+        }
+    }
+
+    /// Add a new mesh at runtime without recreating the Vulkan device or swapchain.
+    pub fn add_mesh(
+        &mut self,
+        mesh: Mesh,
+        texture_id: Option<TextureId>,
+        material_diffuse: [f32; 3],
+    ) -> Result<MeshId, RendererError> {
+        let (tex_idx, has_custom_tex) = self.resolve_texture_slot(texture_id)?;
+        let (local_center, local_radius) = if mesh.radius > 0.0 {
+            (Vec3::from(mesh.center), mesh.radius)
+        } else {
+            let s = calculate_bounding_sphere(&mesh.vertices);
+            (s.center, s.radius)
+        };
+        let transform = *mesh.matrix.borrow();
+
+        let mut backend = self.backend.borrow_mut();
+        let normal_cols = compute_normal_matrix_cols(transform);
+        let (slot_idx, generation, reused) = self.mesh_slots.alloc();
+        let index_count = match backend.upsert_mesh_slot(slot_idx, !reused, &mesh, transform, normal_cols) {
+            Ok(cnt) => cnt,
+            Err(err) => {
+                let _ = self.mesh_slots.free_slot(slot_idx as u32, generation);
+                return Err(err);
+            }
+        };
+        let info = MeshRenderInfo {
+            first_index: 0,
+            index_count,
+            texture_index: tex_idx,
+            material_index: None,
+            alpha_mode: AlphaMode::Opaque,
+            material_diffuse: [
+                material_diffuse[0],
+                material_diffuse[1],
+                material_diffuse[2],
+                if has_custom_tex { 1.0 } else { 0.0 },
+            ],
+            alive: true,
+            has_custom_buffers: true,
+        };
+
+        if reused {
+            self.mesh_infos[slot_idx] = info;
+            self.scene.meshes[slot_idx] = mesh;
+        } else {
+            self.mesh_infos.push(info);
+            self.scene.meshes.push(mesh);
+        }
+
+        let name = self.scene.meshes[slot_idx].name.clone();
+        let mut graph = self.scene_graph.borrow_mut();
+        graph.add_mesh_node(name, slot_idx, local_center, local_radius, transform);
+        self.cull_bvh.borrow_mut().mark_dirty();
+        backend.set_scene_bounds(graph.compute_scene_bounds());
+        backend.mark_shadow_dirty();
+
+        Ok(MeshId {
+            index: slot_idx as u32,
+            generation,
+        })
+    }
+
+    /// Replace an existing mesh's geometry/material/transform while keeping its `MeshId` stable.
+    pub fn update_mesh(
+        &mut self,
+        id: MeshId,
+        mesh: Mesh,
+        texture_id: Option<TextureId>,
+        material_diffuse: [f32; 3],
+    ) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        let (tex_idx, has_custom_tex) = self.resolve_texture_slot(texture_id)?;
+        let (local_center, local_radius) = if mesh.radius > 0.0 {
+            (Vec3::from(mesh.center), mesh.radius)
+        } else {
+            let s = calculate_bounding_sphere(&mesh.vertices);
+            (s.center, s.radius)
+        };
+        let transform = *mesh.matrix.borrow();
+
+        let mut backend = self.backend.borrow_mut();
+        let index_count = backend.upsert_mesh_slot(
+            slot_idx,
+            false,
+            &mesh,
+            transform,
+            compute_normal_matrix_cols(transform),
+        )?;
+
+        self.mesh_infos[slot_idx] = MeshRenderInfo {
+            first_index: 0,
+            index_count,
+            texture_index: tex_idx,
+            material_index: None,
+            alpha_mode: AlphaMode::Opaque,
+            material_diffuse: [
+                material_diffuse[0],
+                material_diffuse[1],
+                material_diffuse[2],
+                if has_custom_tex { 1.0 } else { 0.0 },
+            ],
+            alive: true,
+            has_custom_buffers: true,
+        };
+        self.scene.meshes[slot_idx] = mesh;
+
+        let mut graph = self.scene_graph.borrow_mut();
+        let mut bvh = self.cull_bvh.borrow_mut();
+        if let Some(sphere) = graph.update_mesh_node(slot_idx, local_center, local_radius, transform)
+        {
+            bvh.update_mesh_bounds(slot_idx, sphere);
+        } else {
+            bvh.mark_dirty();
+        }
+        backend.set_scene_bounds(graph.compute_scene_bounds());
+        backend.mark_shadow_dirty();
+        Ok(())
+    }
+
+    /// Update a live mesh's transform and incrementally refit `CullBvh` + scene bounds.
+    pub fn set_mesh_transform(&mut self, id: MeshId, transform: Mat4) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        *self.scene.meshes[slot_idx].matrix.borrow_mut() = transform;
+        let mut backend = self.backend.borrow_mut();
+        backend.update_mesh_transform(slot_idx, transform, compute_normal_matrix_cols(transform));
+
+        let mut graph = self.scene_graph.borrow_mut();
+        let mut bvh = self.cull_bvh.borrow_mut();
+        if let Some(sphere) = graph.sync_mesh_matrix(slot_idx, transform) {
+            bvh.update_mesh_bounds(slot_idx, sphere);
+        } else {
+            bvh.mark_dirty();
+        }
+        backend.set_scene_bounds(graph.compute_scene_bounds());
+        backend.mark_shadow_dirty();
+        Ok(())
+    }
+
+    /// Remove a mesh from rendering, invalidating its `MeshId` and deferring GPU buffer cleanup.
+    pub fn remove_mesh(&mut self, id: MeshId) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .free_slot(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        let mut backend = self.backend.borrow_mut();
+        backend.remove_mesh_slot(slot_idx);
+        self.mesh_infos[slot_idx].alive = false;
+        self.mesh_infos[slot_idx].index_count = 0;
+        self.mesh_infos[slot_idx].has_custom_buffers = false;
+        self.scene.meshes[slot_idx].vertices.clear();
+        self.scene.meshes[slot_idx].indices.clear();
+
+        let mut graph = self.scene_graph.borrow_mut();
+        graph.remove_mesh_node(slot_idx);
+        self.cull_bvh.borrow_mut().mark_dirty();
+        backend.set_scene_bounds(graph.compute_scene_bounds());
+        backend.mark_shadow_dirty();
+        Ok(())
+    }
+
+    /// Assign per-instance model transforms to a live mesh so it draws via hardware instancing
+    /// (`cmd_draw_indexed` with `instance_count = transforms.len()`). Passing an empty slice clears
+    /// custom instances and reverts to a single identity draw.
+    pub fn set_mesh_instances(
+        &mut self,
+        id: MeshId,
+        transforms: &[Mat4],
+    ) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        self.backend
+            .borrow_mut()
+            .set_mesh_instances(slot_idx, transforms)
+    }
+
+    /// Remove custom hardware instances from a mesh, reverting to a single draw.
+    pub fn clear_mesh_instances(&mut self, id: MeshId) -> Result<(), RendererError> {
+        self.set_mesh_instances(id, &[])
+    }
+
+    /// Return the active hardware instance count for a live mesh (`1` when non-instanced).
+    pub fn mesh_instance_count(&self, id: MeshId) -> Option<usize> {
+        let slot_idx = self.mesh_slots.validate(id.index, id.generation)?;
+        Some(self.backend.borrow().mesh_instance_count(slot_idx))
+    }
+
+    /// Render the scene using the provided `Shader`, `Camera`, and `Display`.
     pub fn render(
         &self,
         display: &Display,
         shader: &Shader,
         camera: &Camera,
     ) -> Result<(), RendererError> {
-        let mut vulkan = self.vulkan.borrow_mut();
+        let (width, height) = display.inner_size();
+        self.render_with_extent(shader, camera, width, height)
+    }
+
+    /// Render the scene using an explicit physical pixel extent `(width, height)`,
+    /// suitable for external GUI event loops embedding `Renderer`.
+    pub fn render_with_extent(
+        &self,
+        shader: &Shader,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RendererError> {
+        let mut backend = self.backend.borrow_mut();
         let mut graph = self.scene_graph.borrow_mut();
         let mut bvh = self.cull_bvh.borrow_mut();
-        let stats = vulkan.render_frame(
-            display,
+        let stats = backend.render_frame(
+            width,
+            height,
             shader,
             camera,
             &self.scene,
@@ -2322,6 +4114,26 @@ fn create_main_descriptor_set_layout(
             .descriptor_count(1)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(4)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(5)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(6)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
     ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     Ok(unsafe { device.create_descriptor_set_layout(&info, None)? })
@@ -2341,7 +4153,7 @@ fn create_main_pipeline(
     descriptor_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
     shader: &Shader,
-) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
     let frag_mod = create_shader_module(device, &shader.fragment_spv)?;
     let entry_name = CString::new("main").unwrap();
@@ -2357,10 +4169,16 @@ fn create_main_pipeline(
             .name(&entry_name),
     ];
 
-    let binding_desc = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(std::mem::size_of::<Vertex8f32>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX)];
+    let binding_desc = [
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<VertexPbr>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default()
+            .binding(1)
+            .stride(std::mem::size_of::<InstanceData>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE),
+    ];
     let attr_descs = [
         vk::VertexInputAttributeDescription::default()
             .binding(0)
@@ -2377,6 +4195,31 @@ fn create_main_pipeline(
             .location(2)
             .format(vk::Format::R32G32_SFLOAT)
             .offset(24),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(3)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(4)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(5)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(16),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(6)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(7)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(48),
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&binding_desc)
@@ -2401,15 +4244,31 @@ fn create_main_pipeline(
     let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(msaa_samples);
 
-    let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
+    let color_blend_opaque = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
         .blend_enable(false)];
-    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(&color_blend_attachment);
+    let color_blending_opaque = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(&color_blend_opaque);
 
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+    let color_blend_alpha = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)];
+    let color_blending_alpha = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(&color_blend_alpha);
+
+    let depth_stencil_opaque = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let depth_stencil_alpha = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
         .depth_compare_op(vk::CompareOp::LESS);
 
     let set_layouts = [descriptor_set_layout];
@@ -2422,24 +4281,39 @@ fn create_main_pipeline(
         .push_constant_ranges(&push_ranges);
     let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
 
-    let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .dynamic_state(&dynamic_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .color_blend_state(&color_blending)
-        .depth_stencil_state(&depth_stencil)
-        .layout(pipeline_layout)
-        .render_pass(render_pass)
-        .subpass(0)];
+    let pipeline_infos = [
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_opaque)
+            .depth_stencil_state(&depth_stencil_opaque)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_alpha)
+            .depth_stencil_state(&depth_stencil_alpha)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+    ];
 
-    let pipeline = unsafe {
+    let pipelines = unsafe {
         device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
-            .map_err(|(_, e)| RendererError::from(e))?[0]
+            .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_infos, None)
+            .map_err(|(_, e)| RendererError::from(e))?
     };
 
     unsafe {
@@ -2447,7 +4321,7 @@ fn create_main_pipeline(
         device.destroy_shader_module(vert_mod, None);
     }
 
-    Ok((pipeline_layout, pipeline))
+    Ok((pipeline_layout, pipelines[0], pipelines[1]))
 }
 
 fn create_shadow_render_pass(
@@ -2509,15 +4383,43 @@ fn create_shadow_graphics_pipeline(
         .module(vert_mod)
         .name(&entry_name)];
 
-    let binding_desc = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(std::mem::size_of::<Vertex8f32>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX)];
-    let attr_descs = [vk::VertexInputAttributeDescription::default()
-        .binding(0)
-        .location(0)
-        .format(vk::Format::R32G32B32_SFLOAT)
-        .offset(0)];
+    let binding_desc = [
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<VertexPbr>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default()
+            .binding(1)
+            .stride(std::mem::size_of::<InstanceData>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attr_descs = [
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(4)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(5)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(16),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(6)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(7)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(48),
+    ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&binding_desc)
         .vertex_attribute_descriptions(&attr_descs);
@@ -2770,6 +4672,161 @@ fn create_skybox_pipeline(
     }
 
     Ok((pipeline_layout, pipeline))
+}
+
+fn create_overlay_pipelines(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    msaa_samples: vk::SampleCountFlags,
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), RendererError> {
+    let vert_words = bytes_to_spirv_words(OVERLAY_VERT_SPV)?;
+    let frag_words = bytes_to_spirv_words(OVERLAY_FRAG_SPV)?;
+    let vert_mod = create_shader_module(device, &vert_words)?;
+    let frag_mod = create_shader_module(device, &frag_words)?;
+    let entry_name = CString::new("main").unwrap();
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(&entry_name),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(&entry_name),
+    ];
+
+    let binding_desc = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(std::mem::size_of::<OverlayVertex>() as u32)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let attr_descs = [
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(12),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&binding_desc)
+        .vertex_attribute_descriptions(&attr_descs);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa_samples);
+    let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)];
+    let color_blending =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_attachment);
+
+    let push_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX)
+        .offset(0)
+        .size(std::mem::size_of::<OverlayPushConstants>() as u32)];
+    let layout_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+    let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
+
+    let line_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::LINE_LIST)
+        .primitive_restart_enable(false);
+    let tri_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+        .primitive_restart_enable(false);
+    let depth_tested = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let xray = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
+
+    let infos = [
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&line_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .depth_stencil_state(&depth_tested)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&line_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .depth_stencil_state(&xray)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&tri_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .depth_stencil_state(&xray)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+    ];
+
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
+            .map_err(|(_, e)| RendererError::from(e))?
+    };
+
+    unsafe {
+        device.destroy_shader_module(frag_mod, None);
+        device.destroy_shader_module(vert_mod, None);
+    }
+
+    Ok((pipeline_layout, pipelines[0], pipelines[1], pipelines[2]))
+}
+
+fn bytes_to_spirv_words(bytes: &[u8]) -> Result<Vec<u32>, RendererError> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(RendererError::VulkanError(
+            "embedded overlay SPIR-V byte length invalid".to_string(),
+        ));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
 }
 
 fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
@@ -3137,6 +5194,178 @@ fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Opti
 }
 
 #[allow(clippy::too_many_arguments)]
+fn write_pbr_descriptor_sets(
+    device: &ash::Device,
+    descriptor_sets: &[vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    shared_sampler: vk::Sampler,
+    shadow_view: vk::ImageView,
+    shadow_sampler: vk::Sampler,
+    albedo_view: vk::ImageView,
+    normal_view: vk::ImageView,
+    roughness_view: vk::ImageView,
+    metallic_view: vk::ImageView,
+    frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    material_ubo: vk::Buffer,
+) {
+    let albedo_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(albedo_view)
+        .sampler(shared_sampler)];
+    let shadow_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(shadow_view)
+        .sampler(shadow_sampler)];
+    let normal_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(normal_view)
+        .sampler(shared_sampler)];
+    let rough_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(roughness_view)
+        .sampler(shared_sampler)];
+    let metal_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(metallic_view)
+        .sampler(shared_sampler)];
+    let mat_ubo_info = [vk::DescriptorBufferInfo::default()
+        .buffer(material_ubo)
+        .offset(0)
+        .range(std::mem::size_of::<MaterialUniforms>() as vk::DeviceSize)];
+
+    for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let ubo_info = [vk::DescriptorBufferInfo::default()
+            .buffer(frame_ubo_buffers[i])
+            .offset(0)
+            .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&albedo_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&shadow_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ubo_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&normal_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&rough_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&metal_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&mat_ubo_info),
+        ];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+}
+
+fn upload_raw_texture_images(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    command_pool: vk::CommandPool,
+    graphics_queue: vk::Queue,
+    inputs: &[DecodedRgba],
+) -> Result<Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>, RendererError> {
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let mut out = Vec::with_capacity(inputs.len());
+    for tex in inputs {
+        let image_size = tex.pixels.len() as vk::DeviceSize;
+        let (staging_buf, staging_mem) = create_buffer(
+            instance,
+            physical_device,
+            device,
+            image_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        unsafe {
+            let ptr = device.map_memory(staging_mem, 0, image_size, vk::MemoryMapFlags::empty())?
+                as *mut u8;
+            std::ptr::copy_nonoverlapping(tex.pixels.as_ptr(), ptr, tex.pixels.len());
+            device.unmap_memory(staging_mem);
+        }
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .extent(vk::Extent3D {
+                width: tex.width,
+                height: tex.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .format(format)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .samples(vk::SampleCountFlags::TYPE_1);
+        let image = unsafe { device.create_image(&img_info, None)? };
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        let mem_type = find_memory_type(
+            instance,
+            physical_device,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { device.allocate_memory(&alloc, None)? };
+        unsafe { device.bind_image_memory(image, memory, 0)? };
+
+        let cmd = begin_single_time_commands(device, command_pool)?;
+        record_texture_upload_and_mips(
+            device,
+            cmd,
+            staging_buf,
+            image,
+            tex.width,
+            tex.height,
+            1,
+        );
+        end_single_time_commands(device, command_pool, graphics_queue, cmd)?;
+        unsafe {
+            device.destroy_buffer(staging_buf, None);
+            device.free_memory(staging_mem, None);
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { device.create_image_view(&view_info, None)? };
+        out.push((image, memory, view));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_rgba_textures_batch(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -3148,6 +5377,8 @@ fn upload_rgba_textures_batch(
     shared_sampler: vk::Sampler,
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
+    default_normal_view: vk::ImageView,
+    default_material_ubo: vk::Buffer,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     inputs: &[DecodedRgba],
 ) -> Result<Vec<VulkanTexture>, RendererError> {
@@ -3255,10 +5486,6 @@ fn upload_rgba_textures_batch(
 
     let mut out = Vec::with_capacity(pending.len());
     let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
-    let shadow_info = [vk::DescriptorImageInfo::default()
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(shadow_view)
-        .sampler(shadow_sampler)];
 
     for p in pending {
         unsafe {
@@ -3285,36 +5512,19 @@ fn upload_rgba_textures_batch(
         let ds_vec = unsafe { device.allocate_descriptor_sets(&ds_alloc)? };
         let descriptor_sets = [ds_vec[0], ds_vec[1]];
 
-        let diffuse_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(view)
-            .sampler(shared_sampler)];
-
-        for i in 0..MAX_FRAMES_IN_FLIGHT {
-            let ubo_info = [vk::DescriptorBufferInfo::default()
-                .buffer(frame_ubo_buffers[i])
-                .offset(0)
-                .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
-
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_sets[i])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&diffuse_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&shadow_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_sets[i])
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&ubo_info),
-            ];
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
+        write_pbr_descriptor_sets(
+            device,
+            &descriptor_sets,
+            shared_sampler,
+            shadow_view,
+            shadow_sampler,
+            view,
+            default_normal_view,
+            view,
+            view,
+            frame_ubo_buffers,
+            default_material_ubo,
+        );
 
         out.push(VulkanTexture {
             image: p.image,
@@ -3644,6 +5854,7 @@ pub extern "C" fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::Vertex8f32;
 
     #[test]
     fn test_push_constants_within_vulkan_128_byte_guarantee() {
@@ -3657,5 +5868,128 @@ mod tests {
             hash_spirv_words(&[0x0723_0203, 1, 2, 3]),
             hash_spirv_words(&[0x0723_0203, 1, 2, 4])
         );
+    }
+
+    #[test]
+    fn test_classify_swapchain_extent() {
+        let ext = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            classify_swapchain_extent(false, ext, 0, 720),
+            SwapchainExtentAction::SkipZero
+        );
+        assert_eq!(
+            classify_swapchain_extent(true, ext, 1280, 0),
+            SwapchainExtentAction::SkipZero
+        );
+        assert_eq!(
+            classify_swapchain_extent(false, ext, 0, 0),
+            SwapchainExtentAction::SkipZero
+        );
+        assert_eq!(
+            classify_swapchain_extent(false, ext, 1280, 720),
+            SwapchainExtentAction::Keep
+        );
+        assert_eq!(
+            classify_swapchain_extent(true, ext, 1280, 720),
+            SwapchainExtentAction::Recreate(1280, 720)
+        );
+        assert_eq!(
+            classify_swapchain_extent(false, ext, 800, 600),
+            SwapchainExtentAction::Recreate(800, 600)
+        );
+    }
+
+    #[test]
+    fn test_slot_table_generations_and_mesh_index_validation() {
+        let mut slots = SlotTable::new(2);
+        assert_eq!(slots.alive_count(), 2);
+        assert_eq!(slots.validate(0, 0), Some(0));
+        assert_eq!(slots.validate(0, 1), None);
+
+        assert_eq!(slots.free_slot(0, 0), Some(0));
+        assert_eq!(slots.alive_count(), 1);
+        assert_eq!(slots.validate(0, 0), None);
+        assert_eq!(slots.free_slot(0, 0), None);
+
+        let (idx, gen, reused) = slots.alloc();
+        assert!(reused);
+        assert_eq!(idx, 0);
+        assert_eq!(gen, 1);
+        assert_eq!(slots.validate(0, 1), Some(0));
+        assert_eq!(slots.validate(0, 0), None);
+
+        let good_mesh = Mesh {
+            name: "tri".to_string(),
+            vertices: vec![
+                Vertex8f32::from_f64(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+                Vertex8f32::from_f64(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0),
+                Vertex8f32::from_f64(0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0),
+            ],
+            indices: vec![0, 1, 2],
+            material_index: 0,
+            radius: 1.0,
+            center: [0.0, 0.0, 0.0],
+            matrix: RefCell::new(Mat4::IDENTITY),
+        };
+        assert!(validate_mesh_indices(&good_mesh).is_ok());
+
+        let mut bad_mesh = good_mesh;
+        bad_mesh.indices.push(3);
+        assert!(validate_mesh_indices(&bad_mesh).is_err());
+    }
+
+    #[test]
+    fn test_overlay_batch_and_spirv_valid() {
+        let vert_words = bytes_to_spirv_words(OVERLAY_VERT_SPV).expect("overlay.vert.spv");
+        let frag_words = bytes_to_spirv_words(OVERLAY_FRAG_SPV).expect("overlay.frag.spv");
+        assert_eq!(vert_words.first().copied(), Some(0x0723_0203));
+        assert_eq!(frag_words.first().copied(), Some(0x0723_0203));
+
+        let mut batch = OverlayBatch::new();
+        assert!(batch.is_empty());
+        batch.add_grid(2, 1.0, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(batch.depth_lines.len(), 20);
+        batch.add_axis_gizmo(Vec3::ZERO, 1.5);
+        assert_eq!(batch.gizmo_lines.len(), 6);
+        let tri_mesh = Mesh {
+            name: "tri".to_string(),
+            vertices: vec![
+                Vertex8f32::from_f64(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+                Vertex8f32::from_f64(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0),
+                Vertex8f32::from_f64(0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0),
+            ],
+            indices: vec![0, 1, 2],
+            material_index: 0,
+            radius: 1.0,
+            center: [0.0, 0.0, 0.0],
+            matrix: RefCell::new(Mat4::IDENTITY),
+        };
+        batch.add_mesh_wireframe(&tri_mesh, Mat4::IDENTITY, [1.0, 0.7, 0.1, 1.0]);
+        assert_eq!(batch.depth_lines.len(), 26);
+        assert_eq!(std::mem::size_of::<OverlayVertex>(), 28);
+        batch.push_gizmo_tri(Vec3::ZERO, Vec3::X, Vec3::Y, [1.0, 0.0, 0.0, 0.8]);
+        assert_eq!(batch.total_vertices(), 35);
+    }
+
+    #[test]
+    fn test_pbr_uniforms_and_camera_pos_extraction() {
+        assert_eq!(std::mem::size_of::<MaterialUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 224);
+        let view = Mat4::look_at_rh(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let cam_pos = extract_camera_world_pos(&view.to_cols_array_2d());
+        assert!((cam_pos[0] - 3.0).abs() < 1e-4);
+        assert!((cam_pos[1] - 4.0).abs() < 1e-4);
+        assert!((cam_pos[2] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_instance_data_layout() {
+        assert_eq!(std::mem::size_of::<InstanceData>(), 64);
+        let t = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let inst = InstanceData::from_mat4(t);
+        assert_eq!(inst.model[3], [1.0, 2.0, 3.0, 1.0]);
     }
 }

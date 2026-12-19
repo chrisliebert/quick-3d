@@ -32,12 +32,180 @@ pub struct Mesh {
     pub matrix: RefCell<Mat4>,
 }
 
-/// Material properties passed to shader programs.
+/// Alpha/transparency mode for a `Material` (GH #6 / #22).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    /// Alpha cutout test: discard fragments with alpha below the cutoff threshold.
+    Mask(f32),
+    /// Alpha blended transparent geometry drawn back-to-front after opaque geometry.
+    Blend,
+}
+
+fn default_roughness_factor() -> f32 {
+    0.85
+}
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+/// Material properties passed to shader programs (supports legacy diffuse and PBR + transparency).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub name: String,
     pub diffuse: [f32; 3],
     pub diffuse_texname: String,
+    #[serde(default)]
+    pub normal_texname: String,
+    #[serde(default)]
+    pub roughness_texname: String,
+    #[serde(default)]
+    pub metallic_texname: String,
+    #[serde(default)]
+    pub metallic_factor: f32,
+    #[serde(default = "default_roughness_factor")]
+    pub roughness_factor: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "default_uv_scale")]
+    pub uv_scale: [f32; 2],
+    #[serde(default)]
+    pub uv_offset: [f32; 2],
+}
+
+impl Material {
+    /// Construct a material with legacy diffuse fields and sensible PBR/opaque defaults.
+    pub fn new(
+        name: impl Into<String>,
+        diffuse: [f32; 3],
+        diffuse_texname: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            diffuse,
+            diffuse_texname: diffuse_texname.into(),
+            normal_texname: String::new(),
+            roughness_texname: String::new(),
+            metallic_texname: String::new(),
+            metallic_factor: 0.0,
+            roughness_factor: default_roughness_factor(),
+            opacity: default_opacity(),
+            alpha_mode: AlphaMode::Opaque,
+            uv_scale: default_uv_scale(),
+            uv_offset: [0.0, 0.0],
+        }
+    }
+}
+
+/// Tangent-enabled PBR vertex format uploaded to the GPU (`position`, `normal`, `texcoord`, `tangent`).
+/// `tangent.xyz` is the unit tangent vector; `tangent.w` is bitangent handedness (`+1.0` or `-1.0`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+pub struct VertexPbr {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub texcoord: [f32; 2],
+    pub tangent: [f32; 4],
+}
+
+/// Generate orthogonalized tangent-space `VertexPbr` vertices from legacy `Vertex8f32` geometry.
+pub fn generate_pbr_vertices(vertices: &[Vertex8f32], indices: &[u32]) -> Vec<VertexPbr> {
+    let n = vertices.len();
+    let mut tan1 = vec![Vec3::ZERO; n];
+    let mut tan2 = vec![Vec3::ZERO; n];
+
+    let tri_count = if indices.is_empty() {
+        n / 3
+    } else {
+        indices.len() / 3
+    };
+    for t in 0..tri_count {
+        let (i0, i1, i2) = if indices.is_empty() {
+            (t * 3, t * 3 + 1, t * 3 + 2)
+        } else {
+            (
+                indices[t * 3] as usize,
+                indices[t * 3 + 1] as usize,
+                indices[t * 3 + 2] as usize,
+            )
+        };
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue;
+        }
+        let v0 = Vec3::from(vertices[i0].position);
+        let v1 = Vec3::from(vertices[i1].position);
+        let v2 = Vec3::from(vertices[i2].position);
+        let w0 = vertices[i0].texcoord;
+        let w1 = vertices[i1].texcoord;
+        let w2 = vertices[i2].texcoord;
+
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let s1 = w1[0] - w0[0];
+        let t1 = w1[1] - w0[1];
+        let s2 = w2[0] - w0[0];
+        let t2 = w2[1] - w0[1];
+
+        let denom = s1 * t2 - s2 * t1;
+        if denom.abs() < 1e-8 {
+            continue;
+        }
+        let r = 1.0 / denom;
+        let sdir = (e1 * t2 - e2 * t1) * r;
+        let tdir = (e2 * s1 - e1 * s2) * r;
+        if sdir.is_finite() && tdir.is_finite() {
+            tan1[i0] += sdir;
+            tan1[i1] += sdir;
+            tan1[i2] += sdir;
+            tan2[i0] += tdir;
+            tan2[i1] += tdir;
+            tan2[i2] += tdir;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (i, v) in vertices.iter().enumerate() {
+        let normal = Vec3::from(v.normal).normalize_or_zero();
+        let norm_ref = if normal.length_squared() > 0.5 {
+            normal
+        } else {
+            Vec3::Y
+        };
+        let t = tan1[i];
+        let orth = t - norm_ref * norm_ref.dot(t);
+        let (tangent_xyz, handedness) = if orth.length_squared() > 1e-8 {
+            let dir = orth.normalize();
+            let h = if norm_ref.cross(dir).dot(tan2[i]) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            (dir, h)
+        } else {
+            // Deterministic fallback perpendicular tangent when UVs are absent or degenerate.
+            let axis = if norm_ref.y.abs() < 0.99 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            };
+            (axis.cross(norm_ref).normalize_or_zero(), 1.0)
+        };
+        out.push(VertexPbr {
+            position: v.position,
+            normal: v.normal,
+            texcoord: v.texcoord,
+            tangent: [tangent_xyz.x, tangent_xyz.y, tangent_xyz.z, handedness],
+        });
+    }
+    out
 }
 
 /// Default vertex format buffered to the GPU.
@@ -686,9 +854,79 @@ pub(crate) mod test_serde {
             visitor.visit_newtype_struct(self)
         }
 
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, CodecError> {
+            struct ValueEnumAccess {
+                variant: String,
+                value: Option<Value>,
+            }
+            impl<'de> de::EnumAccess<'de> for ValueEnumAccess {
+                type Error = CodecError;
+                type Variant = ValueVariantAccess;
+                fn variant_seed<V2: DeserializeSeed<'de>>(
+                    self,
+                    seed: V2,
+                ) -> Result<(V2::Value, Self::Variant), CodecError> {
+                    let v = seed.deserialize(self.variant.into_deserializer())?;
+                    Ok((v, ValueVariantAccess(self.value)))
+                }
+            }
+            struct ValueVariantAccess(Option<Value>);
+            impl<'de> de::VariantAccess<'de> for ValueVariantAccess {
+                type Error = CodecError;
+                fn unit_variant(self) -> Result<(), CodecError> {
+                    Ok(())
+                }
+                fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+                    self,
+                    seed: T,
+                ) -> Result<T::Value, CodecError> {
+                    let v = self
+                        .0
+                        .ok_or_else(|| de::Error::custom("missing newtype variant payload"))?;
+                    seed.deserialize(v)
+                }
+                fn tuple_variant<V2: Visitor<'de>>(
+                    self,
+                    _len: usize,
+                    _visitor: V2,
+                ) -> Result<V2::Value, CodecError> {
+                    Err(de::Error::custom("tuple variants unsupported in test codec"))
+                }
+                fn struct_variant<V2: Visitor<'de>>(
+                    self,
+                    _fields: &'static [&'static str],
+                    _visitor: V2,
+                ) -> Result<V2::Value, CodecError> {
+                    Err(de::Error::custom("struct variants unsupported in test codec"))
+                }
+            }
+            match self {
+                Value::Str(s) => visitor.visit_enum(ValueEnumAccess {
+                    variant: s,
+                    value: None,
+                }),
+                Value::Map(mut entries) if entries.len() == 1 => {
+                    let (k, v) = entries.pop().unwrap();
+                    visitor.visit_enum(ValueEnumAccess {
+                        variant: k,
+                        value: Some(v),
+                    })
+                }
+                other => Err(de::Error::custom(format!(
+                    "expected string or single-entry map for enum, got {:?}",
+                    other
+                ))),
+            }
+        }
+
         serde::forward_to_deserialize_any! {
             bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf unit unit_struct seq tuple tuple_struct map struct enum
+            bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
             identifier ignored_any
         }
     }
@@ -705,13 +943,22 @@ mod tests {
         let decoded_vertex: Vertex8f32 = from_value(to_value(&vertex).unwrap()).unwrap();
         assert_eq!(vertex, decoded_vertex);
 
-        let material = Material {
-            name: "wood".to_string(),
-            diffuse: [0.8, 0.5, 0.2],
-            diffuse_texname: "wood.png".to_string(),
-        };
+        let material = Material::new("wood", [0.8, 0.5, 0.2], "wood.png");
         let decoded_material: Material = from_value(to_value(&material).unwrap()).unwrap();
         assert_eq!(material, decoded_material);
+        assert_eq!(decoded_material.alpha_mode, AlphaMode::Opaque);
+        assert!((decoded_material.opacity - 1.0).abs() < 1e-6);
+
+        let verts = vec![
+            Vertex8f32::from_f64(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            Vertex8f32::from_f64(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+            Vertex8f32::from_f64(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+        ];
+        let pbr_verts = generate_pbr_vertices(&verts, &[0, 1, 2]);
+        assert_eq!(pbr_verts.len(), 3);
+        assert_eq!(std::mem::size_of::<VertexPbr>(), 48);
+        assert!((pbr_verts[0].tangent[0] - 1.0).abs() < 1e-4);
+        assert!(pbr_verts[0].tangent[3].abs() > 0.5);
 
         let image = ImageBlob {
             name: "wood.png".to_string(),
