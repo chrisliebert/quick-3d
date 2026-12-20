@@ -129,7 +129,7 @@ glslc shaders/skybox.frag -o shaders/skybox.frag.spv
 
 All example models, textures, shaders, and bundled third-party data in this repository come from the following sources:
 
-> **Provenance note (beach demo data):** this row's assets are gitignored and were originally placed here by an agent download on 2026-12-10 (backlog B-016); they went missing on 2026-12-19. If you re-acquire them (manually or via an agent), append the download date + source URL to this cell.
+> **Provenance note (beach demo data):** this row's assets are gitignored and were originally placed here by an agent download on 2026-12-10 (backlog B-016); they went missing on 2026-12-19. On 2026-12-19 they were restored as **programmatically generated placeholder stand-ins** (documented in `models/README.md`; generator: `cache/generate_beach_placeholder.py`, Pillow) after an exhaustive search found no legitimately free download of the original CGTrader asset — the diorama renders correctly but lacks the original textures/fidelity. To restore full fidelity, purchase from CGTrader and replace `models/` + `textures/`. Append future download date + source URL to this cell.
 
 | Asset / File(s) | Description | Source & Attribution |
 | :--- | :--- | :--- |
