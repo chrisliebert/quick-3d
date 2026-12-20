@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- quick-3d initializes Vulkan 1.2 (vk::make_api_version(0, 1, 2, 0)) via ash 0.38. -->
+    <uses-feature
+        android:name="android.hardware.vulkan.level"
+        android:version="1"
+        android:required="true" />
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x402000"
+        android:required="true" />
+
+    <!--
+      Set android:hasCode="false" and android:name="android.app.NativeActivity" if you omit
+      Quick3dActivity.kt and want a pure Rust NativeActivity APK with no Kotlin/Java code.
+    -->
+    <application
+        android:allowBackup="false"
+        android:hasCode="true"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.Quick3d.Fullscreen">
+
+        <activity
+            android:name=".Quick3dActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape">
+
+            <!-- Must match `[lib] name` in rust/Cargo.toml (`libquick3d_android.so`). -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="quick3d_android" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -1,34 +1,51 @@
-Copyright(C) 2016 Chris Liebert
+# Quick3D Lua Bindings
 
-quick-3d  [![Build Status](https://travis-ci.org/chrisliebert/quick-3d.svg?branch=master)](https://travis-ci.org/chrisliebert/quick-3d)
+Lua and LuaJIT bindings for `quick-3d` built on [`quick3d.h`](../../quick3d.h) and [`quick3d.i`](../../quick3d.i).
 
-**Quick3D Lua Example**
+See [`docs/ffi.md`](../../docs/ffi.md) for an overview of all language wrappers.
 
-If you are using LuaJIT, Quick3D will use the LuaJIT FFI interface. Otherwise, an additional wrapper library will be built using CMake and SWIG.
+## Modes
 
-**Building the LUA Wrapper Library**
+- **LuaJIT FFI (default under `luajit`):** `quick3d_init_luajitffi` parses [`quick3d.h`](../../quick3d.h) via `ffi.cdef` and loads the `quick3d` shared library directly — no SWIG or C compiler is needed at runtime.
+- **SWIG C module (standard `lua` or `--noluajitffi`):** builds `quick3dwrapper.so` / `quick3dwrapper.dll` via CMake (`>= 3.16`), SWIG, and your local Lua development headers (`LUA_INCLUDE_DIR` and `LUA_LIBRARIES`).
 
-The LUA wrapper for Quick3D will try to build the debug shared library automatically if no library is present, making the following step optional:
-`cargo build` from the `ffi/Lua` directory.
-This should produce quick3dwrapper.so on a Unix system and quick3dwrapper.dll on Windows.
+## Building
 
-**Running the LUA Example**
+From the repository root, build the `quick3d` shared library first (or let `quick3d.lua` invoke `cargo build --lib` if missing):
 
-`lua example.lua` or `luajit example.lua`
+```sh
+cargo build --lib
+# Optional release / sqlite feature builds:
+cargo build --lib --release
+cargo build --lib --features sqlite
+```
 
-Once example.lua is running, code can be entered directly into the console including functions, statements and expressions. For example you can type `f = function() print("Hello World") end` and now f will be available in the console as `f()`. If you enter `5+5`, the result will be evaluated and printed. It is also possible to create new variables or access global variables, for example `x = screen_width / screen_height` would store the result of the quotient of global script variables screen_width and screen_height in a new variable x.
+Run the Cargo wrapper check & test crate:
 
-After the Quick3D Rust source is updated, the Lua example can be run with the `clean` argument which will rebuild the Rust library without rebuilding the dependencies:
-`lua example.lua clean`
+```sh
+cargo test --manifest-path ffi/Lua/Cargo.toml
+```
 
-Release mode can be enabled with `clean release` or `release` when using the LuaJIT FFI
+## Running the Example and Smoke Test
 
-LuaJIT FFI can be disabled if you still want to use LuaJIT with the SWIG wrapper:
-`luajit example.lua --noluajitffi`
+From `ffi/Lua`:
 
-Build the optimized release version of the shared libraries:
-`lua example.lua clean release`
+```sh
+luajit test.lua
+luajit example.lua
+```
 
-  **License:**
-  
-  This program and it's source are available under the "MIT License" please see ../../LICENSE
+With standard Lua (requires the SWIG wrapper built via CMake):
+
+```sh
+lua test.lua
+lua example.lua
+```
+
+Both `example.lua` and `test.lua` accept optional arguments:
+
+- `--noluajitffi` — force loading the SWIG `quick3dwrapper` module even under LuaJIT
+- `release` — look under `target/release` instead of `target/debug`
+- `sqlite` — build with `--features sqlite` when auto-building the library
+
+In the interactive example (`example.lua`), move with `W`/`A`/`S`/`D`, aim with left-mouse drag, and press `Escape` (or type `quit` in stdin) to exit.

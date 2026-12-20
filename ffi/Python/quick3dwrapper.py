@@ -1,0 +1,565 @@
+# Copyright (C) 2016-2026 Chris Liebert
+"""Python bindings for quick-3d (SWIG extension with automatic ctypes fallback).
+
+When the compiled SWIG extension ``_quick3dwrapper`` is present on ``sys.path``
+(or in ``QUICK3D_PYTHON_SWIG_DIR``), this module delegates to the SWIG wrapper.
+Otherwise it loads the ``quick3d`` shared library via ``ctypes`` and exposes the
+exact C ABI surface declared in ``quick3d.h``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+from enum import IntEnum
+import importlib
+import importlib.util
+import os
+from pathlib import Path
+import sys
+from typing import Any, Optional, Union
+
+_KEYCODE_NAMES = (
+    "KEY1", "KEY2", "KEY3", "KEY4", "KEY5", "KEY6", "KEY7", "KEY8", "KEY9", "KEY0",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "ESCAPE",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "SNAPSHOT", "SCROLL", "PAUSE", "INSERT", "HOME", "DELETE", "END", "PAGEDOWN", "PAGEUP",
+    "LEFT", "UP", "RIGHT", "DOWN", "BACK", "RETURN", "SPACE", "NUMLOCK",
+    "NUMPAD0", "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4", "NUMPAD5", "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
+    "ABNTC1", "ABNTC2", "ADD", "APOSTROPHE", "APPS", "AT", "AX", "BACKSLASH", "CALCULATOR", "CAPITAL", "COLON", "COMMA",
+    "CONVERT", "DECIMAL", "DIVIDE", "EQUALS", "GRAVE", "KANA", "KANJI", "LALT", "LBRACKET", "LCONTROL", "LMENU", "LSHIFT", "LWIN",
+    "MAIL", "MEDIASELECT", "MEDIASTOP", "MINUS", "MULTIPLY", "MUTE", "MYCOMPUTER", "NAVIGATEFORWARD", "NAVIGATEBACKWARD", "NEXTTRACK",
+    "NOCONVERT", "NUMPADCOMMA", "NUMPADENTER", "NUMPADEQUALS", "OEM102", "PERIOD", "PLAYPAUSE", "POWER", "PREVTRACK", "RALT", "RBRACKET",
+    "RCONTROL", "RMENU", "RSHIFT", "RWIN", "SEMICOLON", "SLASH", "SLEEP", "STOP", "SUBTRACT", "SYSRQ", "TAB", "UNDERLINE", "UNLABELED",
+    "VOLUMEDOWN", "VOLUMEUP", "WAKE", "WEBBACK", "WEBFAVORITES", "WEBFORWARD", "WEBHOME", "WEBREFRESH", "WEBSEARCH", "WEBSTOP", "YEN",
+)
+
+KeyCode = IntEnum("KeyCode", {name: idx for idx, name in enumerate(_KEYCODE_NAMES)})
+
+for _key_member in KeyCode:
+    globals()[_key_member.name] = _key_member.value
+
+_FUNCTION_NAMES = (
+    # Display & thread lifecycle
+    "create_display",
+    "create_hidden_display",
+    "window_hide",
+    "window_show",
+    "free_display",
+    "thread_sleep",
+    "thread_yield",
+    # Camera
+    "create_camera",
+    "camera_look_at",
+    "camera_set_aspect",
+    "camera_aim",
+    "camera_move_forward",
+    "camera_move_backward",
+    "camera_move_left",
+    "camera_move_right",
+    "free_camera",
+    # Renderer
+    "create_renderer_from_obj",
+    "create_renderer_from_binary",
+    "create_renderer_from_compressed_binary",
+    "create_renderer_from_db_loader",
+    "renderer_set_skybox_enabled",
+    "renderer_is_skybox_enabled",
+    "render",
+    "free_renderer",
+    # Shader
+    "shader_default",
+    "get_shader_from_dbloader",
+    "get_shader_from_source",
+    "shader_source_is_valid",
+    "free_shader",
+    # Input & window events
+    "get_events",
+    "display_closed",
+    "events_empty",
+    "print_events",
+    "key_pressed",
+    "key_released",
+    "mouse_pressed_left",
+    "mouse_pressed_right",
+    "mouse_released_left",
+    "mouse_released_right",
+    "mouse_moved",
+    "free_mouse",
+    "free_events",
+    # Asynchronous stdin console reader
+    "create_console_reader",
+    "console_is_closed",
+    "read_console_buffer",
+    "free_console_buffer",
+    "wait_console_quit",
+    # Optional SQLite loader & OBJ conversion helpers
+    "create_db_loader",
+    "free_db_loader",
+    "obj2sqlite",
+    "obj2bin",
+    "obj2compressed",
+)
+
+__all__ = [
+    "KeyCode",
+    "Mouse",
+    *_KEYCODE_NAMES,
+    *_FUNCTION_NAMES,
+]
+
+
+def _load_swig_module_from_dir(swig_dir: Path) -> Optional[Any]:
+    proxy_py = swig_dir / "quick3dwrapper.py"
+    this_file = Path(__file__).resolve()
+    if not proxy_py.is_file() or proxy_py.resolve() == this_file:
+        return None
+    dir_str = str(swig_dir)
+    if dir_str not in sys.path:
+        sys.path.insert(0, dir_str)
+    spec = importlib.util.spec_from_file_location("_quick3dwrapper_swig_proxy", str(proxy_py))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _try_load_swig_backend() -> bool:
+    if os.environ.get("QUICK3D_BACKEND", "").strip().lower() == "ctypes":
+        return False
+
+    swig_dir_env = os.environ.get("QUICK3D_PYTHON_SWIG_DIR", "").strip()
+    if swig_dir_env:
+        swig_mod = _load_swig_module_from_dir(Path(swig_dir_env))
+        if swig_mod is not None:
+            for attr in dir(swig_mod):
+                if not attr.startswith("_"):
+                    globals()[attr] = getattr(swig_mod, attr)
+            globals()["_BACKEND"] = "swig"
+            return True
+
+    try:
+        native_mod = importlib.import_module("_quick3dwrapper")
+    except ImportError:
+        return False
+
+    native_file = getattr(native_mod, "__file__", None)
+    if native_file:
+        swig_mod = _load_swig_module_from_dir(Path(native_file).resolve().parent)
+        if swig_mod is not None:
+            for attr in dir(swig_mod):
+                if not attr.startswith("_"):
+                    globals()[attr] = getattr(swig_mod, attr)
+            globals()["_BACKEND"] = "swig"
+            return True
+
+    for attr in dir(native_mod):
+        if not attr.startswith("_"):
+            globals()[attr] = getattr(native_mod, attr)
+    globals()["_BACKEND"] = "swig"
+    return True
+
+
+if not _try_load_swig_backend():
+    _BACKEND = "ctypes"
+    _THIS_DIR = Path(__file__).resolve().parent
+    _REPO_ROOT = _THIS_DIR.parents[1]
+
+    class _CMouse(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
+
+    class Mouse:
+        """Python view over ``quick3d.h``'s ``Mouse`` struct (``Mouse*`` owned until ``free_mouse``)."""
+
+        def __init__(self, x: int = 0, y: int = 0, _ptr: Optional[int] = None) -> None:
+            self._ptr: Optional[int] = _ptr
+            if _ptr:
+                c_mouse = _CMouse.from_address(_ptr)
+                self.x: int = int(c_mouse.x)
+                self.y: int = int(c_mouse.y)
+            else:
+                self.x = int(x)
+                self.y = int(y)
+
+        def __repr__(self) -> str:
+            return f"Mouse(x={self.x}, y={self.y})"
+
+    def _platform_lib_name() -> str:
+        if sys.platform == "win32":
+            return "quick3d.dll"
+        if sys.platform == "darwin":
+            return "libquick3d.dylib"
+        return "libquick3d.so"
+
+    def _resolve_library_path() -> str:
+        lib_name = _platform_lib_name()
+
+        explicit_path = os.environ.get("QUICK3D_LIB_PATH", "").strip()
+        if explicit_path:
+            candidate = Path(explicit_path)
+            if candidate.is_dir():
+                candidate = candidate / lib_name
+            if candidate.is_file():
+                return str(candidate.resolve())
+            raise FileNotFoundError(
+                f"QUICK3D_LIB_PATH={explicit_path!r} does not point to an existing {lib_name}"
+            )
+
+        candidates: list[Path] = []
+        lib_dir_env = os.environ.get("QUICK3D_LIB_DIR", "").strip()
+        if lib_dir_env:
+            candidates.append(Path(lib_dir_env) / lib_name)
+
+        candidates.extend([
+            _THIS_DIR / lib_name,
+            Path.cwd() / lib_name,
+            _REPO_ROOT / "target" / "debug" / lib_name,
+            _REPO_ROOT / "target" / "release" / lib_name,
+            Path.cwd() / "target" / "debug" / lib_name,
+            Path.cwd() / "target" / "release" / lib_name,
+        ])
+
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate.resolve())
+
+        system_lib = ctypes.util.find_library("quick3d")
+        if system_lib:
+            return system_lib
+
+        searched = ", ".join(str(p) for p in candidates)
+        raise FileNotFoundError(
+            f"Unable to locate {lib_name}. Build quick3d first with `cargo build --lib` "
+            f"(or set QUICK3D_LIB_PATH). Searched: {searched}"
+        )
+
+    def _load_cdll(lib_path: str) -> ctypes.CDLL:
+        path_obj = Path(lib_path)
+        if sys.platform == "win32" and path_obj.is_file() and hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(str(path_obj.parent))
+        return ctypes.CDLL(lib_path)
+
+    _LIB_PATH = _resolve_library_path()
+    _lib = _load_cdll(_LIB_PATH)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(_lib, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return fn
+
+    # Display & thread lifecycle
+    _c_create_display = _bind("create_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_void_p)
+    _c_create_hidden_display = _bind("create_hidden_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_void_p)
+    _c_window_hide = _bind("window_hide", [ctypes.c_void_p], None)
+    _c_window_show = _bind("window_show", [ctypes.c_void_p], None)
+    _c_free_display = _bind("free_display", [ctypes.c_void_p], None)
+    _c_thread_sleep = _bind("thread_sleep", [ctypes.c_int], None)
+    _c_thread_yield = _bind("thread_yield", [], None)
+
+    # Camera
+    _c_create_camera = _bind("create_camera", [ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_look_at = _bind("camera_look_at", [ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_set_aspect = _bind("camera_set_aspect", [ctypes.c_void_p, ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_aim = _bind("camera_aim", [ctypes.c_void_p, ctypes.c_double, ctypes.c_double], ctypes.c_void_p)
+    _c_camera_move_forward = _bind("camera_move_forward", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_move_backward = _bind("camera_move_backward", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_move_left = _bind("camera_move_left", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
+    _c_camera_move_right = _bind("camera_move_right", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
+    _c_free_camera = _bind("free_camera", [ctypes.c_void_p], None)
+
+    # Renderer
+    _c_create_renderer_from_obj = _bind("create_renderer_from_obj", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_create_renderer_from_binary = _bind("create_renderer_from_binary", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_create_renderer_from_compressed_binary = _bind("create_renderer_from_compressed_binary", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_create_renderer_from_db_loader = _bind("create_renderer_from_db_loader", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_renderer_set_skybox_enabled = _bind("renderer_set_skybox_enabled", [ctypes.c_void_p, ctypes.c_bool], None)
+    _c_renderer_is_skybox_enabled = _bind("renderer_is_skybox_enabled", [ctypes.c_void_p], ctypes.c_bool)
+    _c_render = _bind("render", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], None)
+    _c_free_renderer = _bind("free_renderer", [ctypes.c_void_p], None)
+
+    # Shader
+    _c_shader_default = _bind("shader_default", [ctypes.c_void_p], ctypes.c_void_p)
+    _c_get_shader_from_dbloader = _bind("get_shader_from_dbloader", [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_get_shader_from_source = _bind("get_shader_from_source", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
+    _c_shader_source_is_valid = _bind("shader_source_is_valid", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.c_bool)
+    _c_free_shader = _bind("free_shader", [ctypes.c_void_p], None)
+
+    # Input & window events
+    _c_get_events = _bind("get_events", [ctypes.c_void_p], ctypes.c_void_p)
+    _c_display_closed = _bind("display_closed", [ctypes.c_void_p], ctypes.c_bool)
+    _c_events_empty = _bind("events_empty", [ctypes.c_void_p], ctypes.c_bool)
+    _c_print_events = _bind("print_events", [ctypes.c_void_p], None)
+    _c_key_pressed = _bind("key_pressed", [ctypes.c_void_p, ctypes.c_int], ctypes.c_bool)
+    _c_key_released = _bind("key_released", [ctypes.c_void_p, ctypes.c_int], ctypes.c_bool)
+    _c_mouse_pressed_left = _bind("mouse_pressed_left", [ctypes.c_void_p], ctypes.c_bool)
+    _c_mouse_pressed_right = _bind("mouse_pressed_right", [ctypes.c_void_p], ctypes.c_bool)
+    _c_mouse_released_left = _bind("mouse_released_left", [ctypes.c_void_p], ctypes.c_bool)
+    _c_mouse_released_right = _bind("mouse_released_right", [ctypes.c_void_p], ctypes.c_bool)
+    _c_mouse_moved = _bind("mouse_moved", [ctypes.c_void_p], ctypes.c_void_p)
+    _c_free_mouse = _bind("free_mouse", [ctypes.c_void_p], None)
+    _c_free_events = _bind("free_events", [ctypes.c_void_p], None)
+
+    # Asynchronous stdin console reader
+    _c_create_console_reader = _bind("create_console_reader", [], ctypes.c_void_p)
+    _c_console_is_closed = _bind("console_is_closed", [ctypes.c_void_p], ctypes.c_bool)
+    _c_read_console_buffer = _bind("read_console_buffer", [ctypes.c_void_p], ctypes.c_void_p)
+    _c_free_console_buffer = _bind("free_console_buffer", [ctypes.c_void_p], None)
+    _c_wait_console_quit = _bind("wait_console_quit", [ctypes.c_void_p], None)
+
+    # Optional SQLite loader & OBJ conversion helpers
+    _c_create_db_loader = _bind("create_db_loader", [ctypes.c_char_p], ctypes.c_void_p)
+    _c_free_db_loader = _bind("free_db_loader", [ctypes.c_void_p], None)
+    _c_obj2sqlite = _bind("obj2sqlite", [ctypes.c_char_p, ctypes.c_char_p], None)
+    _c_obj2bin = _bind("obj2bin", [ctypes.c_char_p, ctypes.c_char_p], None)
+    _c_obj2compressed = _bind("obj2compressed", [ctypes.c_char_p, ctypes.c_char_p], None)
+
+    def _cstr(value: Union[str, bytes, os.PathLike[str], None]) -> Optional[bytes]:
+        if value is None:
+            return None
+        if isinstance(value, bytes):
+            return value
+        if isinstance(value, os.PathLike):
+            fs_val = os.fspath(value)
+            return fs_val if isinstance(fs_val, bytes) else str(fs_val).encode("utf-8")
+        if isinstance(value, str):
+            return value.encode("utf-8")
+        raise TypeError(f"Expected str, bytes, or PathLike, got {type(value).__name__}")
+
+    def _require_handle(handle: Optional[int], name: str) -> int:
+        if not handle:
+            raise ValueError(f"{name} handle must not be null")
+        return int(handle)
+
+    def create_display(screen_width: int, screen_height: int, title: Union[str, bytes]) -> int:
+        return _c_create_display(int(screen_width), int(screen_height), _cstr(title))
+
+    def create_hidden_display(screen_width: int, screen_height: int, title: Union[str, bytes]) -> int:
+        return _c_create_hidden_display(int(screen_width), int(screen_height), _cstr(title))
+
+    def window_hide(display: int) -> None:
+        _c_window_hide(_require_handle(display, "display"))
+
+    def window_show(display: int) -> None:
+        _c_window_show(_require_handle(display, "display"))
+
+    def free_display(memory: Optional[int]) -> None:
+        _c_free_display(memory)
+
+    def thread_sleep(ms: int) -> None:
+        _c_thread_sleep(int(ms))
+
+    def thread_yield() -> None:
+        _c_thread_yield()
+
+    def create_camera(screen_width: float, screen_height: float) -> int:
+        return _c_create_camera(float(screen_width), float(screen_height))
+
+    def camera_look_at(
+        screen_width: float,
+        screen_height: float,
+        px: float,
+        py: float,
+        pz: float,
+        tx: float,
+        ty: float,
+        tz: float,
+    ) -> int:
+        return _c_camera_look_at(
+            float(screen_width),
+            float(screen_height),
+            float(px),
+            float(py),
+            float(pz),
+            float(tx),
+            float(ty),
+            float(tz),
+        )
+
+    def camera_set_aspect(camera: int, screen_width: float, screen_height: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_set_aspect(
+            _require_handle(camera, "camera"),
+            float(screen_width),
+            float(screen_height),
+        )
+
+    def camera_aim(camera: int, x: float, y: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_aim(_require_handle(camera, "camera"), float(x), float(y))
+
+    def camera_move_forward(camera: int, amount: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_move_forward(_require_handle(camera, "camera"), float(amount))
+
+    def camera_move_backward(camera: int, amount: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_move_backward(_require_handle(camera, "camera"), float(amount))
+
+    def camera_move_left(camera: int, amount: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_move_left(_require_handle(camera, "camera"), float(amount))
+
+    def camera_move_right(camera: int, amount: float) -> int:
+        """Consumes ``camera`` and returns a newly allocated Camera handle."""
+        return _c_camera_move_right(_require_handle(camera, "camera"), float(amount))
+
+    def free_camera(camera: Optional[int]) -> None:
+        _c_free_camera(camera)
+
+    def create_renderer_from_obj(filename: Union[str, bytes, os.PathLike[str]], display: int) -> int:
+        return _c_create_renderer_from_obj(_cstr(filename), _require_handle(display, "display"))
+
+    def create_renderer_from_binary(filename: Union[str, bytes, os.PathLike[str]], display: int) -> int:
+        return _c_create_renderer_from_binary(_cstr(filename), _require_handle(display, "display"))
+
+    def create_renderer_from_compressed_binary(filename: Union[str, bytes, os.PathLike[str]], display: int) -> int:
+        return _c_create_renderer_from_compressed_binary(_cstr(filename), _require_handle(display, "display"))
+
+    def create_renderer_from_db_loader(loader: int, display: int) -> int:
+        return _c_create_renderer_from_db_loader(
+            _require_handle(loader, "loader"),
+            _require_handle(display, "display"),
+        )
+
+    def renderer_set_skybox_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_skybox_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_skybox_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_skybox_enabled(_require_handle(renderer, "renderer")))
+
+    def render(renderer: int, shader: int, camera: int, display: int) -> None:
+        _c_render(
+            _require_handle(renderer, "renderer"),
+            _require_handle(shader, "shader"),
+            _require_handle(camera, "camera"),
+            _require_handle(display, "display"),
+        )
+
+    def free_renderer(renderer: Optional[int]) -> None:
+        _c_free_renderer(renderer)
+
+    def shader_default(display: Optional[int] = None) -> int:
+        return _c_shader_default(display)
+
+    def get_shader_from_dbloader(
+        name: Union[str, bytes],
+        dbloader: int,
+        display: Optional[int] = None,
+    ) -> int:
+        return _c_get_shader_from_dbloader(_cstr(name), _require_handle(dbloader, "dbloader"), display)
+
+    def get_shader_from_source(
+        vertex: Union[str, bytes],
+        fragment: Union[str, bytes],
+        display: Optional[int] = None,
+    ) -> int:
+        return _c_get_shader_from_source(_cstr(vertex), _cstr(fragment), display)
+
+    def shader_source_is_valid(
+        vertex: Union[str, bytes],
+        fragment: Union[str, bytes],
+        display: Optional[int] = None,
+    ) -> bool:
+        return bool(_c_shader_source_is_valid(_cstr(vertex), _cstr(fragment), display))
+
+    def free_shader(shader: Optional[int]) -> None:
+        _c_free_shader(shader)
+
+    def get_events(display: int) -> int:
+        return _c_get_events(_require_handle(display, "display"))
+
+    def display_closed(event: int) -> bool:
+        return bool(_c_display_closed(_require_handle(event, "event")))
+
+    def events_empty(events: int) -> bool:
+        return bool(_c_events_empty(_require_handle(events, "events")))
+
+    def print_events(events: int) -> None:
+        _c_print_events(_require_handle(events, "events"))
+
+    def key_pressed(event: int, keycode: Union[int, KeyCode]) -> bool:
+        return bool(_c_key_pressed(_require_handle(event, "event"), int(keycode)))
+
+    def key_released(event: int, keycode: Union[int, KeyCode]) -> bool:
+        return bool(_c_key_released(_require_handle(event, "event"), int(keycode)))
+
+    def mouse_pressed_left(event: int) -> bool:
+        return bool(_c_mouse_pressed_left(_require_handle(event, "event")))
+
+    def mouse_pressed_right(event: int) -> bool:
+        return bool(_c_mouse_pressed_right(_require_handle(event, "event")))
+
+    def mouse_released_left(event: int) -> bool:
+        return bool(_c_mouse_released_left(_require_handle(event, "event")))
+
+    def mouse_released_right(event: int) -> bool:
+        return bool(_c_mouse_released_right(_require_handle(event, "event")))
+
+    def mouse_moved(event: int) -> Optional[Mouse]:
+        ptr = _c_mouse_moved(_require_handle(event, "event"))
+        if not ptr:
+            return None
+        return Mouse(_ptr=ptr)
+
+    def free_mouse(mouse: Optional[Union[Mouse, int]]) -> None:
+        if mouse is None:
+            return
+        if isinstance(mouse, Mouse):
+            if mouse._ptr:
+                _c_free_mouse(mouse._ptr)
+                mouse._ptr = None
+        else:
+            _c_free_mouse(mouse)
+
+    def free_events(events: Optional[int]) -> None:
+        _c_free_events(events)
+
+    def create_console_reader() -> int:
+        return _c_create_console_reader()
+
+    def console_is_closed(console: int) -> bool:
+        return bool(_c_console_is_closed(_require_handle(console, "console")))
+
+    def read_console_buffer(console: int) -> str:
+        ptr = _c_read_console_buffer(_require_handle(console, "console"))
+        if not ptr:
+            return ""
+        try:
+            raw = ctypes.string_at(ptr)
+            return raw.decode("utf-8", errors="replace")
+        finally:
+            _c_free_console_buffer(ptr)
+
+    def free_console_buffer(buffer: Optional[int]) -> None:
+        _c_free_console_buffer(buffer)
+
+    def wait_console_quit(console: Optional[int]) -> None:
+        _c_wait_console_quit(console)
+
+    def create_db_loader(filename: Union[str, bytes, os.PathLike[str]]) -> int:
+        return _c_create_db_loader(_cstr(filename))
+
+    def free_db_loader(dbloader: Optional[int]) -> None:
+        _c_free_db_loader(dbloader)
+
+    def obj2sqlite(
+        wavefront: Union[str, bytes, os.PathLike[str]],
+        database: Union[str, bytes, os.PathLike[str]],
+    ) -> None:
+        _c_obj2sqlite(_cstr(wavefront), _cstr(database))
+
+    def obj2bin(
+        wavefront: Union[str, bytes, os.PathLike[str]],
+        filename: Union[str, bytes, os.PathLike[str]],
+    ) -> None:
+        _c_obj2bin(_cstr(wavefront), _cstr(filename))
+
+    def obj2compressed(
+        wavefront: Union[str, bytes, os.PathLike[str]],
+        filename: Union[str, bytes, os.PathLike[str]],
+    ) -> None:
+        _c_obj2compressed(_cstr(wavefront), _cstr(filename))

@@ -1,1138 +1,589 @@
-// Copyright(C) 2016 Chris Liebert
-#![crate_type = "dylib"]
+// Copyright(C) 2016-2026 Chris Liebert
+
+#![crate_type = "lib"]
 #![crate_name = "quick3d"]
 #![allow(dead_code)]
-#[macro_use]
-extern crate glium;
 
-pub mod frustum;
-pub mod common;
-pub mod loader;
+pub(crate) mod backend;
 pub mod camera;
-#[macro_use]
+pub mod common;
+pub mod dbloader;
+pub mod display;
+#[cfg(feature = "gamepad")]
+pub mod gamepad;
+pub mod input;
+pub mod objloader;
 pub mod renderer;
-
-extern crate nalgebra;
-extern crate libc;
+pub mod scene;
+pub mod scenegraph;
+pub mod shader;
 
 use std::ffi::CStr;
-use std::os::raw::c_char;
-use std::sync::{Arc, Mutex};
-
-use glium::glutin;
-use glium::glutin::{ElementState, Event, MouseButton, VirtualKeyCode};
-use glium::DisplayBuild;
-use glium::backend::glutin_backend::GlutinFacade;
-
-use camera::Camera;
-use loader::DBLoader;
-use renderer::Renderer;
-
-/// The following methods annotated as #[no_mangle] provide external interfaces
-/// that can be accessed from C and SWIG
-///
-
-#[link(name = "tinyobjloader", kind="static")]
-#[link(name = "scenebuilder", kind="static")]
-#[link(name = "stdc++")]
-extern "C" {
-	fn _obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn obj2sqlite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char) {
-	_obj2sqlite(wavefront_file, database_file)
-}
-
-#[repr(C)]
-pub enum GAMEPAD_DEVICE {
-	GAMEPAD_0,
-	GAMEPAD_1,
-	GAMEPAD_2,
-	GAMEPAD_3,
-	GAMEPAD_COUNT,
-}
-
-#[repr(C)]
-pub enum GAMEPAD_BUTTON {
-	BUTTON_DPAD_UP,
-	BUTTON_DPAD_DOWN,
-	BUTTON_DPAD_LEFT,
-	BUTTON_DPAD_RIGHT,
-	BUTTON_START,
-	BUTTON_BACK,
-	BUTTON_LEFT_THUMB,
-	BUTTON_RIGHT_THUMB,
-	BUTTON_LEFT_SHOULDER,
-	BUTTON_RIGHT_SHOULDER,
-	BUTTON_A,
-	BUTTON_B,
-	BUTTON_X,
-	BUTTON_Y,
-	BUTTON_COUNT,
-}
-
-#[repr(C)]
-pub enum GAMEPAD_TRIGGER {
-	TRIGGER_LEFT,
-	TRIGGER_RIGHT,
-	TRIGGER_COUNT,
-}
-
-#[repr(C)]
-pub enum GAMEPAD_STICK {
-	STICK_LEFT,
-	STICK_RIGHT,
-	STICK_COUNT,
-}
-
-#[repr(C)]
-pub enum GAMEPAD_STICKDIR {
-	STICKDIR_CENTER,
-	STICKDIR_UP,
-	STICKDIR_DOWN,
-	STICKDIR_LEFT,
-	STICKDIR_RIGHT,
-	STICKDIR_COUNT,
-}
-
-#[repr(C)]
-pub enum GAMEPAD_BOOL {
-	GAMEPAD_FALSE,
-	GAMEPAD_TRUE,
-}
-
-#[link(name = "gamepad", kind="static")]
-#[link(name = "udev")]
-extern "C" {
-	fn GamepadInit();
-	fn GamepadShutdown();
-	fn GamepadUpdate();
-	fn GamepadIsConnected(device: GAMEPAD_DEVICE) -> GAMEPAD_BOOL;
-	fn GamepadButtonDown(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> GAMEPAD_BOOL;
-	fn GamepadButtonTriggered(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> GAMEPAD_BOOL;
-	fn GamepadButtonReleased(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> GAMEPAD_BOOL;
-	fn GamepadTriggerValue(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> libc::c_int;
-	fn GamepadTriggerLength(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> libc::c_float;
-	fn GamepadTriggerDown(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> GAMEPAD_BOOL;
-	fn GamepadTriggerTriggered(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> GAMEPAD_BOOL;
-	fn GamepadTriggerReleased(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> GAMEPAD_BOOL;
-	fn GamepadSetRumble(device: GAMEPAD_DEVICE, left: libc::c_float, right: libc::c_float);
-	fn GamepadStickXY(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, out_x: *mut libc::c_int, out_y: *mut libc::c_int);
-	fn GamepadStickNormXY(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, out_x: *mut libc::c_float, out_y: *mut libc::c_float);
-	fn GamepadStickLength(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> libc::c_float;
-	fn GamepadStickAngle(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> libc::c_float;
-	fn GamepadStickDir(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> GAMEPAD_STICKDIR;
-	fn GamepadStickDirTriggered(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, dir: GAMEPAD_STICKDIR) -> GAMEPAD_BOOL;
-}
-
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_init() {
-	GamepadInit();
-}
-
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_shutdown() {
-	GamepadShutdown();
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_update() {
-	GamepadUpdate();
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_is_connected(device: GAMEPAD_DEVICE) -> bool {
-	match GamepadIsConnected(device) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_button_down(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> bool {
-	match GamepadButtonDown(device, button) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_button_triggered(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> bool {
-	match GamepadButtonTriggered(device, button) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_button_released(device: GAMEPAD_DEVICE, button: GAMEPAD_BUTTON) -> bool {
-	match GamepadButtonReleased(device, button) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_trigger_value(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> libc::c_int {
-	GamepadTriggerValue(device, trigger)
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_trigger_length(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> libc::c_float {
-	GamepadTriggerLength(device, trigger)
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_trigger_down(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> bool {
-	match GamepadTriggerDown(device, trigger) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_trigger_triggered(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> bool {
-	match GamepadTriggerTriggered(device, trigger) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_trigger_released(device: GAMEPAD_DEVICE, trigger: GAMEPAD_TRIGGER) -> bool{
-	match GamepadTriggerReleased(device, trigger) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_set_rumble(device: GAMEPAD_DEVICE, left: libc::c_float, right: libc::c_float) {
-	GamepadSetRumble(device, left, right);
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_xy(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, out_x: *mut libc::c_int, out_y: *mut libc::c_int) {
-	GamepadStickXY(device, stick, out_x, out_y);
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_norm_xy(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, out_x: *mut libc::c_float, out_y: *mut libc::c_float) {
-	GamepadStickNormXY(device, stick, out_x, out_y);
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_length(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> libc::c_float {
-	GamepadStickLength(device, stick)
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_angle(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> libc::c_float {
-	GamepadStickAngle(device, stick)
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_dir(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK) -> GAMEPAD_STICKDIR {
-	GamepadStickDir(device, stick)
-}
-
-/// `extern `
-///
-#[no_mangle]
-pub unsafe extern "C" fn gamepad_stick_dir_triggered(device: GAMEPAD_DEVICE, stick: GAMEPAD_STICK, dir: GAMEPAD_STICKDIR) -> bool {
-	match GamepadStickDirTriggered(device, stick, dir) {
-		GAMEPAD_BOOL::GAMEPAD_TRUE => true,
-		GAMEPAD_BOOL::GAMEPAD_FALSE => false,
-	} 
-}
-
-
-/// Structure for querying stdin console input
-///
-/// ```c
-/// /* C representation */
-/// typedef void* ConsoleInput;
-/// ```
-///
-pub struct ConsoleInput {
-    pub thread_handle: std::thread::JoinHandle<i32>,
-    pub buffer: Arc<Mutex<String>>,
-    pub finished: Arc<Mutex<bool>>,
-}
-
-/// Structure for querying information about user input
-///
-/// ```c
-/// /* C representation */
-/// #include <stdbool.h>
-/// typedef struct Input {
-///        bool key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8, key_9, key_0;
-///        bool a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z;
-///        bool up, left, right, down;
-///        bool space;
-///        bool escape;
-///        bool closed;
-///        int mouse_dx, mouse_dy;
-///        int mouse_x, mouse_y;
-///        bool mouse_left, mouse_right;
-///} Input;
-/// ```
-///
-#[repr(C)]
-pub struct Input {
-    pub key_1: bool,
-    pub key_2: bool,
-    pub key_3: bool,
-    pub key_4: bool,
-    pub key_5: bool,
-    pub key_6: bool,
-    pub key_7: bool,
-    pub key_8: bool,
-    pub key_9: bool,
-    pub key_0: bool,
-    
-    pub a: bool,
-    pub b: bool,
-    pub c: bool,
-    pub d: bool,
-    pub e: bool,
-    pub f: bool,
-    pub g: bool,
-    pub h: bool,
-    pub i: bool,
-    pub j: bool,
-    pub k: bool,
-    pub l: bool,
-    pub m: bool,
-    pub n: bool,
-    pub o: bool,
-    pub p: bool,
-    pub q: bool,
-    pub r: bool,
-    pub s: bool,
-    pub t: bool,
-    pub u: bool,
-    pub v: bool,
-    pub w: bool,
-    pub x: bool,
-    pub y: bool,
-    pub z: bool,
-    
-    pub up: bool,
-    pub left: bool,
-    pub right: bool,
-    pub down: bool,
-    
-    pub space: bool,
-    pub escape: bool,
-    pub closed: bool,
-    
-    // Mouse
-    pub mouse_dx: i32,
-    pub mouse_dy: i32,
-    pub mouse_x: i32,
-    pub mouse_y: i32,
-    pub mouse_left: bool,
-    pub mouse_right: bool,
-}
-
-/// `extern void camera_aim(Camera camera, double x, double y);`
-///
-#[no_mangle]
-pub extern "C" fn camera_aim(camera: *mut Camera, x: libc::c_double, y: libc::c_double) -> Box<Camera> {
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    let new_camera = Box::new(camera.aim(x as f64, y as f64));
-    drop(camera);
-    new_camera
-}
-
-/// `extern void camera_move_forward(Camera camera, float amount);`
-///
-#[no_mangle]
-pub extern "C" fn camera_move_forward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    let new_camera = Box::new(camera.move_forward(amount as f32));
-    drop(camera);
-    new_camera
-}
-
-/// `extern void camera_move_backward(Camera camera, float amount);`
-///
-#[no_mangle]
-pub extern "C" fn camera_move_backward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    let new_camera = Box::new(camera.move_backward(amount as f32));
-    drop(camera);
-    new_camera
-}
-
-/// `extern void camera_move_left(Camera camera, float amount);`
-///
-#[no_mangle]
-pub extern "C" fn camera_move_left(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };    
-    let new_camera = Box::new(camera.move_left(amount as f32));
-    drop(camera);
-    new_camera
-}
-
-/// `extern void camera_move_right(Camera camera, float amount);`
-///
-#[no_mangle]
-pub extern "C" fn camera_move_right(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };   
-    let new_camera = Box::new(camera.move_right(amount as f32));
-    drop(camera);
-    new_camera
-}
-
-/// `extern Camera create_camera(float screen_width, float screen_height);`
-///
-#[no_mangle]
-pub extern "C" fn create_camera(screen_width: f32, screen_height: f32) -> Box<Camera> {
-    Box::new(Camera::new(screen_width, screen_height))
-}
-
-/// `extern ConsoleInput create_console_reader();`
-///
-#[no_mangle]
-pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
-    use std::thread;
-    let buffer_arc: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let buffer_arc_copy = buffer_arc.clone();
-    let finished_arc: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-    let finished_arc_copy = finished_arc.clone();
-    {
-        // Initialize the finished value
-        let finished = finished_arc.clone();
-        let mut finished_lock = finished.lock().unwrap();
-        *finished_lock = false;
-    }
-    
-    let child = thread::spawn(move || {
-        println!("Enter command, or return to close console");
-        'console: loop {
-            let mut buffer = String::new();
-            match std::io::stdin().read_line(&mut buffer) {
-                Ok(_) => {
-                    buffer = buffer
-                        .replace("\r", "")
-                        .replace("\n", " ");
-                    if 1 == buffer.len() { break 'console };
-                    let arc = buffer_arc.clone();
-                    let mut writer = arc.lock().unwrap();
-                    let mut new_string: String = (*writer).clone();
-                    new_string.push_str(&buffer);
-                    *writer = new_string;
-                    std::thread::yield_now();
-                },
-                Err(e) => println!("Error: {:?}", e),
-            }
-        }
-        println!("Console closed");
-        let finished = finished_arc.clone();
-        let mut finished_lock = finished.lock().unwrap();
-        *finished_lock = true;
-        return 0;
-    });
-    
-    std::thread::yield_now();
-    Box::new(ConsoleInput{thread_handle: child, buffer: buffer_arc_copy, finished: finished_arc_copy})
-}
-
-/// `extern DBLoader create_db_loader(const char* filename);`
-///
-#[no_mangle]
-pub extern "C" fn create_db_loader(filename_cstr: *const c_char) -> Box<DBLoader> {
-    unsafe {
-        let filename: String = CStr::from_ptr(filename_cstr).to_string_lossy().into_owned();
-        let dbloader: DBLoader = DBLoader::new(&filename);
-        println!("Loaded {}", &filename);
-        Box::new(dbloader)
-    }
-}
-
-/// `extern Display create_display(int screen_width, int screen_height, const char* title);`
-///
-#[no_mangle]
-pub extern "C" fn create_display(screen_width: libc::int32_t,
-                                 screen_height: libc::int32_t,
-                                 title: *const c_char)
-                                 -> Box<GlutinFacade> {
-    let w: u32 = screen_width as u32;
-    let h: u32 = screen_height as u32;
-    let window_title: String;
-
-    unsafe {
-        window_title = CStr::from_ptr(title).to_string_lossy().into_owned();
-        let display: GlutinFacade = glutin::WindowBuilder::new()
-            //.resizable()
-            //.with_vsync()
-            .with_gl_debug_flag(true)
-            .with_title(window_title)
-            .with_visibility(true)
-            .with_dimensions(w, h)
-            .build_glium()
-            .unwrap();
-        return Box::new(display);
-    }
-}
-
-/// `extern Renderer create_renderer_from_db_loader(DBLoader loader, Display display);`
-///
-#[no_mangle]
-pub extern "C" fn create_renderer_from_db_loader(dbloader: &DBLoader,
-                                                 display: &GlutinFacade)
-                                                 -> Box<Renderer> {
-    Box::new(renderer::Renderer::new(display, dbloader.load_scene()))
-}
-                                                 
-/// `extern bool console_is_closed(ConsoleInput console);`
-///
-#[no_mangle]
-pub extern "C" fn console_is_closed(console: &ConsoleInput) -> bool {
-    let arc = console.finished.clone();
-    let mutex = arc.lock().unwrap();
-    mutex.clone()
-}
-
-/// `extern void free_camera(Camera memory);`
-///
-#[no_mangle]
-pub extern "C" fn free_camera(ptr: *mut Camera) {
-    let box_ptr: Box<Camera> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// `extern void free_db_loader(DBLoader dbloader);`
-///
-#[no_mangle]
-pub extern "C" fn free_db_loader(ptr: *mut DBLoader) {
-    let box_ptr: Box<DBLoader> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// Free an event
-///
-/// `extern void free_event(Input* input);`
-///
-#[no_mangle]
-pub extern "C" fn free_event(ptr: *mut Input) {
-	let box_ptr: Box<Input> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// `extern void free_display(Display memory);`
-///
-#[no_mangle]
-pub extern "C" fn free_display(ptr: *mut GlutinFacade) {
-    let box_ptr: Box<GlutinFacade> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// `extern void free_renderer(Renderer renderer);`
-///
-#[no_mangle]
-pub extern "C" fn free_renderer(ptr: *mut Renderer) {
-    let box_ptr: Box<Renderer> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// `extern void free_shader(Shader shader);`
-///
-#[no_mangle]
-pub extern "C" fn free_shader(ptr: *mut glium::program::Program) {
-    let box_ptr: Box<glium::program::Program> = unsafe { Box::from_raw(ptr) };
-    drop(box_ptr)
-}
-
-/// `extern Shader get_shader_from_db_loader(const char* name, DBLoader dbloader, Renderer renderer, Display display);`
-///
-#[no_mangle]
-pub extern "C" fn get_shader_from_db_loader(shader_name_cstr: *const c_char,
-                                            dbloader: &DBLoader,
-                                            renderer: &Renderer,
-                                            display: &GlutinFacade)
-                                            -> Box<glium::program::Program> {
-    unsafe {
-        let shader_name: String = CStr::from_ptr(shader_name_cstr).to_string_lossy().into_owned();
-        let shader_program = renderer.create_shader_program(&shader_name, dbloader, display);
-        return Box::new(shader_program);
-    }
-}                                         
-
-/// Check for user input events
-///
-/// `extern Input poll_event(Display display);`
-///
-#[no_mangle]
-pub unsafe extern "C" fn poll_event(display: &GlutinFacade) -> Box<Input> {
-    static mut mouse_last_x: i32 = 0;
-    static mut mouse_last_y: i32 = 0;
-    static mut _mouse_dx: i32 = 0;
-    static mut _mouse_dy: i32 = 0;
-    static mut left_button_pressed: bool = false;
-    static mut right_button_pressed: bool = false;
-    
-    // Top numeric key states
-    static mut key_1: bool = false;
-    static mut key_2: bool = false;
-    static mut key_3: bool = false;
-    static mut key_4: bool = false;
-    static mut key_5: bool = false;
-    static mut key_6: bool = false;
-    static mut key_7: bool = false;
-    static mut key_8: bool = false;
-    static mut key_9: bool = false;
-    static mut key_0: bool = false;
-    
-    // Letter key states
-    static mut a: bool = false;
-    static mut b: bool = false;
-    static mut c: bool = false;
-    static mut d: bool = false;
-    static mut e: bool = false;
-    static mut f: bool = false;
-    static mut g: bool = false;
-    static mut h: bool = false;
-    static mut i: bool = false;
-    static mut j: bool = false;
-    static mut k: bool = false;
-    static mut l: bool = false;
-    static mut m: bool = false;
-    static mut n: bool = false;
-    static mut o: bool = false;
-    static mut p: bool = false;
-    static mut q: bool = false;
-    static mut r: bool = false;
-    static mut s: bool = false;
-    static mut t: bool = false;
-    static mut u: bool = false;
-    static mut v: bool = false;
-    static mut w: bool = false;
-    static mut x: bool = false;
-    static mut y: bool = false;
-    static mut z: bool = false;
-
-    static mut up: bool = false;
-    static mut left: bool = false;
-    static mut right: bool = false;
-    static mut down: bool = false;
-    
-    static mut space: bool = false;
-    static mut escape: bool = false;
-    
-    
-    // Get the screen width and height in pixels
-    let pixel_dimensions: (u32, u32) = match display.get_window() {
-        Some(window) => window.get_inner_size_pixels().unwrap(),
-        None => {
-            panic!("Error retrieving window when querying display size.");
-        }
-    };
-    let screen_width: u32 = pixel_dimensions.0;
-    let screen_height: u32 = pixel_dimensions.1;
-    let screen_center_x: i32 = (screen_width / 2) as i32;
-    let screen_center_y: i32 = (screen_height / 2) as i32;
-    
-    // The margin from the edge of the screen to allow before
-    // mouse cursor is moved to center
-    
-    let mouse_grab_margin: i32 = screen_center_y / 2;
-
-    let mut closed = false;
-    
-    for event in display.poll_events() {
-        match event {
-            Event::Closed => closed = true,
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key1)) => {
-                key_1 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key1)) => {
-                key_1 = false
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key2)) => {
-                key_2 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key2)) => {
-                key_2 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key3)) => {
-                key_3 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key3)) => {
-                key_3 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key4)) => {
-                key_4 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key4)) => {
-                key_4 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key5)) => {
-                key_5 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key5)) => {
-                key_5 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key6)) => {
-                key_6 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key6)) => {
-                key_6 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key7)) => {
-                key_7 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key7)) => {
-                key_7 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key8)) => {
-                key_8 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key8)) => {
-                key_8 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key9)) => {
-                key_9 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key9)) => {
-                key_9 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Key0)) => {
-                key_0 = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Key0)) => {
-                key_0 = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::A)) => {
-                a = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::A)) => {
-                a = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::B)) => {
-                b = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::B)) => {
-                b = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::C)) => {
-                c = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::C)) => {
-                c = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::D)) => {
-                d = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::D)) => {
-                d = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::E)) => {
-                e = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::E)) => {
-                e = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::F)) => {
-                f = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::F)) => {
-                f = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::G)) => {
-                g = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::G)) => {
-                g = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::H)) => {
-                h = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::H)) => {
-                h = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::I)) => {
-                i = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::I)) => {
-                i = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::J)) => {
-                j = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::J)) => {
-                j = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::K)) => {
-                k = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::K)) => {
-                k = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::L)) => {
-                l = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::L)) => {
-                l = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::M)) => {
-                m = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::M)) => {
-                m = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::N)) => {
-                n = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::N)) => {
-                n = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::O)) => {
-                o = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::O)) => {
-                o = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::P)) => {
-                p = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::P)) => {
-                p = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Q)) => {
-                q = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Q)) => {
-                q = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::R)) => {
-                r = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::R)) => {
-                r = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::S)) => {
-                s = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::S)) => {
-                s = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::T)) => {
-                t = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::T)) => {
-                t = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::U)) => {
-                u = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::U)) => {
-                u = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::V)) => {
-                v = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::V)) => {
-                v = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::W)) => {
-                w = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::W)) => {
-                w = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::X)) => {
-                x = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::X)) => {
-                x = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Y)) => {
-                y = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Y)) => {
-                y = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Z)) => {
-                z = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Z)) => {
-                z = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Space)) => {
-                space = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Space)) => {
-                space = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Escape)) => {
-                escape = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Escape)) => {
-                escape = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Up)) => {
-                up = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Up)) => {
-                up = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Left)) => {
-                left = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Left)) => {
-                left = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Right)) => {
-                right = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Right)) => {
-                right = false;
-            }
-            Event::KeyboardInput(ElementState::Pressed, _, Some(VirtualKeyCode::Down)) => {
-                down = true;
-            }
-            Event::KeyboardInput(ElementState::Released, _, Some(VirtualKeyCode::Down)) => {
-                down = false;
-            }
-            
-            Event::MouseInput(ElementState::Pressed, MouseButton::Left) => {
-                left_button_pressed = true;
-            }
-            Event::MouseInput(ElementState::Released, MouseButton::Left) => {
-                left_button_pressed = false;
-            }
-            Event::MouseInput(ElementState::Pressed, MouseButton::Right) => {
-                right_button_pressed = true;
-            }
-            Event::MouseInput(ElementState::Released, MouseButton::Right) => {
-                right_button_pressed = false;
-            }
-            Event::MouseMoved(mx, my) => {
-                _mouse_dx = mouse_last_x - mx;
-                _mouse_dy = mouse_last_y - my;
-                mouse_last_x = mx;
-                mouse_last_y = my;
-                if left_button_pressed {
-                    if mx + mouse_grab_margin >= screen_width as i32 || mx <= mouse_grab_margin {
-                        let _ =
-                            display.get_window().unwrap().set_cursor_position(screen_center_x, my);
-                            _mouse_dx = 0;
-                            mouse_last_x = screen_center_x;
-                    } else if my + mouse_grab_margin >= screen_height as i32 || my <= mouse_grab_margin {
-                        let _ =
-                            display.get_window().unwrap().set_cursor_position(mx, screen_center_y);
-                            _mouse_dy = 0;
-                            mouse_last_y = screen_center_y;
-                    }
-                } 
-            }
-            _ => () // All events that arent matched are consumed here
-        }
-    }
-    Box::new(Input {
-        key_1: key_1,
-        key_2: key_2,
-        key_3: key_3,
-        key_4: key_4,
-        key_5: key_5,
-        key_6: key_6,
-        key_7: key_7,
-        key_8: key_8,
-        key_9: key_9,
-        key_0: key_0,
-        a: a,
-        b: b,
-        c: c,
-        d: d,
-        e: e,
-        f: f,
-        g: g,
-        h: h,
-        i: i,
-        j: j,
-        k: k,
-        l: l,
-        m: m,
-        n: n,
-        o: o,
-        p: p,
-        q: q,
-        r: r,
-        s: s,
-        t: t,
-        u: u,
-        v: v,
-        w: w,
-        x: x,
-        y: y,
-        z: z,
-        up: up,
-        left: left,
-        right: right,
-        down: down,
-        space: space,
-        escape: escape,
-        closed: closed,
-        
-        // Mouse
-        mouse_dx: _mouse_dx,
-        mouse_dy: _mouse_dy,
-        mouse_x: mouse_last_x,
-        mouse_y: mouse_last_y,
-        mouse_left: left_button_pressed,
-        mouse_right: right_button_pressed,
-    })
-}
-
-/// `extern char* read_console_buffer(ConsoleInput console);`
-///
-#[no_mangle]
-pub extern "C" fn read_console_buffer(console: &ConsoleInput) -> *mut libc::c_char {
-    let retval: String;
-    let arc = console.buffer.clone();
-    let mut mutex = arc.lock().unwrap();
-    retval = (*mutex).clone();
-    *mutex = String::new();
-    CString::new(retval).unwrap().into_raw()
-}
-
-/// `extern void render(Renderer renderer, Shader shader, Camera camera, Display display);`
-///
-#[no_mangle]
-pub extern "C" fn render(renderer: &Renderer,
-                         shader_program: &glium::program::Program,
-                         camera: &Camera,
-                         display: &GlutinFacade) {
-    renderer.render(display, shader_program, camera);
-}
-
 use std::time::Duration;
 
-/// `extern void thread_sleep(int ms);`
-///
-#[no_mangle]
-pub extern "C" fn thread_sleep(ms: libc::int32_t) {
-    std::thread::sleep(Duration::from_millis(ms as u64));
+use display::Display;
+use scene::{Scene, SceneError};
+
+pub(crate) fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
+    assert!(!ptr.is_null(), "{} pointer must not be null", label);
+    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-/// `extern void thread_yield();`
-///
+#[cfg(feature = "sqlite")]
+#[link(name = "tinyobjloader", kind = "static")]
+#[link(name = "scenebuilder", kind = "static")]
+#[link(name = "stdc++")]
+extern "C" {
+    fn wavefrontToSQLite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char);
+}
+
+#[cfg(feature = "sqlite")]
+#[no_mangle]
+pub extern "C" fn obj2sqlite(
+    wavefront_file: *const libc::c_char,
+    database_file: *const libc::c_char,
+) {
+    assert!(!wavefront_file.is_null(), "wavefront_file pointer must not be null");
+    assert!(!database_file.is_null(), "database_file pointer must not be null");
+    unsafe { wavefrontToSQLite(wavefront_file, database_file) };
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[no_mangle]
+pub extern "C" fn obj2sqlite(
+    wavefront_file: *const libc::c_char,
+    database_file: *const libc::c_char,
+) {
+    let filename1 = cstr_to_string(wavefront_file, "wavefront_file");
+    let filename2 = cstr_to_string(database_file, "database_file");
+    panic!(
+        "Unable to convert {} to {}, the SQLite feature is not enabled.",
+        filename1, filename2
+    );
+}
+
+fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
+    // Legacy .bin/.bin.gz streams only encode vertex arrays without index buffers,
+    // so expand indexed OBJ meshes into triangle lists before saving.
+    let meshes = scene
+        .meshes
+        .into_iter()
+        .map(|mut mesh| {
+            if !mesh.indices.is_empty() {
+                let mut expanded = Vec::with_capacity(mesh.indices.len());
+                for &idx in &mesh.indices {
+                    if let Some(&v) = mesh.vertices.get(idx as usize) {
+                        expanded.push(v);
+                    }
+                }
+                mesh.vertices = expanded;
+                mesh.indices.clear();
+            }
+            mesh
+        })
+        .collect();
+    Scene {
+        materials: scene.materials,
+        meshes,
+        images: scene.images,
+    }
+}
+
+fn convert_obj_file<F>(
+    wavefront_file: *const libc::c_char,
+    out_file: *const libc::c_char,
+    kind: &str,
+    save: F,
+) where
+    F: FnOnce(&Scene, String) -> Result<(), SceneError>,
+{
+    let filename = cstr_to_string(wavefront_file, "wavefront_file");
+    let out_str = cstr_to_string(out_file, "filename");
+    let scene = Scene::from_obj_file(&filename)
+        .unwrap_or_else(|e| panic!("Unable to load OBJ file {}: {:?}", filename, e));
+    let legacy_scene = scene_with_unindexed_triangles(scene);
+    save(&legacy_scene, out_str.clone())
+        .unwrap_or_else(|e| panic!("Unable to save {} {}: {:?}", kind, out_str, e));
+    println!("Saved {}", out_str);
+}
+
+/// `extern void obj2bin(const char* wavefront, const char* filename);`
+#[no_mangle]
+pub extern "C" fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
+    convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
+        scene.to_binary_file(path)
+    });
+}
+
+/// `extern void obj2compressed(const char* wavefront, const char* filename);`
+#[no_mangle]
+pub extern "C" fn obj2compressed(
+    wavefront_file: *const libc::c_char,
+    binfile: *const libc::c_char,
+) {
+    convert_obj_file(
+        wavefront_file,
+        binfile,
+        "compressed binary file",
+        |scene, path| scene.to_compressed_binary_file(path),
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn create_display(
+    screen_width: i32,
+    screen_height: i32,
+    title: *const libc::c_char,
+) -> Box<Display> {
+    let window_title = cstr_to_string(title, "title");
+    let display = Display::new(
+        screen_width.max(1) as u32,
+        screen_height.max(1) as u32,
+        &window_title,
+        true,
+    )
+    .expect("Unable to create display");
+    Box::new(display)
+}
+
+#[no_mangle]
+pub extern "C" fn create_hidden_display(
+    screen_width: i32,
+    screen_height: i32,
+    title: *const libc::c_char,
+) -> Box<Display> {
+    let window_title = cstr_to_string(title, "title");
+    let display = Display::new(
+        screen_width.max(1) as u32,
+        screen_height.max(1) as u32,
+        &window_title,
+        false,
+    )
+    .expect("Unable to create display");
+    Box::new(display)
+}
+
+#[no_mangle]
+pub extern "C" fn free_display(ptr: *mut Display) {
+    if !ptr.is_null() {
+        let box_ptr: Box<Display> = unsafe { Box::from_raw(ptr) };
+        drop(box_ptr);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn thread_sleep(ms: i32) {
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thread_yield() {
     std::thread::yield_now();
 }
 
-use std::ffi::CString;
-
-/// `extern void wait_console_quit(ConsoleInput console);`
-///
 #[no_mangle]
-pub extern "C" fn wait_console_quit(handle: *mut ConsoleInput) {
-    let child: Box<ConsoleInput> = unsafe { Box::from_raw(handle) };
-    match child.thread_handle.join() {
-        Ok(c) => drop(c),
-        Err(e) => println!("Console thread did not return: {:?}", e),
+pub extern "C" fn window_hide(display: *const Display) {
+    if let Some(d) = unsafe { display.as_ref() } {
+        d.hide();
     }
 }
 
-/// `extern void window_hide(Display display);`
-///
 #[no_mangle]
-pub extern "C" fn window_hide(display: &GlutinFacade) {
-	match display.get_window() {
-	    Some(w) => {
-	        w.hide();
-	    }
-	    None => {
-	        panic!("Error retrieving window");
-	    }
-	};
-}
-
-/// `extern void window_show(Display display);`
-///
-#[no_mangle]
-pub extern "C" fn window_show(display: &GlutinFacade) {
-    match display.get_window() {
-        Some(w) => {
-            w.show();
-        }
-        None => {
-            panic!("Error retrieving window");
-        }
-    };
+pub extern "C" fn window_show(display: *const Display) {
+    if let Some(d) = unsafe { display.as_ref() } {
+        d.show();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use glium::glutin;
-    use glium::backend::glutin_backend::GlutinFacade;
-    use glium::DisplayBuild;
-    use loader;
-    use common::Scene;
+    use std::io::Cursor;
+    use std::path::Path;
 
-    fn create_test_display() -> GlutinFacade {
-        let display = glutin::WindowBuilder::new()
-            .with_visibility(false)
-            .with_gl_debug_flag(true)
-            .build_glium()
-            .unwrap();
-        return display;
-    }
+    use flate2::read::ZlibDecoder;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use frustum_query::frustum::Frustum;
+    use glam::Vec3;
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+
+    use crate::camera::Camera;
+    use crate::common::calculate_bounding_sphere;
+    use crate::input::EventBuffer;
+    use crate::objloader::load_obj_scene;
+    use crate::renderer::fit_directional_shadow_matrix;
+    use crate::scene::{Scene, SceneError};
+    use crate::scenegraph::{CullBvh, SceneGraph};
+    use crate::shader::Shader;
 
     fn load_test_scene() -> Scene {
-        let dbloader: loader::DBLoader = loader::DBLoader::new("test.db");
-        return dbloader.load_scene();
+        Scene::from_compressed_binary_file(String::from("test.bin.gz"))
+            .expect("Unable to load compressed binary file")
     }
 
     #[test]
-    fn loader_load_db_not_empty() {
-        println!("Running loader_load_db_not_empty test");
-        let scene: Scene = load_test_scene();
-        assert!(scene.meshes.len() > 0);
-        assert!(scene.materials.len() > 0);
+    fn test_scene_not_empty() {
+        let scene = load_test_scene();
+        assert_eq!(scene.meshes.len(), 4);
+        assert_eq!(scene.materials.len(), 4);
+        assert_eq!(scene.images.len(), 2);
+        assert!(scene.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Plane"));
     }
 
+    #[test]
+    fn test_scene_binary_and_compressed_roundtrip_headless() {
+        let scene = load_test_scene();
+
+        let mut raw_buf = Vec::new();
+        scene
+            .encode_to_writer(&mut raw_buf)
+            .expect("binary encode failed");
+        let decoded_raw = Scene::decode_from_reader(&mut Cursor::new(&raw_buf))
+            .expect("binary decode failed");
+        assert_eq!(scene, decoded_raw);
+
+        let mut gz_buf = Vec::new();
+        {
+            let mut encoder = ZlibEncoder::new(&mut gz_buf, Compression::best());
+            scene
+                .encode_to_writer(&mut encoder)
+                .expect("compressed encode failed");
+        }
+        let mut decoder = ZlibDecoder::new(Cursor::new(&gz_buf));
+        let decoded_gz = Scene::decode_from_reader(&mut decoder).expect("compressed decode failed");
+        assert_eq!(scene, decoded_gz);
+    }
+
+    #[test]
+    fn test_camera_fov_and_pitch_clamping() {
+        let cam = Camera::new(600.0, 400.0).move_backward(6.0);
+        // 45-degree vertical FOV => projection[1][1] = 1 / tan(22.5 deg) ≈ 2.4142135
+        let p11 = cam.projection_matrix[1][1];
+        assert!(
+            (p11 - 2.4142135).abs() < 1e-4,
+            "expected 45 deg FOV p11 ~ 2.4142, got {}",
+            p11
+        );
+
+        let up_cam = cam.aim(0.0, 1000.0);
+        assert!(up_cam.pitch <= 1.55 + 1e-6);
+        assert!(up_cam.direction.is_finite());
+
+        let down_cam = cam.aim(0.0, -1000.0);
+        assert!(down_cam.pitch >= -1.55 - 1e-6);
+        assert!(down_cam.direction.is_finite());
+    }
+
+    #[test]
+    fn test_scenegraph_welzl_and_simd_frustum_query() {
+        let scene = load_test_scene();
+        let torus = scene.meshes.iter().find(|m| m.name == "Torus").unwrap();
+        let sphere = calculate_bounding_sphere(&torus.vertices);
+        assert!(sphere.radius > 1.0 && sphere.radius < 2.0);
+
+        let mut graph = SceneGraph::from_scene(&scene);
+        let bounds_before = graph.compute_scene_bounds();
+        assert!(bounds_before.radius > 10.0);
+
+        let torus_node_id = graph.find_node("Torus").expect("Torus node missing");
+        graph.set_local_translation(torus_node_id, Vec3::new(0.0, 5.0, 0.0));
+        graph.refresh_all_transforms();
+        let updated_sphere = graph.world_bounding_sphere(torus_node_id);
+        assert!((updated_sphere.center.y - (torus.center[1] + 5.0)).abs() < 0.1);
+
+        let graph = SceneGraph::from_scene(&scene);
+        let bvh = CullBvh::build(&graph, 2);
+        let camera = Camera::new(600.0, 400.0).move_backward(9.0);
+        let frustum = Frustum::from_modelview_and_projection_2d(
+            &camera.modelview_matrix,
+            &camera.projection_matrix,
+        );
+        let visible = bvh.collect_visible(&graph, &frustum);
+        assert_eq!(visible.len(), 4, "all 4 scene meshes should be visible from z=9");
+
+        let mut scratch = crate::scenegraph::CullScratch::default();
+        let mut visible_into = Vec::new();
+        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        assert_eq!(visible, visible_into);
+        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        assert_eq!(visible, visible_into);
+    }
+
+    #[test]
+    fn test_directional_shadow_matrix_camera_invariance() {
+        let scene = load_test_scene();
+        let graph = SceneGraph::from_scene(&scene);
+        let bounds = graph.compute_scene_bounds();
+        let light_pos = Vec3::new(10.0, 22.0, 12.0);
+
+        let cam_a = Camera::new(600.0, 400.0).move_backward(8.0);
+        let cam_b = cam_a.aim(120.0, 35.0).move_left(3.0);
+
+        let m_a = fit_directional_shadow_matrix(&cam_a, &bounds, light_pos);
+        let m_b = fit_directional_shadow_matrix(&cam_b, &bounds, light_pos);
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!(
+                    (m_a.col(c)[r] - m_b.col(c)[r]).abs() < 1e-5,
+                    "scene-anchored lightSpaceMatrix changed on camera move"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_input_mouse_right_button_discrimination() {
+        let left_only = EventBuffer::from_events(vec![WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }]);
+        assert!(left_only.mouse_pressed_left());
+        assert!(!left_only.mouse_pressed_right());
+        assert!(!left_only.mouse_released_left());
+        assert!(!left_only.mouse_released_right());
+
+        let right_release = EventBuffer::from_events(vec![WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Right,
+        }]);
+        assert!(right_release.mouse_released_right());
+        assert!(!right_release.mouse_released_left());
+        assert!(!right_release.mouse_pressed_right());
+    }
+
+    #[test]
+    fn test_default_vulkan_spirv_shaders_valid() {
+        let shader = Shader::default_vulkan().expect("default SPIR-V shader failed to load");
+        assert_eq!(shader.vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.fragment_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.shadow_vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.skybox_vertex_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(shader.skybox_fragment_spv.first().copied(), Some(0x0723_0203));
+    }
+
+    #[test]
+    fn test_skybox_cube_geometry_valid() {
+        let (verts, indices) = crate::renderer::skybox_cube_geometry();
+        assert_eq!(verts.len(), 8);
+        assert_eq!(indices.len(), 36);
+        assert!(indices.iter().all(|&i| (i as usize) < verts.len()));
+        assert!(verts
+            .iter()
+            .all(|v| v.iter().all(|&c| (c - 1.0).abs() < 1e-6 || (c + 1.0).abs() < 1e-6)));
+    }
+
+    fn load_obj_if_present_with<'a, F>(path: &'a Path, loader: F) -> Option<Scene>
+    where
+        F: FnOnce(&'a Path) -> Result<Scene, SceneError>,
+    {
+        if !path.is_file() {
+            return None;
+        }
+        Some(
+            loader(path)
+                .unwrap_or_else(|e| panic!("Unable to load {}: {:?}", path.display(), e)),
+        )
+    }
+
+    fn load_obj_if_present(path: &Path) -> Option<Scene> {
+        load_obj_if_present_with(path, Scene::from_obj_file)
+    }
+
+    #[test]
+    fn test_load_sdlgl3_wavefront_beach_scene() {
+        // models/scene.obj is gitignored and absent in fresh CI checkouts.
+        let beach_obj = Path::new("models/scene.obj");
+        let Some(scene) = load_obj_if_present(beach_obj) else {
+            eprintln!(
+                "skipping {} assertions: gitignored asset is absent",
+                beach_obj.display()
+            );
+            return;
+        };
+
+        assert_eq!(scene.meshes.len(), 28);
+        assert!(scene.images.len() >= 10);
+        assert!(scene.meshes.iter().all(|m| !m.indices.is_empty()));
+        assert!(scene
+            .materials
+            .iter()
+            .any(|m| m.diffuse_texname == "water/top.jpg"));
+        assert!(scene
+            .materials
+            .iter()
+            .any(|m| m.diffuse_texname == "cloth_ball/Striped_cotton_01_diffuse_xtm.png"));
+    }
+
+    #[test]
+    fn test_load_obj_if_present_missing_and_tracked_fixture() {
+        let missing = Path::new("models/__nonexistent_ci_scene__.obj");
+        assert!(load_obj_if_present(missing).is_none());
+        assert!(load_obj_if_present_with(missing, |_| {
+            unreachable!("loader must not run when OBJ file is absent")
+        })
+        .is_none());
+
+        let tracked_obj = Path::new("ffi/Lua/models/test.obj");
+        assert!(
+            tracked_obj.is_file(),
+            "expected tracked OBJ fixture at {}",
+            tracked_obj.display()
+        );
+        let scene = load_obj_if_present_with(tracked_obj, load_obj_scene)
+            .expect("tracked OBJ fixture should load via load_obj_if_present_with");
+        assert_eq!(scene.meshes.len(), 4);
+        assert!(scene.meshes.iter().all(|m| !m.indices.is_empty()));
+        assert!(scene.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(scene.meshes.iter().any(|m| m.name == "Plane"));
+        assert!(scene.materials.iter().any(|m| m.name == "Material.001"));
+    }
+
+    #[test]
+    fn test_ffi_null_and_invalid_keycode_safety() {
+        use std::ffi::CString;
+
+        assert!(!crate::input::display_closed(std::ptr::null()));
+        assert!(crate::input::events_empty(std::ptr::null()));
+        crate::input::print_events(std::ptr::null());
+        assert!(!crate::input::key_pressed(std::ptr::null(), 0));
+        assert!(!crate::input::key_released(std::ptr::null(), -1));
+        assert!(!crate::input::mouse_pressed_left(std::ptr::null()));
+        assert!(!crate::input::mouse_pressed_right(std::ptr::null()));
+        assert!(!crate::input::mouse_released_left(std::ptr::null()));
+        assert!(!crate::input::mouse_released_right(std::ptr::null()));
+        assert!(crate::input::console_is_closed(std::ptr::null()));
+        assert!(crate::input::read_console_buffer(std::ptr::null()).is_null());
+
+        crate::window_hide(std::ptr::null());
+        crate::window_show(std::ptr::null());
+        assert!(!crate::shader::shader_source_is_valid(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null()
+        ));
+
+        assert!(crate::input::KeyCode::from_raw(-1).is_none());
+        assert!(crate::input::KeyCode::from_raw(149).is_none());
+        assert_eq!(
+            crate::input::KeyCode::from_raw(crate::input::KeyCode::YEN as i32),
+            Some(crate::input::KeyCode::YEN)
+        );
+
+        let raw = CString::new("hello").unwrap().into_raw();
+        crate::input::free_console_buffer(raw);
+        crate::input::free_console_buffer(std::ptr::null_mut());
+
+        crate::renderer::renderer_set_skybox_enabled(std::ptr::null(), true);
+        assert!(!crate::renderer::renderer_is_skybox_enabled(
+            std::ptr::null()
+        ));
+        crate::renderer::free_renderer(std::ptr::null_mut());
+        crate::camera::free_camera(std::ptr::null_mut());
+        crate::free_display(std::ptr::null_mut());
+        crate::shader::free_shader(std::ptr::null_mut());
+        crate::input::free_events(std::ptr::null_mut());
+        crate::input::free_mouse(std::ptr::null_mut());
+        crate::input::wait_console_quit(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn test_ffi_camera_look_at_and_set_aspect() {
+        let cam_box = crate::camera::camera_look_at(1280.0, 720.0, 7.2, 4.6, 11.2, 1.0, 1.2, 1.4);
+        let expected_dir = (Vec3::new(1.0, 1.2, 1.4) - Vec3::new(7.2, 4.6, 11.2)).normalize();
+        assert!(cam_box.direction.is_finite());
+        assert!((cam_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
+        assert!(cam_box.direction.dot(expected_dir) > 0.999);
+        let aspect_16_9 = cam_box.projection_matrix[1][1] / cam_box.projection_matrix[0][0];
+        assert!((aspect_16_9 - (16.0 / 9.0)).abs() < 1e-4);
+
+        let raw_cam = Box::into_raw(cam_box);
+        let resized_box = crate::camera::camera_set_aspect(raw_cam, 800.0, 600.0);
+        let aspect_4_3 = resized_box.projection_matrix[1][1] / resized_box.projection_matrix[0][0];
+        assert!((aspect_4_3 - (4.0 / 3.0)).abs() < 1e-4);
+        assert!((resized_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
+        assert!(resized_box.direction.dot(expected_dir) > 0.999);
+
+        let fallback_box = crate::camera::camera_set_aspect(Box::into_raw(resized_box), 0.0, -10.0);
+        let aspect_fallback =
+            fallback_box.projection_matrix[1][1] / fallback_box.projection_matrix[0][0];
+        assert!((aspect_fallback - (16.0 / 9.0)).abs() < 1e-4);
+        crate::camera::free_camera(Box::into_raw(fallback_box));
+    }
+
+    #[test]
+    fn test_ffi_obj2bin_and_obj2compressed_headless() {
+        use std::ffi::CString;
+        use std::fs;
+        use std::path::PathBuf;
+
+        struct TempGuard(PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let tracked_obj = Path::new("ffi/Lua/models/test.obj");
+        assert!(
+            tracked_obj.is_file(),
+            "expected tracked OBJ fixture at {}",
+            tracked_obj.display()
+        );
+
+        let pid = std::process::id();
+        let bin_guard = TempGuard(std::env::temp_dir().join(format!("quick3d_ffi_obj2bin_{}.bin", pid)));
+        let gz_guard = TempGuard(
+            std::env::temp_dir().join(format!("quick3d_ffi_obj2compressed_{}.bin.gz", pid)),
+        );
+
+        let obj_cstr = CString::new(tracked_obj.to_str().unwrap()).unwrap();
+        let bin_cstr = CString::new(bin_guard.0.to_str().unwrap()).unwrap();
+        let gz_cstr = CString::new(gz_guard.0.to_str().unwrap()).unwrap();
+
+        crate::obj2bin(obj_cstr.as_ptr(), bin_cstr.as_ptr());
+        crate::obj2compressed(obj_cstr.as_ptr(), gz_cstr.as_ptr());
+
+        assert!(bin_guard.0.is_file());
+        assert!(gz_guard.0.is_file());
+
+        let decoded_bin = Scene::from_binary_file(bin_guard.0.to_string_lossy().into_owned())
+            .expect("from_binary_file should decode obj2bin output");
+        let decoded_gz =
+            Scene::from_compressed_binary_file(gz_guard.0.to_string_lossy().into_owned())
+                .expect("from_compressed_binary_file should decode obj2compressed output");
+
+        assert_eq!(decoded_bin, decoded_gz);
+        assert_eq!(decoded_bin.meshes.len(), 4);
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Torus"));
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Suzanne"));
+        assert!(decoded_bin.meshes.iter().any(|m| m.name == "Plane"));
+        assert!(decoded_bin.materials.iter().any(|m| m.name == "Material.001"));
+        assert!(decoded_bin
+            .meshes
+            .iter()
+            .all(|m| !m.vertices.is_empty() && m.vertices.len() % 3 == 0 && m.indices.is_empty()));
+    }
+
+    #[test]
+    #[should_panic(expected = "file pointer must not be null")]
+    fn test_cstr_to_string_null_panics() {
+        let _ = crate::cstr_to_string(std::ptr::null(), "file");
+    }
+
+    #[test]
+    fn test_quick3d_header_matches_genbind() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/quick3d.h")).replace("\r\n", "\n");
+        let checked_in = include_str!("../quick3d.h").replace("\r\n", "\n");
+        assert_eq!(
+            checked_in, generated,
+            "quick3d.h is out of sync with genbind output in OUT_DIR/quick3d.h; regenerate and copy it to quick3d.h"
+        );
+    }
 }
