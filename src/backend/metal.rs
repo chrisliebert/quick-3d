@@ -496,6 +496,7 @@ impl MetalSurface {
                 // Rebind the pipeline onto the externally-provided device so
                 // buffers/queues share the host's GPU.
                 self.pipeline = MetalCommandPipeline::from_device(device.clone())?;
+                self.pipeline.drawable_extent = self.extent;
                 self.device = Some(device);
             }
         }
@@ -540,6 +541,7 @@ impl MetalSurface {
         // set against the real device so render_frame can build its render
         // pipeline (B-052). Idempotent: existing libraries are replaced by name.
         self.pipeline = MetalCommandPipeline::from_device(device)?;
+        self.pipeline.drawable_extent = self.extent;
         self.pipeline.compile_all_msl_libraries()?;
         Ok(())
     }
@@ -613,6 +615,7 @@ impl MetalSurface {
     pub fn set_surface_extent(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.extent = (width, height);
+            self.pipeline.drawable_extent = (width, height);
             if let Some(layer) = &self.layer {
                 layer.set_drawable_size(width, height);
             }
@@ -634,8 +637,9 @@ impl RendererBackend for MetalSurface {
             return Ok(false);
         }
         self.extent = (width, height);
-        // Keep the CAMetalLayer drawable in sync; B-035 recreates depth/MSAA
-        // attachments here once the render pipeline exists.
+        // Keep the CAMetalLayer drawable in sync; the pipeline's depth
+        // attachment is recreated lazily on the next frame (B-057).
+        self.pipeline.drawable_extent = (width, height);
         if let Some(layer) = &self.layer {
             layer.set_drawable_size(width, height);
         }
@@ -1521,6 +1525,11 @@ pub struct MetalCommandPipeline {
     lit_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     /// Cached depth-stencil state bound alongside the lit PSO.
     frame_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// Cached depth attachment texture, recreated when the drawable extent
+    /// changes (B-057: without a depth attachment the depth test is a no-op).
+    depth_attachment: Option<(u32, u32, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    /// Current drawable extent in physical pixels (drives depth attachment).
+    drawable_extent: (u32, u32),
     frame_index: u64,
     depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Compiled MSL libraries keyed by name (B-036).
@@ -1560,6 +1569,8 @@ impl MetalCommandPipeline {
             mesh_uniform_blocks: HashMap::new(),
             lit_pipeline_states: HashMap::new(),
             frame_depth_stencil: None,
+            depth_attachment: None,
+            drawable_extent: (0, 0),
             frame_index: 0,
             depth_stencil: None,
             libraries: HashMap::new(),
@@ -1626,6 +1637,11 @@ impl MetalCommandPipeline {
 
     /// Upload (or replace) a mesh slot's vertex + index buffers. Returns the
     /// triangle count (`indices.len() / 3`) stored in the slot table.
+    ///
+    /// Non-indexed meshes (`indices.is_empty()`, e.g. the legacy `test.bin.gz`
+    /// scene) get an synthesized sequential index buffer `0..verts` so the
+    /// indexed draw path can render them — mirroring the Vulkan path, which
+    /// also auto-generates indices for non-indexed meshes.
     pub fn upsert_mesh(
         &mut self,
         slot_idx: usize,
@@ -1633,7 +1649,14 @@ impl MetalCommandPipeline {
         indices: &[u32],
     ) -> Result<u32, RendererError> {
         let vertex_bytes = vertices.len() * std::mem::size_of::<crate::common::Vertex8f32>();
-        let index_bytes = indices.len() * std::mem::size_of::<u32>();
+        // Effective index list: synthesize a sequential 0..n for non-indexed meshes.
+        let owned_indices: Vec<u32> = if indices.is_empty() && !vertices.is_empty() {
+            (0..vertices.len() as u32).collect()
+        } else {
+            Vec::new()
+        };
+        let effective_indices: &[u32] = if indices.is_empty() { &owned_indices } else { indices };
+        let index_bytes = effective_indices.len() * std::mem::size_of::<u32>();
         // Vertex/index buffers: CPU-written before first GPU use -> shared storage.
         let vbuf = self.create_shared_buffer(vertex_bytes.max(1))?;
         let ibuf = self.create_shared_buffer(index_bytes.max(1))?;
@@ -1646,9 +1669,9 @@ impl MetalCommandPipeline {
                     vertex_bytes,
                 );
             }
-            if !indices.is_empty() {
+            if !effective_indices.is_empty() {
                 std::ptr::copy_nonoverlapping(
-                    indices.as_ptr() as *const u8,
+                    effective_indices.as_ptr() as *const u8,
                     ibuf.contents().as_ptr().cast::<u8>(),
                     index_bytes,
                 );
@@ -1660,7 +1683,7 @@ impl MetalCommandPipeline {
             MetalMeshBuffers {
                 vertex_buffer: vbuf,
                 index_buffer: ibuf,
-                index_count: indices.len(),
+                index_count: effective_indices.len(),
             },
         );
         self.meshes.insert(
@@ -1668,11 +1691,11 @@ impl MetalCommandPipeline {
             MetalMeshSlot {
                 vertex_bytes,
                 index_bytes,
-                index_count: indices.len(),
+                index_count: effective_indices.len(),
                 instance_count: 1,
             },
         );
-        Ok((indices.len() / 3) as u32)
+        Ok((effective_indices.len() / 3) as u32)
     }
 
     /// Drop a mesh slot (buffers released with the last Rust references).
@@ -1872,7 +1895,7 @@ impl MetalCommandPipeline {
         // byte length; the draw block buffers are the sizes staged above.
         unsafe {
             encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-            encoder.setCullMode(objc2_metal::MTLCullMode::Back);
+            encoder.setCullMode(objc2_metal::MTLCullMode::None);
             encoder.setDepthStencilState(Some(&depth_state));
             encoder.setRenderPipelineState(&pipeline_state);
             // Shared FrameUniforms for both stages (MSL buffer(3)): bind via a
@@ -1933,8 +1956,13 @@ impl MetalCommandPipeline {
 
     /// Build a color render pass descriptor targeting a CAMetalDrawable's
     /// texture (B-052 on-screen path), clearing to the sky-blue base.
+    ///
+    /// B-057: also attaches a Depth32Float depth texture (recreated when the
+    /// drawable extent changes) so the depth test/write actually occlude —
+    /// without a depth attachment, overlapping meshes render in arbitrary
+    /// order (the on-screen smear/z-fighting bug).
     fn build_drawable_render_pass_descriptor(
-        &self,
+        &mut self,
         drawable: &MetalDrawable,
     ) -> Result<Retained<MTLRenderPassDescriptor>, RendererError> {
         let texture = drawable.texture();
@@ -1955,7 +1983,53 @@ impl MetalCommandPipeline {
                 .colorAttachments()
                 .setObject_atIndexedSubscript(Some(&color), 0);
         }
+        // Depth attachment (B-057).
+        let depth_texture = self.ensure_depth_attachment()?;
+        let depth = descriptor.depthAttachment();
+        depth.setTexture(Some(&depth_texture));
+        depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+        depth.setStoreAction(objc2_metal::MTLStoreAction::DontCare);
+        depth.setClearDepth(1.0);
         Ok(descriptor)
+    }
+
+    /// Lazily (re)create the Depth32Float depth attachment for the current
+    /// drawable extent. Cached per (width, height); resized on demand.
+    fn ensure_depth_attachment(
+        &mut self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
+        use objc2_metal::MTLTextureDescriptor;
+        let (width, height) = self.drawable_extent;
+        if width == 0 || height == 0 {
+            return Err(RendererError::VulkanError(
+                "cannot create depth attachment: drawable extent is zero".to_string(),
+            ));
+        }
+        let cached = self.depth_attachment.as_ref();
+        if let Some((w, h, tex)) = cached {
+            if *w == width && *h == height {
+                return Ok(tex.clone());
+            }
+        }
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                objc2_metal::MTLPixelFormat::Depth32Float,
+                width as NSUInteger,
+                height as NSUInteger,
+                false,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let texture = self
+            .device
+            .inner()
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                RendererError::VulkanError("depth attachment texture allocation failed".to_string())
+            })?;
+        self.depth_attachment = Some((width, height, texture.clone()));
+        Ok(texture)
     }
 
     /// Encode + commit one empty command buffer and block until completion.
