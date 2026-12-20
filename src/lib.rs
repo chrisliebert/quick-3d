@@ -9,6 +9,8 @@ pub mod camera;
 pub mod common;
 pub mod dbloader;
 pub mod display;
+#[cfg(feature = "gamepad")]
+pub mod gamepad;
 pub mod input;
 pub mod objloader;
 pub mod renderer;

@@ -40,6 +40,9 @@ default = []
 # obj2sqlite/scenebuilder uses stdc++ and sqlite
 sqlite = ["rusqlite"]
 
+# Optional libgamepad C FFI bindings (see dependencies/libgamepad)
+gamepad = []
+
 [lib]
 name = "quick3d"
 path = "src/lib.rs"

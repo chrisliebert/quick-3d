@@ -1,0 +1,3 @@
+[submodule "dependencies/libgamepad"]
+	path = dependencies/libgamepad
+	url = https://github.com/mtwilliams/libgamepad.git
