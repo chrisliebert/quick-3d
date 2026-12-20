@@ -13,11 +13,31 @@ pub const LIT_PIPELINE_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+// Mirrors renderer.rs `FrameUniforms` (projection, view, lightSpaceMatrix,
+// lightPos, cameraPos) plus the Metal-specific camera-space clip conversion
+// matrix. The Vulkan path bakes its Y-flip/Z-remap clip matrix inline in the
+// vertex shader; here the same matrix is `cameraSpaceMatrix`.
+//
+// MSL matrices are column-major, matching `Mat4::to_cols_array_2d` CPU layout.
+struct Vertex8f32 {
+    float3 position;
+    float3 normal;
+    float2 texcoord;
+};
+
 struct FrameUniforms {
     float4x4 projection;
     float4x4 view;
     float4x4 lightSpaceMatrix;
     float4 lightPos;
+    float4 cameraPos;
+    float4x4 cameraSpaceMatrix;
+};
+
+struct DrawBlock {
+    float4x4 model;       // buffer(4)
+    float4x4 normalCols;  // buffer(5)
+    float4 diffuse;        // buffer(6)
 };
 
 struct VertexOut {
@@ -27,29 +47,45 @@ struct VertexOut {
 };
 
 vertex VertexOut quick3d_lit_vertex(
-    device const float3* positions [[buffer(0)]],
-    device const float3* normals [[buffer(1)]],
-    device const float2* uvs [[buffer(2)]],
+    // Interleaved `Vertex8f32` vertex buffer (pos | normal | uv, stride 32),
+    // indexed by the mesh's index buffer; the per-instance model matrix buffer
+    // (buffer 1, bound only for instanced draws); then the shared
+    // FrameUniforms (buffer 3) and the per-draw block (buffers 4-6).
+    device const Vertex8f32* vertices [[buffer(0)]],
+    device const float4x4* instance_models [[buffer(1)]],
     constant FrameUniforms& uniforms [[buffer(3)]],
-    uint vid [[vertex_id]])
+    constant DrawBlock& draw [[buffer(4)]],
+    uint vid [[vertex_id]],
+    uint instance_id [[instance_id]])
 {
     VertexOut out;
-    float4 world = float4(positions[vid], 1.0);
-    out.position = uniforms.projection * uniforms.view * world;
-    out.worldNormal = normals[vid];
-    out.uv = uvs[vid];
+    // Mirrors the Vulkan path: worldMat = push-constant model * instance model.
+    // Buffer 1 is only bound for instanced draws, where instance_id < instanceCount.
+    float4x4 model = draw.model;
+    float4 world = model * float4(vertices[vid].position, 1.0);
+    if (instance_id > 0u) {
+        world = instance_models[instance_id - 1u] * world;
+    }
+    float4 viewPos = uniforms.view * world;
+    // OpenGL-style camera space -> Metal clip space: flip Y, map z [-1,1] -> [0,1]
+    // (camera-space w = -z_cam > 0 for visible geometry). Same matrix as the
+    // GLSL clip in shaders/vulkan.vert.
+    out.position = uniforms.cameraSpaceMatrix * uniforms.projection * viewPos;
+    out.worldNormal = (draw.normalCols * float4(vertices[vid].normal, 0.0)).xyz;
+    out.uv = float2(vertices[vid].texcoord.x, 1.0 - vertices[vid].texcoord.y);
     return out;
 }
 
 fragment float4 quick3d_lit_fragment(
     VertexOut in [[stage_in]],
-    constant FrameUniforms& uniforms [[buffer(3)]])
+    constant FrameUniforms& uniforms [[buffer(3)]],
+    constant DrawBlock& draw [[buffer(4)]])
 {
-    // Simple lit shading placeholder; the full PBR pass lands with B-037.
+    // Simple lit shading placeholder; the full PBR pass lands with B-053.
     float3 n = normalize(in.worldNormal);
-    float3 l = normalize(-uniforms.lightPos.xyz);
+    float3 l = normalize(uniforms.lightPos.xyz);
     float ndl = max(dot(n, l), 0.0);
-    return float4(float3(0.2 + 0.8 * ndl), 1.0);
+    return float4(draw.diffuse.rgb * (0.2 + 0.8 * ndl), draw.diffuse.a);
 }
 "#;
 

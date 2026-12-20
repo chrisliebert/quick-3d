@@ -232,6 +232,17 @@ struct PushConstants {
 
 #[inline]
 fn compute_normal_matrix_cols(model: Mat4) -> [[f32; 4]; 3] {
+    compute_normal_matrix_cols_pub(model)
+}
+
+/// Public alias of [`compute_normal_matrix_cols`] for the Metal backend, which
+/// mirrors the Vulkan per-mesh normal-matrix computation.
+#[inline]
+pub fn compute_normal_matrix_cols_public(model: Mat4) -> [[f32; 4]; 3] {
+    compute_normal_matrix_cols_pub(model)
+}
+
+fn compute_normal_matrix_cols_pub(model: Mat4) -> [[f32; 4]; 3] {
     let m3 = Mat3::from_mat4(model);
     let det = m3.determinant();
     let nm = if det.abs() > 1e-8 {
@@ -420,14 +431,14 @@ fn validate_mesh_indices(mesh: &Mesh) -> Result<(), RendererError> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MeshRenderInfo {
-    first_index: u32,
-    index_count: u32,
-    texture_index: usize,
-    material_index: Option<usize>,
-    alpha_mode: AlphaMode,
-    material_diffuse: [f32; 4],
-    alive: bool,
-    has_custom_buffers: bool,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub texture_index: usize,
+    pub material_index: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub material_diffuse: [f32; 4],
+    pub alive: bool,
+    pub has_custom_buffers: bool,
 }
 
 struct VulkanMaterial {
@@ -453,7 +464,23 @@ struct VulkanCubemap {
     descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[doc(hidden)]
+impl Default for RenderStats {
+    fn default() -> Self {
+        Self {
+            visible_objects: 0,
+            total_objects: 0,
+            culled_objects: 0,
+            draw_calls: 0,
+            visible_triangles: 0,
+            cpu_frame_ms: 0.0,
+            shadow_pass_rendered: false,
+            msaa_samples: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RenderStats {
     pub visible_objects: usize,
     pub total_objects: usize,
@@ -2994,7 +3021,7 @@ impl Renderer {
         #[cfg(target_os = "macos")]
         let mut vulkan = {
             let _ = &shader;
-            use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+            use raw_window_handle::HasWindowHandle;
             let raw_window = display
                 .window()
                 .window_handle()

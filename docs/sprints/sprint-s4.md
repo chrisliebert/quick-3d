@@ -6,11 +6,11 @@
 | Dates | 2026-12-19..2027-01-02 |
 | Capacity | 5 concurrent lanes |
 | Status | completed |
-| Updated | 2026-12-20T03:59Z |
+| Updated | 2026-12-20T05:36Z |
 
 ## Progress
 
-- **Items:** 17 total — 17 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
+- **Items:** 18 total — 18 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
 
 ## Committed items
 
@@ -26,6 +26,7 @@
 | B-047 | P1 | tests | done | tests-worker @ 2026-12-20T02:24Z | - | tests: un-ignore and correct metal_parity.rs expectations after B-046 scene-graph fix |
 | B-048 | P1 | docs | done | copilot-session @ 2026-12-20T03:53Z | - | Document how to obtain the gitignored beach demo data (models/scene.obj, scene.mtl, textures/) for fresh clones: sdlgl3-wavefront repo no longer ships the assets, so README must point at the CGTrader purchase/original source instead of ../sdlgl3-wavefront |
 | B-050 | P1 | docs | done | copilot-session @ 2026-12-20T03:59Z | - | README beach-data retrieval docs done and verified; B-048 should be closed done (was accidentally released back to open) |
+| B-054 | P1 | docs | done | coordinator @ 2026-12-20T05:36Z | - | Document in README that the gitignored beach demo data may be re-acquired by asking a coding agent to download the CGTrader model and export/place the OBJ/MTL+textures (this is how the assets were originally obtained on 2026-12-10); record where it came from each time |
 | B-039 | P2 | core | done | core-worker @ 2026-12-20T01:50Z | - | PBR lighting: metallic-roughness shading model, IBL/roughness approximation for the main lit pass |
 | B-040 | P2 | build | done | build-worker @ 2026-12-20T01:21Z | - | WASM export: web rendering backend target and example page so quick-3d builds to wasm32 |
 | B-043 | P2 | core | done | core-worker @ 2026-12-20T02:00Z | - | WASM export lib support: gate src/** Vulkan backends (ash, ash-window, winit display) behind native-only cfg so cargo check --lib --target wasm32-unknown-unknown succeeds; add optional wasm-bindgen deps and cdylib crate-type for wasm target |
@@ -38,7 +39,7 @@
 
 - **build** (2 items: 2 done, 0 claimed, 0 open / 0 ready) — scope: `.github/**`, `wercker.yml`
 - **core** (10 items: 10 done, 0 claimed, 0 open / 0 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
-- **docs** (3 items: 3 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
+- **docs** (4 items: 4 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
 - **tests** (2 items: 2 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`
 
 ## Concurrent Wave Plan

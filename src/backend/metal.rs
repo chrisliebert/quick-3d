@@ -53,9 +53,230 @@ pub unsafe fn retain_metal_device(ptr: *mut std::ffi::c_void) -> Option<Retained
     Some(RetainedMetalDevice(proto))
 }
 
+/// Per-draw CPU-side block bound at MSL buffer indices 4-6 for each draw:
+/// `model` (buffer 4), `normalCols` (buffer 5), `materialDiffuse` (buffer 6).
+/// The three fields are laid out contiguously so the MSL `DrawBlock` struct
+/// maps 1:1 (offsets 0 / 64 / 128 bytes).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct MetalDrawBlock {
+    model: [[f32; 4]; 4],
+    normal_cols: [[f32; 4]; 4],
+    material_diffuse: [f32; 4],
+}
+
+#[cfg(target_os = "macos")]
+impl MetalDrawBlock {
+    /// Byte offset of the `normalCols` field within the block (buffer 5).
+    const NORMAL_COLS_OFFSET: usize = std::mem::size_of::<[[f32; 4]; 4]>();
+    /// Byte offset of the `material_diffuse` field within the block (buffer 6).
+    const DIFFUSE_OFFSET: usize = 2 * std::mem::size_of::<[[f32; 4]; 4]>();
+
+    #[must_use]
+    fn from_parts(model: glam::Mat4, normal_cols: &[[f32; 4]; 3], diffuse: [f32; 4]) -> Self {
+        let (model4, normal4) = build_metal_draw_matrices(model, normal_cols);
+        Self {
+            model: model4.to_cols_array_2d(),
+            normal_cols: normal4,
+            material_diffuse: diffuse,
+        }
+    }
+}
+
+/// Pure draw-list planner mirroring `VulkanState::render_frame`'s visible-mesh
+/// loop: drop explicitly dead/empty meshes, draw opaque first, then
+/// `AlphaMode::Blend` meshes back-to-front (farthest first). Meshes without a
+/// `MeshRenderInfo` entry (the macOS `Renderer` path keeps `mesh_infos`
+/// empty) are treated as alive/opaque; their index counts are resolved by the
+/// caller from the pipeline's mesh slots. Returns (opaque, blended) mesh
+/// indices in draw order.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn plan_metal_draw_list(
+    visible_meshes: &[usize],
+    mesh_infos: &[MeshRenderInfo],
+    alpha_modes: &[crate::common::AlphaMode],
+    mesh_centers: &[glam::Vec3],
+    camera_pos: glam::Vec3,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut opaque = Vec::new();
+    let mut blended: Vec<(f32, usize)> = Vec::new();
+    for &mesh_idx in visible_meshes {
+        match mesh_infos.get(mesh_idx) {
+            Some(info) if !info.alive || info.index_count == 0 => continue,
+            Some(info) => {
+                // The `alpha_modes` side table mirrors the scene meshes; prefer
+                // its entry when present (defensive: info.alpha_mode agrees).
+                let blend = alpha_modes
+                    .get(mesh_idx)
+                    .map(|m| *m == crate::common::AlphaMode::Blend)
+                    .unwrap_or(false)
+                    || info.alpha_mode == crate::common::AlphaMode::Blend;
+                if blend {
+                    let dist_sq = mesh_centers
+                        .get(mesh_idx)
+                        .map(|c| c.distance_squared(camera_pos))
+                        .unwrap_or(0.0);
+                    blended.push((dist_sq, mesh_idx));
+                } else {
+                    opaque.push(mesh_idx);
+                }
+            }
+            // No info entry (macOS Renderer path): treat as alive opaque.
+            None => opaque.push(mesh_idx),
+        }
+    }
+    blended.sort_by(|a, b| b.0.total_cmp(&a.0));
+    (opaque, blended.into_iter().map(|(_, idx)| idx).collect())
+}
+
+/// One frame draw entry: the mesh slot to draw plus its CPU-side draw-block
+/// contents (model matrix, normal columns, material diffuse). `instance_count`
+/// is 0 when the mesh has no instance buffer (identity model transform).
+#[cfg(target_os = "macos")]
+#[derive(Copy, Clone, Debug)]
+pub struct MetalFrameDraw {
+    slot_idx: usize,
+    index_count: usize,
+    instance_count: usize,
+    model: glam::Mat4,
+    normal_cols: [[f32; 4]; 3],
+    diffuse: [f32; 4],
+}
+
+#[cfg(target_os = "macos")]
+impl MetalFrameDraw {
+    #[must_use]
+    fn new(
+        slot_idx: usize,
+        index_count: usize,
+        instance_count: usize,
+        model: glam::Mat4,
+        normal_cols: [[f32; 4]; 3],
+        diffuse: [f32; 4],
+    ) -> Self {
+        Self {
+            slot_idx,
+            index_count,
+            instance_count,
+            model,
+            normal_cols,
+            diffuse,
+        }
+    }
+}
+
 /// Opaque owner for a raw `id<MTLDevice>` adopted from a caller pointer.
 #[derive(Clone)]
 pub struct RetainedMetalDevice(objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>);
+
+// ---------------------------------------------------------------------------
+// B-052: pure (headlessly testable) uniform-payload construction helpers.
+// These contain no Obj-C runtime references, so their layouts are verified by
+// unit tests on every platform.
+// ---------------------------------------------------------------------------
+
+/// CPU-side mirror of the MSL `FrameUniforms` struct in `metal_shaders.rs`
+/// (`quick3d_lit`). Layout mirrors renderer.rs `FrameUniforms` (first five
+/// fields) plus the Metal-specific camera-space clip conversion matrix.
+///
+/// Column-major `[[f32; 4]; 4]` arrays match `bytemuck::Pod`/Metal semantics:
+/// a `[[f32; 4]; 4]` is row-indexed (`m[col][row]`), i.e. `from_cols_array_2d`
+/// layout, identical to `glam::Mat4`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct MetalFrameUniforms {
+    projection: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    light_space_matrix: [[f32; 4]; 4],
+    light_pos: [f32; 4],
+    camera_pos: [f32; 4],
+    /// Metal clip-space conversion (Y-flip + [-1,1]→[0,1] z remap) applied to
+    /// the camera-space position. Mirrors the Vulkan vertex shader's flip.
+    camera_space_matrix: [[f32; 4]; 4],
+}
+
+/// The camera-space -> Metal clip-space conversion matrix (Y-flip + z remap),
+/// identical to the inline GLSL `clip` matrix in `shaders/vulkan.vert`.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn metal_camera_space_matrix() -> [[f32; 4]; 4] {
+    // Column-major: column j is the image of basis vector j.
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.5, 1.0],
+    ]
+}
+
+/// Build the shared `FrameUniforms` payload for a frame. Mirrors the Vulkan
+/// frame path's uniform construction (projection, view, light-space matrix,
+/// light position, camera position) plus the Metal camera-space matrix.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn build_metal_frame_uniforms(
+    projection: &[[f32; 4]; 4],
+    view: &[[f32; 4]; 4],
+    light_space_matrix: &[[f32; 4]; 4],
+    light_pos: glam::Vec3,
+    camera_pos: [f32; 4],
+) -> MetalFrameUniforms {
+    MetalFrameUniforms {
+        projection: *projection,
+        view: *view,
+        light_space_matrix: *light_space_matrix,
+        light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
+        camera_pos,
+        camera_space_matrix: metal_camera_space_matrix(),
+    }
+}
+
+/// Build the per-draw model/normal-column matrix pair for a mesh's world
+/// transform. `normal_cols` is the renderer's `[[f32; 4]; 3]` normal matrix
+/// (inverse-transpose of the model's 3x3), widened to a column-major 4x4 for
+/// the MSL `normalCols * float4(normal, 0.0)` multiply.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn build_metal_draw_matrices(
+    model: glam::Mat4,
+    normal_cols: &[[f32; 4]; 3],
+) -> (glam::Mat4, [[f32; 4]; 4]) {
+    let mut normal4 = [[0.0_f32; 4]; 4];
+    for col in 0..3 {
+        for row in 0..4 {
+            normal4[col][row] = normal_cols[col][row];
+        }
+    }
+    normal4[3][3] = 1.0;
+    (model, normal4)
+}
+
+/// One mesh slot's GPU-side vertex + index buffers (kept for the B-052 frame
+/// encoder's indexed draws).
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct MetalMeshBuffers {
+    vertex_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    index_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    index_count: usize,
+}
+
+/// Extract the camera world position from a column-major view matrix
+/// (inverse-translated origin), mirroring renderer.rs's `extract_camera_world_pos`.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn metal_extract_camera_world_pos(view: &[[f32; 4]; 4]) -> [f32; 4] {
+    let m = glam::Mat4::from_cols_array_2d(view);
+    if m.determinant().abs() > 1e-12 {
+        let p = m.inverse().w_axis;
+        [p.x, p.y, p.z, 1.0]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
 
 impl RetainedMetalDevice {
     /// Raw `id<MTLDevice>` pointer (valid while this wrapper lives).
@@ -92,7 +313,31 @@ pub unsafe fn retain_metal_layer(ptr: *mut std::ffi::c_void) -> Option<RetainedL
 /// Opaque owner for a `CAMetalLayer` created for a quick3d surface.
 pub struct RetainedLayer(objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>);
 
+/// Typed `CAMetalDrawable` returned by `CAMetalLayer::nextDrawable`.
+type MetalDrawable = objc2::rc::Retained<
+    objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+>;
+
+/// Per-frame CPU-side drawable render target (color/depth textures + pass
+/// descriptor). Created lazily on first presentation and rebuilt on resize.
+#[cfg(target_os = "macos")]
+struct MetalDrawableFrame {
+    width: u32,
+    height: u32,
+    sample_count: u64,
+    color_texture: Retained<ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    depth_texture: Option<Retained<ProtocolObject<dyn objc2_metal::MTLTexture>>>,
+    descriptor: Retained<objc2_metal::MTLRenderPassDescriptor>,
+}
+
 impl RetainedLayer {
+    /// Acquire the layer's next drawable (B-052 on-screen presentation).
+    /// None while the layer has no attached device or the display is occluded.
+    #[must_use]
+    pub fn next_drawable(&self) -> Option<MetalDrawable> {
+        self.0.nextDrawable()
+    }
+
     /// Raw `CAMetalLayer` pointer (valid while this wrapper lives).
     #[must_use]
     pub fn as_ptr(&self) -> *mut std::ffi::c_void {
@@ -147,6 +392,10 @@ pub struct MetalSurface {
     cubemap_dims: Option<(u32, u32)>,
     /// Whether this surface still needs its main-thread window attachment.
     pending_attach: bool,
+    /// Per-mesh last-seen world matrices (B-052 movement detection).
+    last_mesh_matrices: Vec<Mat4>,
+    /// Per-mesh cached normal matrices for the last-seen matrices.
+    last_mesh_normal_cols: Vec<[[f32; 4]; 3]>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
     /// device so buffer/texture resources stay coherent.
@@ -198,6 +447,8 @@ impl MetalSurface {
             layer: None,
             device: None,
             pending_attach: true,
+            last_mesh_matrices: Vec::new(),
+            last_mesh_normal_cols: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
             pipeline: MetalCommandPipeline::new_detached()?,
@@ -282,9 +533,14 @@ impl MetalSurface {
                 "failed to bind MTLDevice to CAMetalLayer".to_string(),
             ));
         }
-        self.device = Some(device);
+        self.device = Some(device.clone());
         self.layer = Some(layer);
         self.pending_attach = false;
+        // The detached pipeline has no device-bound libraries; compile the MSL
+        // set against the real device so render_frame can build its render
+        // pipeline (B-052). Idempotent: existing libraries are replaced by name.
+        self.pipeline = MetalCommandPipeline::from_device(device)?;
+        self.pipeline.compile_all_msl_libraries()?;
         Ok(())
     }
 
@@ -455,14 +711,23 @@ impl RendererBackend for MetalSurface {
         slot_idx: usize,
         _is_new_slot: bool,
         mesh: &Mesh,
-        _transform: Mat4,
-        _normal_cols: [[f32; 4]; 3],
+        transform: Mat4,
+        normal_cols: [[f32; 4]; 3],
     ) -> Result<u32, RendererError> {
-        // B-035: vertex/index buffer creation on the command pipeline.
-        self.pipeline.upsert_mesh(slot_idx, &mesh.vertices, &mesh.indices)
+        // B-052/B-053: vertex/index buffer creation on the command pipeline.
+        let triangles = self
+            .pipeline
+            .upsert_mesh(slot_idx, &mesh.vertices, &mesh.indices)?;
+        // Stage the initial draw block so the first frame has one ready.
+        self.pipeline.set_mesh_draw_block(slot_idx, transform, &normal_cols, [1.0; 4])?;
+        Ok(triangles)
     }
 
-    fn update_mesh_transform(&mut self, _slot_idx: usize, _transform: Mat4, _normal_cols: [[f32; 4]; 3]) {
+    fn update_mesh_transform(&mut self, slot_idx: usize, transform: Mat4, normal_cols: [[f32; 4]; 3]) {
+        // B-053: keep the draw block's model matrix in sync with the mesh
+        // transform; render_frame also refreshes it lazily per frame.
+        self.pipeline.set_mesh_draw_block(slot_idx, transform, &normal_cols, [1.0, 1.0, 1.0, 1.0])
+            .ok();
     }
 
     fn remove_mesh_slot(&mut self, slot_idx: usize) {
@@ -484,21 +749,181 @@ impl RendererBackend for MetalSurface {
         _width: u32,
         _height: u32,
         _shader: &Shader,
-        _camera: &Camera,
-        _scene: &Scene,
-        _scene_graph: &mut SceneGraph,
-        _cull_bvh: &mut CullBvh,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
         mesh_infos: &[MeshRenderInfo],
     ) -> Result<RenderStats, RendererError> {
-        // B-035: the command-queue lifecycle runs headlessly here; drawable
-        // presentation and real draws land with the B-036 shader pipeline and
-        // GUI verification (B-037). Uniform payload is staged for the frame.
-        self.pipeline.set_uniform_bytes(&[]);
-        self.pipeline.submit_empty_frame()?;
+        let cpu_start = std::time::Instant::now();
+
+        // Mirror the Vulkan frame path's per-frame scene sync: detect moved
+        // mesh matrices, refit the BVH, and propagate visibility. The macOS
+        // Renderer path passes an empty `mesh_infos`, so a missing entry is
+        // treated as alive (the mesh exists in the scene graph).
+        let mut meshes_moved = false;
+        for (idx, mesh) in scene.meshes.iter().enumerate() {
+            if mesh_infos.get(idx).map(|m| !m.alive).unwrap_or(false) {
+                continue;
+            }
+            let current = *mesh.matrix.borrow();
+            if self.last_mesh_matrices.get(idx).copied() != Some(current) {
+                if self.last_mesh_matrices.len() <= idx {
+                    self.last_mesh_matrices.resize(scene.meshes.len(), Mat4::ZERO);
+                    self.last_mesh_normal_cols.resize(scene.meshes.len(), [[0.0; 4]; 3]);
+                }
+                self.last_mesh_matrices[idx] = current;
+                self.last_mesh_normal_cols[idx] =
+                    crate::renderer::compute_normal_matrix_cols_public(current);
+                if let Some(sphere) = scene_graph.sync_mesh_matrix(idx, current) {
+                    cull_bvh.update_mesh_bounds(idx, sphere);
+                } else {
+                    cull_bvh.mark_dirty();
+                }
+                meshes_moved = true;
+            }
+        }
+        scene_graph.refresh_dirty_transforms();
+        scene_graph.propagate_visibility();
+        cull_bvh.set_node_visibility(scene_graph);
+        if cull_bvh.is_dirty() {
+            *cull_bvh = CullBvh::build(scene_graph, 16);
+            self.set_scene_bounds(scene_graph.compute_scene_bounds());
+        } else if meshes_moved {
+            self.set_scene_bounds(scene_graph.compute_scene_bounds());
+        }
+        let bounds = if self.cached_bounds.radius > 0.0 {
+            self.cached_bounds
+        } else {
+            BoundingSphere {
+                center: glam::Vec3::ZERO,
+                radius: 1.0,
+            }
+        };
+        self.cached_bounds = bounds;
+
+        // Frame uniforms (mirror VulkanState::render_frame's construction).
+        let light_pos = glam::Vec3::new(30.0, 60.0, 20.0);
+        let light_space_matrix =
+            crate::renderer::fit_directional_shadow_matrix(camera, &bounds, light_pos);
+        let camera_pos = metal_extract_camera_world_pos(&camera.modelview_matrix);
+        let frame_uniforms = build_metal_frame_uniforms(
+            &camera.projection_matrix,
+            &camera.modelview_matrix,
+            &light_space_matrix.to_cols_array_2d(),
+            light_pos,
+            camera_pos,
+        );
+        self.pipeline.set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
+
+        // Frustum-cull the scene graph (same traversal as the Vulkan path).
+        let frustum = frustum_query::frustum::Frustum::from_modelview_and_projection_2d(
+            &camera.modelview_matrix,
+            &camera.projection_matrix,
+        );
+        let mut visible_meshes: Vec<usize> = Vec::new();
+        let mut scratch = crate::scenegraph::CullScratch::default();
+        cull_bvh.collect_visible_into(scene_graph, &frustum, &mut scratch, &mut visible_meshes);
+
+        // Plan the draw order: opaque first, then blended back-to-front.
+        let cam_pos = glam::Vec3::new(camera_pos[0], camera_pos[1], camera_pos[2]);
+        let alpha_modes: Vec<crate::common::AlphaMode> = scene
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(idx, _mesh)| {
+                mesh_infos
+                    .get(idx)
+                    .map(|info| info.alpha_mode)
+                    .unwrap_or(crate::common::AlphaMode::Opaque)
+            })
+            .collect();
+        let mesh_centers: Vec<glam::Vec3> = scene
+            .meshes
+            .iter()
+            .map(|mesh| *mesh.matrix.borrow())
+            .map(|m| m.w_axis.truncate())
+            .collect();
+        let (opaque, blended) = plan_metal_draw_list(
+            &visible_meshes,
+            mesh_infos,
+            &alpha_modes,
+            &mesh_centers,
+            cam_pos,
+        );
+
+        // Ensure runtime-added meshes have GPU buffers even when `mesh_infos`
+        // was never populated for them (the macOS `Renderer::new` path leaves
+        // it empty). Slot indices mirror scene mesh indices.
+        if self.pipeline.mesh_slot_count() < scene.meshes.len() {
+            for (idx, mesh) in scene.meshes.iter().enumerate() {
+                if self.pipeline.mesh_slot(idx).is_none() {
+                    self.pipeline.upsert_mesh(idx, &mesh.vertices, &mesh.indices)?;
+                }
+            }
+        }
+
+        let mut draws: Vec<MetalFrameDraw> = Vec::new();
+        let mut draw_calls = 0usize;
+        let mut visible_triangles = 0usize;
+        for mesh_idx in opaque.into_iter().chain(blended.into_iter()) {
+            let diffuse = mesh_infos
+                .get(mesh_idx)
+                .map(|info| info.material_diffuse)
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let Some(slot) = self.pipeline.mesh_slot(mesh_idx) else {
+                continue;
+            };
+            if slot.index_count == 0 {
+                continue;
+            }
+            let model = scene
+                .meshes
+                .get(mesh_idx)
+                .map(|m| *m.matrix.borrow())
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let normal_cols = self
+                .last_mesh_normal_cols
+                .get(mesh_idx)
+                .copied()
+                .unwrap_or_else(|| {
+                    crate::renderer::compute_normal_matrix_cols_public(model)
+                });
+            draws.push(MetalFrameDraw::new(
+                mesh_idx,
+                slot.index_count,
+                slot.instance_count,
+                model,
+                normal_cols,
+                diffuse,
+            ));
+            draw_calls += 1;
+            visible_triangles += slot.index_count / 3;
+        }
+
+        // On-screen presentation (B-052): acquire the CAMetalLayer drawable,
+        // encode the lit pass, and present. Detached/headless surfaces have no
+        // layer; the uniform + culling work above still runs.
+        self.pipeline.encode_presentable_frame(self.layer.as_ref(), &draws)?;
         self.pipeline.advance_frame();
+
+        // Stats parity with the Vulkan path: `total_objects` counts alive
+        // meshes (all scene meshes when `mesh_infos` is empty on macOS).
+        let total = if mesh_infos.is_empty() {
+            scene.meshes.len()
+        } else {
+            mesh_infos.iter().filter(|m| m.alive).count()
+        };
+        let visible = draws.len();
         Ok(RenderStats {
-            total_objects: mesh_infos.len(),
-            ..Default::default()
+            visible_objects: visible,
+            total_objects: total,
+            culled_objects: total.saturating_sub(visible),
+            draw_calls,
+            visible_triangles,
+            cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
+            shadow_pass_rendered: false,
+            msaa_samples: 1,
         })
     }
 }
@@ -558,6 +983,116 @@ mod tests {
         assert!(unsafe { retain_metal_device(std::ptr::null_mut()) }.is_none());
         assert!(unsafe { retain_metal_layer(std::ptr::null_mut()) }.is_none());
     }
+
+    #[test]
+    fn test_metal_frame_uniform_layout_matches_msl() {
+        // The CPU-side mirror of the MSL `FrameUniforms` struct is 4 matrices
+        // (projection/view/lightSpace/cameraSpace, 256 bytes) + lightPos +
+        // cameraPos (32 bytes) = 288.
+        assert_eq!(std::mem::size_of::<MetalFrameUniforms>(), 4 * 64 + 32);
+        let uniforms = build_metal_frame_uniforms(
+            &glam::Mat4::from_scale(glam::Vec3::splat(2.0)).to_cols_array_2d(),
+            &[[0.0; 4]; 4],
+            &[[0.0; 4]; 4],
+            glam::Vec3::new(1.0, 2.0, 3.0),
+            [4.0, 5.0, 6.0, 1.0],
+        );
+        let bytes = bytemuck::bytes_of(&uniforms);
+        assert_eq!(bytes.len(), 4 * 64 + 32);
+        // light_pos (field 4) starts at byte 192 (after the 3 matrices).
+        let light_bytes: &[u8] = bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 1.0]);
+        assert_eq!(&bytes[192..192 + light_bytes.len()], light_bytes);
+        // camera_space_matrix's Y column must be flipped (-1) and z remap 0.5.
+        assert_eq!(uniforms.camera_space_matrix[1][1], -1.0);
+        assert_eq!(uniforms.camera_space_matrix[2][2], 0.5);
+        assert_eq!(uniforms.camera_space_matrix[3][2], 0.5);
+        assert_eq!(uniforms.camera_space_matrix[3][3], 1.0);
+        // The camera-space matrix is exactly the GLSL clip in vulkan.vert.
+        let expected = metal_camera_space_matrix();
+        assert_eq!(uniforms.camera_space_matrix, expected);
+    }
+
+    #[test]
+    fn test_metal_draw_block_layout_and_normal_widening() {
+        // model (64) + normalCols (64) + diffuse (16) = 144 bytes, no padding.
+        assert_eq!(std::mem::size_of::<MetalDrawBlock>(), 144);
+        let model = glam::Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0));
+        let normal_cols = crate::renderer::compute_normal_matrix_cols_public(model);
+        let block = MetalDrawBlock::from_parts(model, &normal_cols, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(block.model, model.to_cols_array_2d());
+        // normalCols keeps the 3x3 inverse-transpose in the first 3 columns.
+        assert_eq!(block.normal_cols[3][3], 1.0);
+        for col in 0..3 {
+            for row in 0..4 {
+                assert_eq!(block.normal_cols[col][row], normal_cols[col][row]);
+            }
+        }
+        assert_eq!(block.material_diffuse, [0.25, 0.5, 0.75, 1.0]);
+        // Diffuse sits at byte offset 128 within the block (MSL buffer 6).
+        let bytes = bytemuck::bytes_of(&block);
+        assert_eq!(&bytes[MetalDrawBlock::DIFFUSE_OFFSET..MetalDrawBlock::DIFFUSE_OFFSET + 16],
+            bytemuck::bytes_of(&[0.25f32, 0.5, 0.75, 1.0]));
+    }
+
+    #[test]
+    fn test_metal_camera_world_pos_extraction() {
+        let view = glam::Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0)).to_cols_array_2d();
+        let pos = metal_extract_camera_world_pos(&view);
+        assert_eq!(pos, [-1.0, -2.0, -3.0, 1.0]);
+        // A singular view matrix falls back to the origin.
+        let singular = [[0.0f32; 4]; 4];
+        assert_eq!(metal_extract_camera_world_pos(&singular), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_metal_draw_list_orders_opaque_then_blended_back_to_front() {
+        let info = |alive: bool, index_count: u32, alpha: crate::common::AlphaMode| MeshRenderInfo {
+            first_index: 0,
+            index_count,
+            texture_index: 0,
+            material_index: None,
+            alpha_mode: alpha,
+            material_diffuse: [1.0; 4],
+            alive,
+            has_custom_buffers: false,
+        };
+        let mesh_infos = vec![
+            info(true, 3, crate::common::AlphaMode::Opaque),      // 0 near
+            info(false, 3, crate::common::AlphaMode::Opaque),      // 1 dead
+            info(true, 0, crate::common::AlphaMode::Opaque),       // 2 empty
+            info(true, 3, crate::common::AlphaMode::Blend),        // 3 near blend
+            info(true, 3, crate::common::AlphaMode::Blend),        // 4 far blend
+        ];
+        let alpha_modes = vec![
+            crate::common::AlphaMode::Opaque,
+            crate::common::AlphaMode::Opaque,
+            crate::common::AlphaMode::Opaque,
+            crate::common::AlphaMode::Blend,
+            crate::common::AlphaMode::Blend,
+        ];
+        let cam = glam::Vec3::ZERO;
+        let centers = vec![
+            glam::Vec3::ZERO,
+            glam::Vec3::ZERO,
+            glam::Vec3::ZERO,
+            glam::Vec3::new(0.0, 0.0, 1.0),  // near
+            glam::Vec3::new(0.0, 0.0, 50.0), // far
+        ];
+        let (opaque, blended) = plan_metal_draw_list(
+            &[0, 1, 2, 3, 4, 99],
+            &mesh_infos,
+            &alpha_modes,
+            &centers,
+            cam,
+        );
+        // Mesh 0 (opaque, alive) draws; explicitly dead (1) and empty (2) are
+        // dropped. Out-of-range entries (99) are treated as alive by design
+        // (the macOS Renderer path leaves `mesh_infos` empty), so they draw
+        // with a default diffuse once their pipeline slot exists.
+        assert_eq!(opaque, vec![0, 99]);
+        // Blended draws go farthest-first.
+        assert_eq!(blended, vec![4, 3]);
+    }
 }
 #[cfg(all(test, target_os = "macos"))]
 mod device_runtime_tests {
@@ -569,6 +1104,106 @@ mod device_runtime_tests {
         // succeed without any window/AppKit run loop on macOS hosts.
         let device = objc2_metal::MTLCreateSystemDefaultDevice();
         assert!(device.is_some(), "no Metal device available on this host");
+    }
+
+    #[test]
+    fn test_metal_detached_surface_render_frame_is_headless_and_plausible() {
+        // B-052: a detached (no CAMetalLayer) MetalSurface must render the
+        // scene headlessly without a window and report plausible stats.
+        let mut surface = MetalSurface::from_canvas_handle(MetalCanvasHandle {
+            device: std::ptr::null(),
+            layer: std::ptr::null_mut(),
+            extent: (640, 480),
+        })
+        .unwrap();
+        let shader = crate::shader::Shader::default_vulkan().unwrap();
+        let camera = crate::camera::Camera::new(640.0, 480.0);
+        let scene = crate::scene::Scene {
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            images: Vec::new(),
+        };
+        let mut graph = crate::scenegraph::SceneGraph::from_scene(&scene);
+        let mut bvh = crate::scenegraph::CullBvh::build(&graph, 16);
+        let mesh_infos: Vec<MeshRenderInfo> = Vec::new();
+        let stats = surface
+            .render_frame(640, 480, &shader, &camera, &scene, &mut graph, &mut bvh, &mesh_infos)
+            .unwrap();
+        assert_eq!(stats.total_objects, 0);
+        assert_eq!(stats.visible_objects, 0);
+        // The frame advanced the pipeline counter and staged a full uniform payload.
+        assert_eq!(surface.pipeline().frame_index(), 1);
+        assert_eq!(surface.pipeline().uniform_payload_len(), 4 * 64 + 32);
+    }
+
+    #[test]
+    fn test_metal_render_frame_culls_out_of_frustum_mesh() {
+        // B-053: with a real mesh in the scene and an empty `mesh_infos`
+        // (the macOS Renderer path), RenderStats visible/culled counts must
+        // reflect CullBvh frustum traversal.
+        use crate::common::{AlphaMode, Mesh, Vertex8f32};
+        let mut surface = MetalSurface::from_canvas_handle(MetalCanvasHandle {
+            device: std::ptr::null(),
+            layer: std::ptr::null_mut(),
+            extent: (640, 480),
+        })
+        .unwrap();
+        let shader = crate::shader::Shader::default_vulkan().unwrap();
+        let vertices: Vec<Vertex8f32> = [
+            [-1.0, -1.0, -5.0],
+            [1.0, -1.0, -5.0],
+            [1.0, 1.0, -5.0],
+            [-1.0, 1.0, -5.0],
+        ]
+        .iter()
+        .map(|p| {
+            let position = [p[0], p[1], p[2]];
+            Vertex8f32 {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                texcoord: [0.0, 0.0],
+            }
+        })
+        .collect();
+        let mesh = Mesh {
+            name: "quad".to_string(),
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material_index: 0,
+            radius: 2.0,
+            center: [0.0, 0.0, -5.0],
+            matrix: std::cell::RefCell::new(glam::Mat4::IDENTITY),
+        };
+        let scene = crate::scene::Scene {
+            materials: Vec::new(),
+            meshes: vec![mesh],
+            images: Vec::new(),
+        };
+        let mut graph = crate::scenegraph::SceneGraph::from_scene(&scene);
+        let mut bvh = crate::scenegraph::CullBvh::build(&graph, 16);
+        let mesh_infos: Vec<MeshRenderInfo> = Vec::new();
+
+        // Camera looking at the quad from +Z toward -Z: the mesh is visible.
+        let front = crate::camera::Camera::look_at(640.0, 480.0, glam::Vec3::ZERO, glam::Vec3::new(0.0, 0.0, -5.0));
+        let stats = surface
+            .render_frame(640, 480, &shader, &front, &scene, &mut graph, &mut bvh, &mesh_infos)
+            .unwrap();
+        assert_eq!(stats.total_objects, 1);
+        assert_eq!(stats.visible_objects, 1);
+        assert_eq!(stats.culled_objects, 0);
+        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(stats.visible_triangles, 2);
+
+        // Camera looking away from the quad: it is frustum-culled.
+        let back = crate::camera::Camera::look_at(640.0, 480.0, glam::Vec3::ZERO, glam::Vec3::new(0.0, 0.0, 5.0));
+        let stats = surface
+            .render_frame(640, 480, &shader, &back, &scene, &mut graph, &mut bvh, &mesh_infos)
+            .unwrap();
+        assert_eq!(stats.total_objects, 1);
+        assert_eq!(stats.visible_objects, 0);
+        assert_eq!(stats.culled_objects, 1);
+        assert_eq!(stats.draw_calls, 0);
+        let _ = AlphaMode::Opaque;
     }
 
     #[test]
@@ -653,9 +1288,10 @@ mod device_runtime_tests {
         // descriptor construction (headless; presentation is GUI-verified).
         let mut pipeline = MetalCommandPipeline::new_detached().unwrap();
         let _state = pipeline.depth_stencil_state().unwrap();
+        let format = metal_base_pixel_format();
         let color_desc = unsafe {
             objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                metal_base_pixel_format(),
+                format,
                 64,
                 64,
                 false,
@@ -678,6 +1314,79 @@ mod device_runtime_tests {
             .is_err());
         // Encode an empty render pass through the command queue.
         pipeline.encode_empty_render_pass(&descriptor).unwrap();
+    }
+
+    #[test]
+    fn test_metal_real_mesh_draw_commits_headlessly() {
+        // B-053: a real triangle mesh rasterizes through the MSL lit pipeline
+        // headlessly. A detached surface (no CAMetalLayer) exercises the full
+        // render_frame draw path: uniform staging, culling, draw-block upload,
+        // and command-buffer commit.
+        let mut surface = MetalSurface::from_canvas_handle(MetalCanvasHandle {
+            device: std::ptr::null(),
+            layer: std::ptr::null_mut(),
+            extent: (640, 480),
+        })
+        .unwrap();
+        let shader = crate::shader::Shader::default_vulkan().unwrap();
+        let camera = crate::camera::Camera::look_at(
+            640.0,
+            480.0,
+            glam::Vec3::ZERO,
+            glam::Vec3::new(0.0, 0.0, -5.0),
+        );
+        let vertices: Vec<crate::common::Vertex8f32> = [
+            ([-1.0, -1.0, -5.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            ([1.0, -1.0, -5.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            ([1.0, 1.0, -5.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            ([-1.0, 1.0, -5.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ]
+        .iter()
+        .map(|(position, normal, texcoord)| crate::common::Vertex8f32 {
+            position: *position,
+            normal: *normal,
+            texcoord: *texcoord,
+        })
+        .collect();
+        let mesh = crate::common::Mesh {
+            name: "quad".to_string(),
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material_index: 0,
+            radius: 2.0,
+            center: [0.0, 0.0, -5.0],
+            matrix: std::cell::RefCell::new(glam::Mat4::IDENTITY),
+        };
+        let scene = crate::scene::Scene {
+            materials: Vec::new(),
+            meshes: vec![mesh],
+            images: Vec::new(),
+        };
+        let mut graph = crate::scenegraph::SceneGraph::from_scene(&scene);
+        let mut bvh = crate::scenegraph::CullBvh::build(&graph, 16);
+        let mesh_infos: Vec<MeshRenderInfo> = Vec::new();
+
+        // Instanced draws: 4 instance transforms exercise the instance_id branch
+        // of the MSL vertex shader + the instanceCount draw call.
+        surface
+            .set_mesh_instances(0, &[glam::Mat4::from_translation(glam::Vec3::X); 4])
+            .unwrap();
+        let stats = surface
+            .render_frame(640, 480, &shader, &camera, &scene, &mut graph, &mut bvh, &mesh_infos)
+            .unwrap();
+        assert_eq!(stats.total_objects, 1);
+        assert_eq!(stats.visible_objects, 1);
+        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(stats.visible_triangles, 2);
+        assert_eq!(surface.pipeline().frame_index(), 1);
+
+        // Non-instanced draws.
+        surface.set_mesh_instances(0, &[]).unwrap();
+        let stats = surface
+            .render_frame(640, 480, &shader, &camera, &scene, &mut graph, &mut bvh, &mesh_infos)
+            .unwrap();
+        assert_eq!(stats.visible_objects, 1);
+        assert_eq!(surface.pipeline().frame_index(), 2);
     }
 
     #[test]
@@ -732,8 +1441,11 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 type NSUInteger = objc2::ffi::NSUInteger;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLDepthStencilState, MTLDevice, MTLLibrary, MTLRenderPassDescriptor, MTLTexture,
+    MTLDepthStencilState, MTLDevice, MTLLibrary, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLTexture,
 };
+use objc2_metal::MTLDrawable;
+use objc2_quartz_core::CAMetalDrawable;
 
 use objc2_metal::{MTLStorageMode, MTLTextureUsage};
 use std::collections::HashMap;
@@ -796,10 +1508,19 @@ pub struct MetalCommandPipeline {
     device: RetainedMetalDevice,
     queue: MetalCommandQueueOwner,
     meshes: HashMap<usize, MetalMeshSlot>,
+    mesh_buffers: HashMap<usize, MetalMeshBuffers>,
     instance_buffers: HashMap<usize, Retained<ProtocolObject<dyn MTLBuffer>>>,
     texture_bytes: HashMap<usize, Vec<u8>>,
     texture_dims: HashMap<usize, (u32, u32)>,
     uniform_bytes: Vec<u8>,
+    /// Shared `FrameUniforms` buffer written per frame (B-052, buffer(3)).
+    frame_ubo: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Per-mesh model/normal/material draw block buffers (B-052, buffers 4-6).
+    mesh_uniform_blocks: HashMap<usize, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Cached lit PSOs keyed by MSAA sample count.
+    lit_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    /// Cached depth-stencil state bound alongside the lit PSO.
+    frame_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     frame_index: u64,
     depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Compiled MSL libraries keyed by name (B-036).
@@ -830,10 +1551,15 @@ impl MetalCommandPipeline {
             device,
             queue: MetalCommandQueueOwner(queue),
             meshes: HashMap::new(),
+            mesh_buffers: HashMap::new(),
             instance_buffers: HashMap::new(),
             texture_bytes: HashMap::new(),
             texture_dims: HashMap::new(),
             uniform_bytes: Vec::new(),
+            frame_ubo: None,
+            mesh_uniform_blocks: HashMap::new(),
+            lit_pipeline_states: HashMap::new(),
+            frame_depth_stencil: None,
             frame_index: 0,
             depth_stencil: None,
             libraries: HashMap::new(),
@@ -908,27 +1634,35 @@ impl MetalCommandPipeline {
     ) -> Result<u32, RendererError> {
         let vertex_bytes = vertices.len() * std::mem::size_of::<crate::common::Vertex8f32>();
         let index_bytes = indices.len() * std::mem::size_of::<u32>();
-        // Vertex buffer: CPU-written before first GPU use -> shared storage.
-        let _vbuf = self.create_shared_buffer(vertex_bytes.max(1))?;
-        let _ibuf = self.create_shared_buffer(index_bytes.max(1))?;
+        // Vertex/index buffers: CPU-written before first GPU use -> shared storage.
+        let vbuf = self.create_shared_buffer(vertex_bytes.max(1))?;
+        let ibuf = self.create_shared_buffer(index_bytes.max(1))?;
         // SAFETY: buffers were just allocated for exactly these sizes.
         unsafe {
             if !vertices.is_empty() {
                 std::ptr::copy_nonoverlapping(
                     vertices.as_ptr() as *const u8,
-                    _vbuf.contents().as_ptr().cast::<u8>(),
+                    vbuf.contents().as_ptr().cast::<u8>(),
                     vertex_bytes,
                 );
             }
             if !indices.is_empty() {
                 std::ptr::copy_nonoverlapping(
                     indices.as_ptr() as *const u8,
-                    _ibuf.contents().as_ptr().cast::<u8>(),
+                    ibuf.contents().as_ptr().cast::<u8>(),
                     index_bytes,
                 );
             }
         }
         self.instance_buffers.remove(&slot_idx);
+        self.mesh_buffers.insert(
+            slot_idx,
+            MetalMeshBuffers {
+                vertex_buffer: vbuf,
+                index_buffer: ibuf,
+                index_count: indices.len(),
+            },
+        );
         self.meshes.insert(
             slot_idx,
             MetalMeshSlot {
@@ -945,20 +1679,35 @@ impl MetalCommandPipeline {
     pub fn remove_mesh(&mut self, slot_idx: usize) {
         self.meshes.remove(&slot_idx);
         self.instance_buffers.remove(&slot_idx);
+        self.mesh_buffers.remove(&slot_idx);
+        self.mesh_uniform_blocks.remove(&slot_idx);
     }
 
     /// Upload a batch of per-instance transform matrices (dynamic buffer).
+    /// An empty slice allocates a single identity matrix (instance_count 1).
     pub fn set_instances(&mut self, slot_idx: usize, transforms: &[glam::Mat4]) -> Result<(), RendererError> {
         let count = transforms.len().max(1);
         let bytes = count * std::mem::size_of::<glam::Mat4>();
         let buf = self.create_shared_buffer(bytes)?;
-        // SAFETY: buffer length matches the transform byte size exactly.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                transforms.as_ptr() as *const u8,
-                buf.contents().as_ptr().cast::<u8>(),
-                bytes,
-            );
+        if transforms.is_empty() {
+            // SAFETY: buffer holds exactly one Mat4; write identity in place.
+            unsafe {
+                let identity = glam::Mat4::IDENTITY;
+                std::ptr::copy_nonoverlapping(
+                    (&identity as *const glam::Mat4).cast::<u8>(),
+                    buf.contents().as_ptr().cast::<u8>(),
+                    std::mem::size_of::<glam::Mat4>(),
+                );
+            }
+        } else {
+            // SAFETY: buffer length matches the transform byte size exactly.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    transforms.as_ptr() as *const u8,
+                    buf.contents().as_ptr().cast::<u8>(),
+                    bytes,
+                );
+            }
         }
         self.instance_buffers.insert(slot_idx, buf);
         if let Some(slot) = self.meshes.get_mut(&slot_idx) {
@@ -1008,6 +1757,205 @@ impl MetalCommandPipeline {
     pub fn set_uniform_bytes(&mut self, bytes: &[u8]) {
         self.uniform_bytes.clear();
         self.uniform_bytes.extend_from_slice(bytes);
+    }
+
+    /// Staged per-frame uniform payload length in bytes (B-052: one
+    /// `MetalFrameUniforms` per frame; 0 before the first frame).
+    #[must_use]
+    pub fn uniform_payload_len(&self) -> usize {
+        self.uniform_bytes.len()
+    }
+
+    /// Ensure the shared `FrameUniforms` buffer exists and mirror the latest
+    /// staged uniform payload into it (B-052 MSL buffer(3) binding).
+    fn ensure_frame_ubo(&mut self) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+        let len = self.uniform_bytes.len().max(std::mem::size_of::<MetalFrameUniforms>());
+        if self.frame_ubo.is_none() {
+            self.frame_ubo = Some(self.create_shared_buffer(len)?);
+        }
+        let buf = self.frame_ubo.as_ref().expect("just created").clone();
+        // SAFETY: the buffer was allocated for at least `uniform_bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.uniform_bytes.as_ptr() as *const u8,
+                buf.contents().as_ptr().cast::<u8>(),
+                self.uniform_bytes.len(),
+            );
+        }
+        Ok(buf)
+    }
+
+    /// Stage a per-mesh `MetalDrawBlock` (model/normal/diffuse at MSL buffers
+    /// 4-6) for `slot_idx`.
+    fn set_mesh_draw_block(
+        &mut self,
+        slot_idx: usize,
+        model: glam::Mat4,
+        normal_cols: &[[f32; 4]; 3],
+        diffuse: [f32; 4],
+    ) -> Result<(), RendererError> {
+        let block = MetalDrawBlock::from_parts(model, normal_cols, diffuse);
+        let block_bytes = bytemuck::bytes_of(&block);
+        let buf = self.create_shared_buffer(block_bytes.len())?;
+        // SAFETY: buffer length matches the block byte size exactly.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block_bytes.as_ptr(),
+                buf.contents().as_ptr().cast::<u8>(),
+                block_bytes.len(),
+            );
+        }
+        self.mesh_uniform_blocks.insert(slot_idx, buf);
+        Ok(())
+    }
+
+    /// Drop a mesh's draw block (paired with [`Self::remove_mesh`]).
+    fn remove_mesh_draw_block(&mut self, slot_idx: usize) {
+        self.mesh_uniform_blocks.remove(&slot_idx);
+    }
+
+    /// The lit render pipeline state for an MSAA sample count (cached).
+    fn lit_pipeline_state(
+        &mut self,
+        sample_count: u64,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError>
+    {
+        if let Some(state) = self.lit_pipeline_states.get(&sample_count) {
+            return Ok(state.clone());
+        }
+        let state = self.build_lit_pipeline(metal_base_pixel_format(), sample_count)?;
+        self.lit_pipeline_states.insert(sample_count, state.clone());
+        Ok(state)
+    }
+
+    /// Encode a complete presentable frame (B-052): acquire the layer's next
+    /// drawable, stage the shared frame-uniforms buffer + per-mesh draw blocks,
+    /// encode the lit render pass (indexed triangle draws through the
+    /// pipeline's vertex/index buffers), commit the command buffer, and
+    /// present.
+    ///
+    /// `draws` lists, per visible mesh slot, the slot's index count and the
+    /// model matrix / normal columns / diffuse for its draw block. Returns
+    /// `Ok(None)` when the layer is detached (headless) or the display yields
+    /// no drawable (occluded/minimized window).
+    pub fn encode_presentable_frame(
+        &mut self,
+        layer: Option<&RetainedLayer>,
+        draws: &[MetalFrameDraw],
+    ) -> Result<Option<MetalDrawable>, RendererError> {
+        let Some(drawable) = layer.and_then(|l| l.next_drawable()) else {
+            return Ok(None);
+        };
+        let frame_ubo = self.ensure_frame_ubo()?;
+        let pipeline_state = self.lit_pipeline_state(1)?;
+        let depth_state = self.depth_stencil_state()?.clone();
+
+        let buffer = self
+            .queue
+            .inner()
+            .commandBuffer()
+            .ok_or_else(|| RendererError::VulkanError("MTLCommandBuffer creation failed".to_string()))?;
+
+        let descriptor = self.build_drawable_render_pass_descriptor(&drawable)?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                RendererError::VulkanError("MTLRenderCommandEncoder creation failed".to_string())
+            })?;
+
+        for draw in draws {
+            // Stage the per-mesh draw block (model/normal/diffuse, buffers 4-6).
+            self.set_mesh_draw_block(draw.slot_idx, draw.model, &draw.normal_cols, draw.diffuse)?;
+        }
+
+        // SAFETY: each draw's index_count matches the bound index buffer's
+        // byte length; the draw block buffers are the sizes staged above.
+        unsafe {
+            encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+            encoder.setCullMode(objc2_metal::MTLCullMode::Back);
+            encoder.setDepthStencilState(Some(&depth_state));
+            encoder.setRenderPipelineState(&pipeline_state);
+            // Shared FrameUniforms for both stages (MSL buffer(3)): bind via a
+            // real MTLBuffer (setVertexBuffer), not inline setVertexBytes —
+            // the inline path is capped at 4 KiB per stage on AGX (abort beyond).
+            encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
+            for draw in draws {
+                let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
+                    continue;
+                };
+                let Some(block) = self.mesh_uniform_blocks.get(&draw.slot_idx) else {
+                    continue;
+                };
+                // Bind the mesh's interleaved vertex buffer (MSL buffer 0),
+                // the per-draw DrawBlock (MSL buffer(4) for both stages), and
+                // the instance buffer (buffer 1) via real MTLBuffers — inline
+                // setVertexBytes aborts on AGX beyond its small per-stage cap.
+                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(&block), 0, 4);
+                encoder.setFragmentBuffer_offset_atIndex(Some(&block), 0, 4);
+                if draw.instance_count > 0 {
+                    // Per-instance model matrix buffer (MSL buffer 1).
+                    if let Some(inst) = self.instance_buffers.get(&draw.slot_idx) {
+                        encoder.setVertexBuffer_offset_atIndex(Some(inst), 0, 1);
+                    }
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                        objc2_metal::MTLPrimitiveType::Triangle,
+                        draw.index_count as NSUInteger,
+                        objc2_metal::MTLIndexType::UInt32,
+                        &mesh_buffers.index_buffer,
+                        0,
+                        draw.instance_count as NSUInteger,
+                    );
+                } else {
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                        objc2_metal::MTLPrimitiveType::Triangle,
+                        draw.index_count as NSUInteger,
+                        objc2_metal::MTLIndexType::UInt32,
+                        &mesh_buffers.index_buffer,
+                        0,
+                    );
+                }
+            }
+            encoder.endEncoding();
+        }
+
+        buffer.commit();
+        buffer.waitUntilCompleted();
+        if buffer.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            return Err(RendererError::VulkanError(
+                "Metal presentable frame command buffer failed".to_string(),
+            ));
+        }
+        drawable.present();
+        Ok(Some(drawable))
+    }
+
+    /// Build a color render pass descriptor targeting a CAMetalDrawable's
+    /// texture (B-052 on-screen path), clearing to the sky-blue base.
+    fn build_drawable_render_pass_descriptor(
+        &self,
+        drawable: &MetalDrawable,
+    ) -> Result<Retained<MTLRenderPassDescriptor>, RendererError> {
+        let texture = drawable.texture();
+        let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
+        let color = objc2_metal::MTLRenderPassColorAttachmentDescriptor::new();
+        color.setTexture(Some(&texture));
+        color.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+        color.setStoreAction(objc2_metal::MTLStoreAction::Store);
+        color.setClearColor(objc2_metal::MTLClearColor {
+            red: 0.38,
+            green: 0.68,
+            blue: 0.92,
+            alpha: 1.0,
+        });
+        // objc2 does not generate array-insert bindings; use the runtime setter.
+        unsafe {
+            descriptor
+                .colorAttachments()
+                .setObject_atIndexedSubscript(Some(&color), 0);
+        }
+        Ok(descriptor)
     }
 
     /// Encode + commit one empty command buffer and block until completion.
