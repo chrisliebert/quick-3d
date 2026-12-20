@@ -19,10 +19,14 @@ using namespace metal;
 // vertex shader; here the same matrix is `cameraSpaceMatrix`.
 //
 // MSL matrices are column-major, matching `Mat4::to_cols_array_2d` CPU layout.
+// Note: `Vertex8f32` uses `packed_float3` / `packed_float2` (stride 32 bytes)
+// to match Rust's `#[repr(C)] Vertex8f32` ([f32; 3], [f32; 3], [f32; 2])
+// 1:1. Unpacked MSL `float3` has 16-byte size/alignment (48-byte stride),
+// which scrambles vertex reads into exploded geometry.
 struct Vertex8f32 {
-    float3 position;
-    float3 normal;
-    float2 texcoord;
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 texcoord;
 };
 
 struct FrameUniforms {
@@ -35,9 +39,9 @@ struct FrameUniforms {
 };
 
 struct DrawBlock {
-    float4x4 model;       // buffer(4)
-    float4x4 normalCols;  // buffer(5)
-    float4 diffuse;        // buffer(6)
+    float4x4 model;       // offset 0
+    float4x4 normalCols;  // offset 64
+    float4 diffuse;       // offset 128 (rgb = diffuse, a = hasCustomTexture)
 };
 
 struct VertexOut {
@@ -49,8 +53,8 @@ struct VertexOut {
 vertex VertexOut quick3d_lit_vertex(
     // Interleaved `Vertex8f32` vertex buffer (pos | normal | uv, stride 32),
     // indexed by the mesh's index buffer; the per-instance model matrix buffer
-    // (buffer 1, bound only for instanced draws); then the shared
-    // FrameUniforms (buffer 3) and the per-draw block (buffers 4-6).
+    // (buffer 1, bound to an identity buffer for non-instanced draws); then
+    // the shared FrameUniforms (buffer 3) and the per-draw block (buffer 4).
     device const Vertex8f32* vertices [[buffer(0)]],
     device const float4x4* instance_models [[buffer(1)]],
     constant FrameUniforms& uniforms [[buffer(3)]],
@@ -60,32 +64,53 @@ vertex VertexOut quick3d_lit_vertex(
 {
     VertexOut out;
     // Mirrors the Vulkan path: worldMat = push-constant model * instance model.
-    // Buffer 1 is only bound for instanced draws, where instance_id < instanceCount.
-    float4x4 model = draw.model;
-    float4 world = model * float4(vertices[vid].position, 1.0);
-    if (instance_id > 0u) {
-        world = instance_models[instance_id - 1u] * world;
-    }
+    float4x4 instModel = instance_models[instance_id];
+    float4x4 worldMat = draw.model * instModel;
+    float3 pos = float3(vertices[vid].position);
+    float3 norm = float3(vertices[vid].normal);
+    float2 tc = float2(vertices[vid].texcoord);
+    float4 world = worldMat * float4(pos, 1.0);
     float4 viewPos = uniforms.view * world;
-    // OpenGL-style camera space -> Metal clip space: flip Y, map z [-1,1] -> [0,1]
-    // (camera-space w = -z_cam > 0 for visible geometry). Same matrix as the
-    // GLSL clip in shaders/vulkan.vert.
+    // OpenGL-style clip space -> Metal clip space: Metal NDC is Y-up (no Y
+    // flip needed), z [-1,1] -> [0,1].
     out.position = uniforms.cameraSpaceMatrix * uniforms.projection * viewPos;
-    out.worldNormal = (draw.normalCols * float4(vertices[vid].normal, 0.0)).xyz;
-    out.uv = float2(vertices[vid].texcoord.x, 1.0 - vertices[vid].texcoord.y);
+    float3x3 normalMat = float3x3(
+        draw.normalCols[0].xyz,
+        draw.normalCols[1].xyz,
+        draw.normalCols[2].xyz
+    );
+    float3x3 instMat3 = float3x3(
+        instModel[0].xyz,
+        instModel[1].xyz,
+        instModel[2].xyz
+    );
+    out.worldNormal = normalMat * (instMat3 * norm);
+    out.uv = float2(tc.x, 1.0 - tc.y);
     return out;
 }
 
 fragment float4 quick3d_lit_fragment(
     VertexOut in [[stage_in]],
     constant FrameUniforms& uniforms [[buffer(3)]],
-    constant DrawBlock& draw [[buffer(4)]])
+    constant DrawBlock& draw [[buffer(4)]],
+    texture2d<float> diffuseTex [[texture(0)]],
+    sampler diffuseSampler [[sampler(0)]])
 {
-    // Simple lit shading placeholder; the full PBR pass lands with B-053.
-    float3 n = normalize(in.worldNormal);
-    float3 l = normalize(uniforms.lightPos.xyz);
+    float4 texColor = diffuseTex.sample(diffuseSampler, in.uv);
+    float hasTex = draw.diffuse.a;
+    float3 albedo = (hasTex > 0.5) ? texColor.rgb : draw.diffuse.rgb;
+    if (dot(albedo, albedo) < 1e-6) {
+        albedo = float3(0.75, 0.75, 0.75);
+    }
+    float nLenSq = dot(in.worldNormal, in.worldNormal);
+    float3 n = (nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+    float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
+    float3 l = (lLenSq > 1e-12) ? (uniforms.lightPos.xyz * rsqrt(lLenSq)) : normalize(float3(0.3, 0.8, 0.4));
     float ndl = max(dot(n, l), 0.0);
-    return float4(draw.diffuse.rgb * (0.2 + 0.8 * ndl), draw.diffuse.a);
+    float up = n.y * 0.5 + 0.5;
+    float3 ambient = mix(float3(0.18, 0.16, 0.14), float3(0.28, 0.38, 0.50), up);
+    float3 color = albedo * (ambient + float3(0.72, 0.70, 0.64) * ndl);
+    return float4(color, 1.0);
 }
 "#;
 

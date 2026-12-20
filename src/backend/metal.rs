@@ -140,6 +140,7 @@ pub struct MetalFrameDraw {
     slot_idx: usize,
     index_count: usize,
     instance_count: usize,
+    texture_index: usize,
     model: glam::Mat4,
     normal_cols: [[f32; 4]; 3],
     diffuse: [f32; 4],
@@ -152,6 +153,7 @@ impl MetalFrameDraw {
         slot_idx: usize,
         index_count: usize,
         instance_count: usize,
+        texture_index: usize,
         model: glam::Mat4,
         normal_cols: [[f32; 4]; 3],
         diffuse: [f32; 4],
@@ -160,6 +162,7 @@ impl MetalFrameDraw {
             slot_idx,
             index_count,
             instance_count,
+            texture_index,
             model,
             normal_cols,
             diffuse,
@@ -198,15 +201,17 @@ struct MetalFrameUniforms {
     camera_space_matrix: [[f32; 4]; 4],
 }
 
-/// The camera-space -> Metal clip-space conversion matrix (Y-flip + z remap),
-/// identical to the inline GLSL `clip` matrix in `shaders/vulkan.vert`.
+/// The camera-space -> Metal clip-space conversion matrix (z remap only).
+/// Unlike Vulkan (whose NDC Y points down), Metal NDC has +Y pointing up just
+/// like OpenGL (`Mat4::perspective_rh_gl`), so Y is kept at +1.0 and only Z
+/// is remapped from [-1, 1] -> [0, 1].
 #[cfg(target_os = "macos")]
 #[must_use]
 fn metal_camera_space_matrix() -> [[f32; 4]; 4] {
     // Column-major: column j is the image of basis vector j.
     [
         [1.0, 0.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 0.5, 0.0],
         [0.0, 0.0, 0.5, 1.0],
     ]
@@ -724,7 +729,11 @@ impl RendererBackend for MetalSurface {
             .upsert_mesh(slot_idx, &mesh.vertices, &mesh.indices)?;
         // Stage the initial draw block so the first frame has one ready.
         self.pipeline.set_mesh_draw_block(slot_idx, transform, &normal_cols, [1.0; 4])?;
-        Ok(triangles)
+        Ok(self
+            .pipeline
+            .mesh_slot(slot_idx)
+            .map(|s| s.index_count as u32)
+            .unwrap_or(triangles * 3))
     }
 
     fn update_mesh_transform(&mut self, slot_idx: usize, transform: Mat4, normal_cols: [[f32; 4]; 3]) {
@@ -750,8 +759,8 @@ impl RendererBackend for MetalSurface {
     #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
-        _width: u32,
-        _height: u32,
+        width: u32,
+        height: u32,
         _shader: &Shader,
         camera: &Camera,
         scene: &Scene,
@@ -760,6 +769,21 @@ impl RendererBackend for MetalSurface {
         mesh_infos: &[MeshRenderInfo],
     ) -> Result<RenderStats, RendererError> {
         let cpu_start = std::time::Instant::now();
+        if width == 0 || height == 0 {
+            let total = if mesh_infos.is_empty() {
+                scene.meshes.len()
+            } else {
+                mesh_infos.iter().filter(|m| m.alive).count()
+            };
+            return Ok(RenderStats {
+                total_objects: total,
+                msaa_samples: 1,
+                ..Default::default()
+            });
+        }
+        if (width, height) != self.extent {
+            self.set_surface_extent(width, height);
+        }
 
         // Mirror the Vulkan frame path's per-frame scene sync: detect moved
         // mesh matrices, refit the BVH, and propagate visibility. The macOS
@@ -871,10 +895,18 @@ impl RendererBackend for MetalSurface {
         let mut draw_calls = 0usize;
         let mut visible_triangles = 0usize;
         for mesh_idx in opaque.into_iter().chain(blended.into_iter()) {
-            let diffuse = mesh_infos
+            let (diffuse, texture_index) = mesh_infos
                 .get(mesh_idx)
-                .map(|info| info.material_diffuse)
-                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                .map(|info| (info.material_diffuse, info.texture_index))
+                .unwrap_or_else(|| {
+                    let mat_diffuse = scene
+                        .meshes
+                        .get(mesh_idx)
+                        .and_then(|m| scene.materials.get(m.material_index))
+                        .map(|mat| [mat.diffuse[0], mat.diffuse[1], mat.diffuse[2], 0.0])
+                        .unwrap_or([0.8, 0.8, 0.8, 0.0]);
+                    (mat_diffuse, 0)
+                });
             let Some(slot) = self.pipeline.mesh_slot(mesh_idx) else {
                 continue;
             };
@@ -897,6 +929,7 @@ impl RendererBackend for MetalSurface {
                 mesh_idx,
                 slot.index_count,
                 slot.instance_count,
+                texture_index,
                 model,
                 normal_cols,
                 diffuse,
@@ -1006,8 +1039,8 @@ mod tests {
         // light_pos (field 4) starts at byte 192 (after the 3 matrices).
         let light_bytes: &[u8] = bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 1.0]);
         assert_eq!(&bytes[192..192 + light_bytes.len()], light_bytes);
-        // camera_space_matrix's Y column must be flipped (-1) and z remap 0.5.
-        assert_eq!(uniforms.camera_space_matrix[1][1], -1.0);
+        // camera_space_matrix keeps Y unflipped (+1.0, Metal NDC is Y-up) and remaps Z [-1,1]->[0,1].
+        assert_eq!(uniforms.camera_space_matrix[1][1], 1.0);
         assert_eq!(uniforms.camera_space_matrix[2][2], 0.5);
         assert_eq!(uniforms.camera_space_matrix[3][2], 0.5);
         assert_eq!(uniforms.camera_space_matrix[3][3], 1.0);
@@ -1435,6 +1468,137 @@ mod device_runtime_tests {
         let fresh = MetalCommandPipeline::new_detached().unwrap();
         assert!(fresh.build_lit_pipeline(format, 1).is_err());
     }
+
+    #[test]
+    fn test_metal_offscreen_render_verifies_vertex_layout_depth_and_texture() {
+        use crate::common::Vertex8f32;
+        use objc2_metal::{MTLOrigin, MTLSize, MTLTextureDescriptor};
+
+        let (w, h) = (64u32, 64u32);
+        let mut pipeline = MetalCommandPipeline::new_detached().unwrap();
+        pipeline.compile_all_msl_libraries().unwrap();
+
+        let camera = crate::camera::Camera::look_at(
+            w as f32,
+            h as f32,
+            glam::Vec3::ZERO,
+            glam::Vec3::new(0.0, 0.0, -5.0),
+        );
+        let uniforms = build_metal_frame_uniforms(
+            &camera.projection_matrix,
+            &camera.modelview_matrix,
+            &glam::Mat4::IDENTITY.to_cols_array_2d(),
+            glam::Vec3::new(0.0, 10.0, 10.0),
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        pipeline.set_uniform_bytes(bytemuck::bytes_of(&uniforms));
+
+        // Slot 0: near red quad in the upper-center (y in [0.2, 1.4], z = -4.0)
+        // — verifies Y-up orientation (top half, not bottom) and depth occlusion.
+        let near_verts = vec![
+            Vertex8f32 { position: [-0.8, 0.2, -4.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 0.0] },
+            Vertex8f32 { position: [ 0.8, 0.2, -4.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 0.0] },
+            Vertex8f32 { position: [ 0.8, 1.4, -4.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 1.0] },
+            Vertex8f32 { position: [-0.8, 1.4, -4.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 1.0] },
+        ];
+        pipeline.upsert_mesh(0, &near_verts, &[0, 1, 2, 0, 2, 3]).unwrap();
+
+        // Slot 1: far green textured quad covering a wider area behind slot 0 (z = -6.0)
+        // — drawn AFTER slot 0 so depth test must keep slot 0 red in front.
+        let far_verts = vec![
+            Vertex8f32 { position: [-1.5, -1.5, -6.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 0.0] },
+            Vertex8f32 { position: [ 1.5, -1.5, -6.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 0.0] },
+            Vertex8f32 { position: [ 1.5,  1.5, -6.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 1.0] },
+            Vertex8f32 { position: [-1.5,  1.5, -6.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 1.0] },
+        ];
+        pipeline.upsert_mesh(1, &far_verts, &[0, 1, 2, 0, 2, 3]).unwrap();
+        // Solid bright green 2x2 texture at slot 1
+        let green_tex: Vec<u8> = [0u8, 255, 0, 255].repeat(4);
+        pipeline.upload_texture_slot(1, &green_tex, 2, 2).unwrap();
+
+        let color_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                metal_base_pixel_format(),
+                w as NSUInteger,
+                h as NSUInteger,
+                false,
+            )
+        };
+        color_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        color_desc.setStorageMode(MTLStorageMode::Shared);
+        let color_tex = pipeline
+            .device()
+            .inner()
+            .newTextureWithDescriptor(&color_desc)
+            .unwrap();
+        let depth_tex = pipeline.ensure_depth_attachment_for_extent(w, h).unwrap();
+
+        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+        let color_att = objc2_metal::MTLRenderPassColorAttachmentDescriptor::new();
+        color_att.setTexture(Some(&color_tex));
+        color_att.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+        color_att.setStoreAction(objc2_metal::MTLStoreAction::Store);
+        color_att.setClearColor(objc2_metal::MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 1.0,
+            alpha: 1.0,
+        });
+        unsafe {
+            rpd.colorAttachments().setObject_atIndexedSubscript(Some(&color_att), 0);
+        }
+        let depth_att = rpd.depthAttachment();
+        depth_att.setTexture(Some(&depth_tex));
+        depth_att.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+        depth_att.setStoreAction(objc2_metal::MTLStoreAction::DontCare);
+        depth_att.setClearDepth(1.0);
+
+        let identity_cols = crate::renderer::compute_normal_matrix_cols_public(glam::Mat4::IDENTITY);
+        let draws = vec![
+            MetalFrameDraw::new(0, 6, 1, 0, glam::Mat4::IDENTITY, identity_cols, [1.0, 0.0, 0.0, 0.0]),
+            MetalFrameDraw::new(1, 6, 1, 1, glam::Mat4::IDENTITY, identity_cols, [1.0, 1.0, 1.0, 1.0]),
+        ];
+
+        let cmd = pipeline.queue().inner().commandBuffer().unwrap();
+        pipeline.encode_lit_pass_into_buffer(&cmd, &rpd, &draws).unwrap();
+        let readback = pipeline.create_shared_buffer((w * h * 4) as usize).unwrap();
+        unsafe {
+            let blit = cmd.blitCommandEncoder().unwrap();
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &color_tex,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: w as NSUInteger, height: h as NSUInteger, depth: 1 },
+                &readback,
+                0,
+                (w * 4) as NSUInteger,
+                (w * h * 4) as NSUInteger,
+            );
+            blit.endEncoding();
+        }
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(cmd.status(), objc2_metal::MTLCommandBufferStatus::Completed);
+
+        let pixels = unsafe {
+            std::slice::from_raw_parts(readback.contents().as_ptr().cast::<u8>(), (w * h * 4) as usize)
+        };
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            // BGRA8Unorm -> [B, G, R, A]
+            [pixels[i + 2], pixels[i + 1], pixels[i], pixels[i + 3]]
+        };
+
+        // Corner (0, 0) stays pure blue clear color (no exploded vertices).
+        assert_eq!(px(0, 0), [0, 0, 255, 255], "corner should stay clear color");
+        // Upper-center (32, 20) hits near red quad in front of far green quad (Y-up + depth test).
+        let upper = px(32, 20);
+        assert!(upper[0] > 100 && upper[1] < 20 && upper[2] < 20, "expected red near quad at upper center, got {upper:?}");
+        // Lower-center (32, 44) hits far green textured quad (not occluded by upper red quad).
+        let lower = px(32, 44);
+        assert!(lower[1] > 100 && lower[0] < 20 && lower[2] < 20, "expected green textured quad at lower center, got {lower:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,8 +1678,12 @@ pub struct MetalCommandPipeline {
     meshes: HashMap<usize, MetalMeshSlot>,
     mesh_buffers: HashMap<usize, MetalMeshBuffers>,
     instance_buffers: HashMap<usize, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    default_instance_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     texture_bytes: HashMap<usize, Vec<u8>>,
     texture_dims: HashMap<usize, (u32, u32)>,
+    textures: HashMap<usize, Retained<ProtocolObject<dyn MTLTexture>>>,
+    default_white_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    default_sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
     uniform_bytes: Vec<u8>,
     /// Shared `FrameUniforms` buffer written per frame (B-052, buffer(3)).
     frame_ubo: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -1556,14 +1724,45 @@ impl MetalCommandPipeline {
             .ok_or_else(|| {
                 RendererError::VulkanError("failed to create MTLCommandQueue".to_string())
             })?;
+        let default_instance_buffer = device
+            .inner()
+            .newBufferWithLength_options(
+                std::mem::size_of::<glam::Mat4>() as NSUInteger,
+                objc2_metal::MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or_else(|| RendererError::VulkanError("MTLBuffer allocation failed".to_string()))?;
+        unsafe {
+            let identity = glam::Mat4::IDENTITY;
+            std::ptr::copy_nonoverlapping(
+                (&identity as *const glam::Mat4).cast::<u8>(),
+                default_instance_buffer.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of::<glam::Mat4>(),
+            );
+        }
+        let default_white_texture = Self::create_rgba8_texture(&device, 1, 1, &[255, 255, 255, 255])?;
+        let sampler_desc = objc2_metal::MTLSamplerDescriptor::new();
+        sampler_desc.setMinFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setMagFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setSAddressMode(objc2_metal::MTLSamplerAddressMode::Repeat);
+        sampler_desc.setTAddressMode(objc2_metal::MTLSamplerAddressMode::Repeat);
+        let default_sampler = device
+            .inner()
+            .newSamplerStateWithDescriptor(&sampler_desc)
+            .ok_or_else(|| {
+                RendererError::VulkanError("MTLSamplerState creation failed".to_string())
+            })?;
         Ok(Self {
             device,
             queue: MetalCommandQueueOwner(queue),
             meshes: HashMap::new(),
             mesh_buffers: HashMap::new(),
             instance_buffers: HashMap::new(),
+            default_instance_buffer,
             texture_bytes: HashMap::new(),
             texture_dims: HashMap::new(),
+            textures: HashMap::new(),
+            default_white_texture,
+            default_sampler,
             uniform_bytes: Vec::new(),
             frame_ubo: None,
             mesh_uniform_blocks: HashMap::new(),
@@ -1575,6 +1774,51 @@ impl MetalCommandPipeline {
             depth_stencil: None,
             libraries: HashMap::new(),
         })
+    }
+
+    fn create_rgba8_texture(
+        device: &RetainedMetalDevice,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
+        use objc2_metal::{MTLRegion, MTLTextureDescriptor};
+        let w = width as NSUInteger;
+        let h = height as NSUInteger;
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                objc2_metal::MTLPixelFormat::RGBA8Unorm,
+                w,
+                h,
+                false,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        let texture = device
+            .inner()
+            .newTextureWithDescriptor(&desc)
+            .ok_or_else(|| RendererError::VulkanError("MTLTexture allocation failed".to_string()))?;
+        let region = MTLRegion {
+            origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            size: objc2_metal::MTLSize {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+        };
+        unsafe {
+            texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region,
+                0,
+                0,
+                std::ptr::NonNull::new(rgba.as_ptr() as *mut std::ffi::c_void)
+                    .ok_or_else(|| RendererError::VulkanError("null texture data".to_string()))?,
+                w * 4,
+                w * h * 4,
+            );
+        }
+        Ok(texture)
     }
 
     /// The underlying `id<MTLDevice>` wrapper.
@@ -1748,18 +1992,19 @@ impl MetalCommandPipeline {
             .unwrap_or(1)
     }
 
-    /// Upload an RGBA8 texture slot's contents (kept for B-036 pipeline binding;
-    /// GPU roundtrip is proven separately by [`MetalCommandPipeline::roundtrip_rgba`]).
+    /// Upload an RGBA8 texture slot's contents and create its GPU `MTLTexture`.
     pub fn upload_texture_slot(&mut self, slot_idx: usize, rgba: &[u8], width: u32, height: u32) -> Result<(), RendererError> {
         let expected = width as usize * height as usize * 4;
-        if rgba.len() != expected {
+        if width == 0 || height == 0 || rgba.len() != expected {
             return Err(RendererError::VulkanError(format!(
-                "texture slot {slot_idx}: expected {expected} RGBA bytes, got {}",
+                "texture slot {slot_idx}: expected {expected} RGBA bytes for {width}x{height}, got {}",
                 rgba.len()
             )));
         }
+        let tex = Self::create_rgba8_texture(&self.device, width, height, rgba)?;
         self.texture_bytes.insert(slot_idx, rgba.to_vec());
         self.texture_dims.insert(slot_idx, (width, height));
+        self.textures.insert(slot_idx, tex);
         Ok(())
     }
 
@@ -1767,6 +2012,7 @@ impl MetalCommandPipeline {
     pub fn remove_texture_slot(&mut self, slot_idx: usize) {
         self.texture_bytes.remove(&slot_idx);
         self.texture_dims.remove(&slot_idx);
+        self.textures.remove(&slot_idx);
     }
 
     /// Track an uploaded cubemap face size (B-036 binds the MTLTexture).
@@ -1808,8 +2054,8 @@ impl MetalCommandPipeline {
         Ok(buf)
     }
 
-    /// Stage a per-mesh `MetalDrawBlock` (model/normal/diffuse at MSL buffers
-    /// 4-6) for `slot_idx`.
+    /// Stage a per-mesh `MetalDrawBlock` (model/normal/diffuse at MSL buffer 4)
+    /// for `slot_idx`, reusing the slot's buffer when already allocated.
     fn set_mesh_draw_block(
         &mut self,
         slot_idx: usize,
@@ -1819,6 +2065,16 @@ impl MetalCommandPipeline {
     ) -> Result<(), RendererError> {
         let block = MetalDrawBlock::from_parts(model, normal_cols, diffuse);
         let block_bytes = bytemuck::bytes_of(&block);
+        if let Some(buf) = self.mesh_uniform_blocks.get(&slot_idx) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    block_bytes.as_ptr(),
+                    buf.contents().as_ptr().cast::<u8>(),
+                    block_bytes.len(),
+                );
+            }
+            return Ok(());
+        }
         let buf = self.create_shared_buffer(block_bytes.len())?;
         // SAFETY: buffer length matches the block byte size exactly.
         unsafe {
@@ -1851,6 +2107,74 @@ impl MetalCommandPipeline {
         Ok(state)
     }
 
+    /// Encode the lit render pass into a caller-supplied command buffer and
+    /// render pass descriptor. Shared by on-screen presentation and headless
+    /// offscreen render tests.
+    fn encode_lit_pass_into_buffer(
+        &mut self,
+        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        descriptor: &MTLRenderPassDescriptor,
+        draws: &[MetalFrameDraw],
+    ) -> Result<(), RendererError> {
+        let frame_ubo = self.ensure_frame_ubo()?;
+        let pipeline_state = self.lit_pipeline_state(1)?;
+        let depth_state = self.depth_stencil_state()?.clone();
+
+        for draw in draws {
+            self.set_mesh_draw_block(draw.slot_idx, draw.model, &draw.normal_cols, draw.diffuse)?;
+        }
+
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(descriptor)
+            .ok_or_else(|| {
+                RendererError::VulkanError("MTLRenderCommandEncoder creation failed".to_string())
+            })?;
+
+        // SAFETY: each draw's index_count matches the bound index buffer's
+        // byte length; the draw block, instance, and texture resources live
+        // through waitUntilCompleted().
+        unsafe {
+            encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+            encoder.setCullMode(objc2_metal::MTLCullMode::None);
+            encoder.setDepthStencilState(Some(&depth_state));
+            encoder.setRenderPipelineState(&pipeline_state);
+            encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
+            encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
+            for draw in draws {
+                let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
+                    continue;
+                };
+                let Some(block) = self.mesh_uniform_blocks.get(&draw.slot_idx) else {
+                    continue;
+                };
+                let inst_buf = self
+                    .instance_buffers
+                    .get(&draw.slot_idx)
+                    .unwrap_or(&self.default_instance_buffer);
+                let tex = self
+                    .textures
+                    .get(&draw.texture_index)
+                    .unwrap_or(&self.default_white_texture);
+                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
+                encoder.setVertexBuffer_offset_atIndex(Some(block), 0, 4);
+                encoder.setFragmentBuffer_offset_atIndex(Some(block), 0, 4);
+                encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                    objc2_metal::MTLPrimitiveType::Triangle,
+                    draw.index_count as NSUInteger,
+                    objc2_metal::MTLIndexType::UInt32,
+                    &mesh_buffers.index_buffer,
+                    0,
+                    draw.instance_count.max(1) as NSUInteger,
+                );
+            }
+            encoder.endEncoding();
+        }
+        Ok(())
+    }
+
     /// Encode a complete presentable frame (B-052): acquire the layer's next
     /// drawable, stage the shared frame-uniforms buffer + per-mesh draw blocks,
     /// encode the lit render pass (indexed triangle draws through the
@@ -1869,79 +2193,14 @@ impl MetalCommandPipeline {
         let Some(drawable) = layer.and_then(|l| l.next_drawable()) else {
             return Ok(None);
         };
-        let frame_ubo = self.ensure_frame_ubo()?;
-        let pipeline_state = self.lit_pipeline_state(1)?;
-        let depth_state = self.depth_stencil_state()?.clone();
-
+        let descriptor = self.build_drawable_render_pass_descriptor(&drawable)?;
         let buffer = self
             .queue
             .inner()
             .commandBuffer()
             .ok_or_else(|| RendererError::VulkanError("MTLCommandBuffer creation failed".to_string()))?;
 
-        let descriptor = self.build_drawable_render_pass_descriptor(&drawable)?;
-        let encoder = buffer
-            .renderCommandEncoderWithDescriptor(&descriptor)
-            .ok_or_else(|| {
-                RendererError::VulkanError("MTLRenderCommandEncoder creation failed".to_string())
-            })?;
-
-        for draw in draws {
-            // Stage the per-mesh draw block (model/normal/diffuse, buffers 4-6).
-            self.set_mesh_draw_block(draw.slot_idx, draw.model, &draw.normal_cols, draw.diffuse)?;
-        }
-
-        // SAFETY: each draw's index_count matches the bound index buffer's
-        // byte length; the draw block buffers are the sizes staged above.
-        unsafe {
-            encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-            encoder.setCullMode(objc2_metal::MTLCullMode::None);
-            encoder.setDepthStencilState(Some(&depth_state));
-            encoder.setRenderPipelineState(&pipeline_state);
-            // Shared FrameUniforms for both stages (MSL buffer(3)): bind via a
-            // real MTLBuffer (setVertexBuffer), not inline setVertexBytes —
-            // the inline path is capped at 4 KiB per stage on AGX (abort beyond).
-            encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
-            encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
-            for draw in draws {
-                let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
-                    continue;
-                };
-                let Some(block) = self.mesh_uniform_blocks.get(&draw.slot_idx) else {
-                    continue;
-                };
-                // Bind the mesh's interleaved vertex buffer (MSL buffer 0),
-                // the per-draw DrawBlock (MSL buffer(4) for both stages), and
-                // the instance buffer (buffer 1) via real MTLBuffers — inline
-                // setVertexBytes aborts on AGX beyond its small per-stage cap.
-                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
-                encoder.setVertexBuffer_offset_atIndex(Some(&block), 0, 4);
-                encoder.setFragmentBuffer_offset_atIndex(Some(&block), 0, 4);
-                if draw.instance_count > 0 {
-                    // Per-instance model matrix buffer (MSL buffer 1).
-                    if let Some(inst) = self.instance_buffers.get(&draw.slot_idx) {
-                        encoder.setVertexBuffer_offset_atIndex(Some(inst), 0, 1);
-                    }
-                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
-                        objc2_metal::MTLPrimitiveType::Triangle,
-                        draw.index_count as NSUInteger,
-                        objc2_metal::MTLIndexType::UInt32,
-                        &mesh_buffers.index_buffer,
-                        0,
-                        draw.instance_count as NSUInteger,
-                    );
-                } else {
-                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
-                        objc2_metal::MTLPrimitiveType::Triangle,
-                        draw.index_count as NSUInteger,
-                        objc2_metal::MTLIndexType::UInt32,
-                        &mesh_buffers.index_buffer,
-                        0,
-                    );
-                }
-            }
-            encoder.endEncoding();
-        }
+        self.encode_lit_pass_into_buffer(&buffer, &descriptor, draws)?;
 
         buffer.commit();
         buffer.waitUntilCompleted();
@@ -1957,15 +2216,16 @@ impl MetalCommandPipeline {
     /// Build a color render pass descriptor targeting a CAMetalDrawable's
     /// texture (B-052 on-screen path), clearing to the sky-blue base.
     ///
-    /// B-057: also attaches a Depth32Float depth texture (recreated when the
-    /// drawable extent changes) so the depth test/write actually occlude —
-    /// without a depth attachment, overlapping meshes render in arbitrary
-    /// order (the on-screen smear/z-fighting bug).
+    /// B-057: also attaches a Depth32Float depth texture sized to the actual
+    /// drawable texture dimensions so color and depth always match across
+    /// resizes and Retina scale changes.
     fn build_drawable_render_pass_descriptor(
         &mut self,
         drawable: &MetalDrawable,
     ) -> Result<Retained<MTLRenderPassDescriptor>, RendererError> {
         let texture = drawable.texture();
+        let tex_w = texture.width() as u32;
+        let tex_h = texture.height() as u32;
         let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
         let color = objc2_metal::MTLRenderPassColorAttachmentDescriptor::new();
         color.setTexture(Some(&texture));
@@ -1983,8 +2243,8 @@ impl MetalCommandPipeline {
                 .colorAttachments()
                 .setObject_atIndexedSubscript(Some(&color), 0);
         }
-        // Depth attachment (B-057).
-        let depth_texture = self.ensure_depth_attachment()?;
+        // Depth attachment (B-057), always matching the drawable's pixel extent.
+        let depth_texture = self.ensure_depth_attachment_for_extent(tex_w, tex_h)?;
         let depth = descriptor.depthAttachment();
         depth.setTexture(Some(&depth_texture));
         depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
@@ -1993,20 +2253,19 @@ impl MetalCommandPipeline {
         Ok(descriptor)
     }
 
-    /// Lazily (re)create the Depth32Float depth attachment for the current
-    /// drawable extent. Cached per (width, height); resized on demand.
-    fn ensure_depth_attachment(
+    /// Lazily (re)create the Depth32Float depth attachment for `(width, height)`.
+    fn ensure_depth_attachment_for_extent(
         &mut self,
+        width: u32,
+        height: u32,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
         use objc2_metal::MTLTextureDescriptor;
-        let (width, height) = self.drawable_extent;
         if width == 0 || height == 0 {
             return Err(RendererError::VulkanError(
                 "cannot create depth attachment: drawable extent is zero".to_string(),
             ));
         }
-        let cached = self.depth_attachment.as_ref();
-        if let Some((w, h, tex)) = cached {
+        if let Some((w, h, tex)) = self.depth_attachment.as_ref() {
             if *w == width && *h == height {
                 return Ok(tex.clone());
             }
@@ -2352,6 +2611,7 @@ impl MetalCommandPipeline {
         let attachments = descriptor.colorAttachments();
         let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
         attachment.setPixelFormat(color_format);
+        descriptor.setDepthAttachmentPixelFormat(objc2_metal::MTLPixelFormat::Depth32Float);
         self.device
             .inner()
             .newRenderPipelineStateWithDescriptor_error(&descriptor)

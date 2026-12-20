@@ -3044,14 +3044,79 @@ impl Renderer {
         #[cfg(not(target_os = "macos"))]
         let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
         #[cfg(target_os = "macos")]
-        let mesh_infos: Vec<MeshRenderInfo> = Vec::new();
+        let (mesh_infos, texture_names) = {
+            let decoded_images = decode_scene_images_parallel(&scene.images);
+            let mut tex_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
+            let mut texture_by_name: HashMap<String, usize> =
+                HashMap::with_capacity(decoded_images.len());
+            vulkan.upload_texture_slot(0, false, &[255, 255, 255, 255], 1, 1)?;
+            tex_names.push(Some("__default_white__".to_string()));
+            for (img, decoded_opt) in scene.images.iter().zip(decoded_images) {
+                if let Some(decoded) = decoded_opt {
+                    let idx = tex_names.len();
+                    vulkan.upload_texture_slot(
+                        idx,
+                        false,
+                        &decoded.pixels,
+                        decoded.width,
+                        decoded.height,
+                    )?;
+                    texture_by_name.insert(img.name.clone(), idx);
+                    tex_names.push(Some(img.name.clone()));
+                }
+            }
+
+            let mut infos = Vec::with_capacity(scene.meshes.len());
+            for (i, mesh) in scene.meshes.iter().enumerate() {
+                let transform = *mesh.matrix.borrow();
+                let index_count = vulkan.upsert_mesh_slot(
+                    i,
+                    true,
+                    mesh,
+                    transform,
+                    compute_normal_matrix_cols(transform),
+                )?;
+                let mat = scene.materials.get(mesh.material_index);
+                let mat_opt = mat.map(|_| mesh.material_index);
+                let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+                let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+                let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
+                let is_blank_name =
+                    tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
+                let tex_idx = if tex_name.is_empty() {
+                    0
+                } else {
+                    texture_by_name.get(tex_name).copied().unwrap_or(0)
+                };
+                let has_custom_texture = !is_blank_name && tex_idx > 0;
+                infos.push(MeshRenderInfo {
+                    first_index: 0,
+                    index_count,
+                    texture_index: tex_idx,
+                    material_index: mat_opt,
+                    alpha_mode,
+                    material_diffuse: [
+                        diffuse[0],
+                        diffuse[1],
+                        diffuse[2],
+                        if has_custom_texture { 1.0 } else { 0.0 },
+                    ],
+                    alive: true,
+                    has_custom_buffers: false,
+                });
+            }
+            (infos, tex_names)
+        };
         let mesh_slots = SlotTable::new(mesh_infos.len());
-        #[cfg(target_os = "macos")]
-        let texture_slot_count = 0usize;
         #[cfg(not(target_os = "macos"))]
         let texture_slot_count = vulkan.textures.len();
+        #[cfg(not(target_os = "macos"))]
         let texture_slots = SlotTable::new(texture_slot_count);
+        #[cfg(not(target_os = "macos"))]
         let mut texture_names = vec![None; texture_slot_count];
+        #[cfg(target_os = "macos")]
+        let texture_slots = SlotTable::new(texture_names.len());
+        #[cfg(not(target_os = "macos"))]
         if !texture_names.is_empty() {
             texture_names[0] = Some("__default_white__".to_string());
         }
