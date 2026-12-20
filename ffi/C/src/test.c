@@ -40,10 +40,10 @@ int main(int argc, char** argv) {
     const int height = 480;
     const char* scene_path = (argc > 1) ? argv[1] : find_test_scene();
 
-    Display display = create_hidden_display(width, height, "Quick3D C FFI Test");
+    Display* display = create_hidden_display(width, height, "Quick3D C FFI Test");
     assert(display != NULL);
 
-    Camera camera = create_camera((float)width, (float)height);
+    Camera* camera = create_camera((float)width, (float)height);
     assert(camera != NULL);
     camera = camera_move_backward(camera, 8.0f);
     camera = camera_move_forward(camera, 1.0f);
@@ -52,12 +52,12 @@ int main(int argc, char** argv) {
     camera = camera_aim(camera, 15.0, -10.0);
     assert(camera != NULL);
 
-    Shader shader = shader_default(display);
+    Shader* shader = shader_default(display);
     assert(shader != NULL);
     assert(shader_source_is_valid("void main(){}", "void main(){}", display));
     assert(!shader_source_is_valid("", "", display));
 
-    EventBuffer events = get_events(display);
+    EventBuffer* events = get_events(display);
     assert(events != NULL);
     assert(!display_closed(events));
     assert(!key_pressed(events, ESCAPE));
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     free_events(events);
 
     if (scene_path != NULL && file_exists(scene_path)) {
-        Renderer renderer = create_renderer_from_compressed_binary(scene_path, display);
+        Renderer* renderer = create_renderer_from_compressed_binary(scene_path, display);
         assert(renderer != NULL);
         render(renderer, shader, camera, display);
         free_renderer(renderer);

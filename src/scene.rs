@@ -232,11 +232,7 @@ impl Scene {
             let name = read_string_be(r)?;
             let diffuse = read_f32_seq::<R, 3>(r)?;
             let diffuse_texname = read_string_be(r)?;
-            materials.push(Material {
-                name,
-                diffuse,
-                diffuse_texname,
-            });
+            materials.push(Material::new(name, diffuse, diffuse_texname));
         }
 
         let num_meshes = check_len(read_u64_be(r)?, MAX_SCENE_ITEMS, "mesh count")?;
@@ -395,11 +391,7 @@ impl Scene {
                 f32::from_le_bytes(dbuf[8..12].try_into().unwrap()),
             ];
             let diffuse_texname = read_string_le(r)?;
-            materials.push(Material {
-                name,
-                diffuse,
-                diffuse_texname,
-            });
+            materials.push(Material::new(name, diffuse, diffuse_texname));
         }
 
         let num_meshes = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "mesh count")?;
@@ -571,11 +563,7 @@ mod tests {
 
     fn sample_indexed_scene() -> Scene {
         Scene {
-            materials: vec![Material {
-                name: "checker".to_string(),
-                diffuse: [0.9, 0.75, 0.5],
-                diffuse_texname: "checker.png".to_string(),
-            }],
+            materials: vec![Material::new("checker", [0.9, 0.75, 0.5], "checker.png")],
             meshes: vec![Mesh {
                 name: "triangle".to_string(),
                 vertices: vec![

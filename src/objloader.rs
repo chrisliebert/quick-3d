@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
 
-use crate::common::{calculate_bounding_sphere, ImageBlob, Material, Mesh, Vertex8f32};
+use crate::common::{calculate_bounding_sphere, AlphaMode, ImageBlob, Material, Mesh, Vertex8f32};
 use crate::scene::{Scene, SceneError};
 
 const MODEL_DIR: &str = "models";
@@ -314,19 +314,59 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             }
         }
 
-        materials.push(Material {
-            name: m.name.clone(),
-            diffuse: m.diffuse.unwrap_or([0.8, 0.8, 0.8]),
-            diffuse_texname: resolved_tex,
-        });
+        let normal_texname = m
+            .normal_texture
+            .as_deref()
+            .or_else(|| m.unknown_param.get("map_Bump").map(|s| s.as_str()))
+            .or_else(|| m.unknown_param.get("norm").map(|s| s.as_str()))
+            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .unwrap_or_default();
+        let roughness_texname = m
+            .unknown_param
+            .get("map_Pr")
+            .map(|s| s.as_str())
+            .or(m.shininess_texture.as_deref())
+            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .unwrap_or_default();
+        let metallic_texname = m
+            .unknown_param
+            .get("map_Pm")
+            .map(|s| s.as_str())
+            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .unwrap_or_default();
+
+        let opacity = m.dissolve.unwrap_or(1.0).clamp(0.0, 1.0);
+        let alpha_mode = if opacity < 0.999 {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        };
+        let roughness_factor = m
+            .unknown_param
+            .get("Pr")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.85)
+            .clamp(0.04, 1.0);
+        let metallic_factor = m
+            .unknown_param
+            .get("Pm")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+
+        let mut mat = Material::new(m.name.clone(), m.diffuse.unwrap_or([0.8, 0.8, 0.8]), resolved_tex);
+        mat.normal_texname = normal_texname;
+        mat.roughness_texname = roughness_texname;
+        mat.metallic_texname = metallic_texname;
+        mat.metallic_factor = metallic_factor;
+        mat.roughness_factor = roughness_factor;
+        mat.opacity = opacity;
+        mat.alpha_mode = alpha_mode;
+        materials.push(mat);
     }
 
     let default_mat_index = materials.len();
-    materials.push(Material {
-        name: "__default__".to_string(),
-        diffuse: [0.85, 0.80, 0.65],
-        diffuse_texname: String::new(),
-    });
+    materials.push(Material::new("__default__", [0.85, 0.80, 0.65], ""));
 
     let mut meshes = Vec::with_capacity(models.len());
     for mut model in models {

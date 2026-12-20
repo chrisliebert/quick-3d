@@ -75,14 +75,14 @@ int main(int argc, char** argv) {
     }
 
     /* Create hidden display during Vulkan & scene initialization, then reveal. */
-    Display display = create_hidden_display(screen_width, screen_height, "Quick3D C Example (Vulkan)");
-    Shader shader = shader_default(display);
-    Renderer renderer = is_compressed
+    Display* display = create_hidden_display(screen_width, screen_height, "Quick3D C Example (Vulkan)");
+    Shader* shader = shader_default(display);
+    Renderer* renderer = is_compressed
         ? create_renderer_from_compressed_binary(scene_path, display)
         : create_renderer_from_binary(scene_path, display);
 
     /* Position camera in an elevated 3/4 view matching the modernized Rust example. */
-    Camera camera = create_camera((float)screen_width, (float)screen_height);
+    Camera* camera = create_camera((float)screen_width, (float)screen_height);
     camera = camera_aim(camera, 50.0, -28.0);
     camera = camera_move_backward(camera, 12.5f);
 
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     while (running) {
         render(renderer, shader, camera, display);
 
-        EventBuffer events = get_events(display);
+        EventBuffer* events = get_events(display);
         if (display_closed(events) || key_pressed(events, ESCAPE)) {
             running = false;
         }

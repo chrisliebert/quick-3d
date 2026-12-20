@@ -2,6 +2,8 @@
 
 public class Display extends Quick3DNativeWrapper {
 
+	private SWIGTYPE_p_Display data = null;
+
 	public Display(int screenWidth, int screenHeight, String title) {
 		this(screenWidth, screenHeight, title, true);
 	}
@@ -22,6 +24,23 @@ public class Display extends Quick3DNativeWrapper {
 
 	public static Display createHidden(int screenWidth, int screenHeight, String title) {
 		return new Display(screenWidth, screenHeight, title, false);
+	}
+
+	private SWIGTYPE_p_Display requireOpen() {
+		return requireOpen(data);
+	}
+
+	public SWIGTYPE_p_Display getPointer() {
+		return data;
+	}
+
+	public SWIGTYPE_p_void getVoidPointer() {
+		return (data == null) ? null : new SWIGTYPE_p_void(SWIGTYPE_p_Display.getCPtr(data), false);
+	}
+
+	@Override
+	public boolean isDisposed() {
+		return data == null;
 	}
 
 	@Override

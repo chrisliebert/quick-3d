@@ -144,11 +144,11 @@ impl DBLoader {
                 let diffuse_r: f64 = row.get(1)?;
                 let diffuse_g: f64 = row.get(2)?;
                 let diffuse_b: f64 = row.get(3)?;
-                Ok(Material {
-                    name: row.get(0)?,
-                    diffuse: [diffuse_r as f32, diffuse_g as f32, diffuse_b as f32],
-                    diffuse_texname: row.get(4)?,
-                })
+                Ok(Material::new(
+                    row.get::<_, String>(0)?,
+                    [diffuse_r as f32, diffuse_g as f32, diffuse_b as f32],
+                    row.get::<_, String>(4)?,
+                ))
             })
             .map_err(DBLoaderError::DBError)?;
 

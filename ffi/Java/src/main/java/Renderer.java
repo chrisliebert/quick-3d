@@ -2,8 +2,9 @@
 
 public class Renderer extends Quick3DNativeWrapper {
 	private final Display display;
+	private SWIGTYPE_p_Renderer data = null;
 
-	private Renderer(SWIGTYPE_p_void ptr, Display display) {
+	private Renderer(SWIGTYPE_p_Renderer ptr, Display display) {
 		if (ptr == null) {
 			throw new IllegalStateException("Failed to create quick3d Renderer");
 		}
@@ -74,7 +75,7 @@ public class Renderer extends Quick3DNativeWrapper {
 		);
 	}
 
-	public static Renderer fromDbLoader(SWIGTYPE_p_void dbLoader, Display display) {
+	public static Renderer fromDbLoader(SWIGTYPE_p_DBLoader dbLoader, Display display) {
 		if (dbLoader == null) {
 			throw new IllegalArgumentException("DBLoader pointer must not be null");
 		}
@@ -95,6 +96,19 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_skybox_enabled(requireOpen());
 	}
 
+	private SWIGTYPE_p_Renderer requireOpen() {
+		return requireOpen(data);
+	}
+
+	public SWIGTYPE_p_Renderer getPointer() {
+		return data;
+	}
+
+	@Override
+	public boolean isDisposed() {
+		return data == null;
+	}
+
 	@Override
 	public void dispose() {
 		if (data != null) {
@@ -104,7 +118,7 @@ public class Renderer extends Quick3DNativeWrapper {
 	}
 
 	public void render(Shader shader, Camera camera) {
-		SWIGTYPE_p_void rendererPtr = requireOpen();
+		SWIGTYPE_p_Renderer rendererPtr = requireOpen();
 		if (display.isDisposed()) {
 			throw new IllegalStateException("Display has already been disposed");
 		}

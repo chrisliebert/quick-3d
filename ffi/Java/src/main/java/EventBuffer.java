@@ -2,6 +2,8 @@
 
 public class EventBuffer extends Quick3DNativeWrapper {
 
+	private SWIGTYPE_p_EventBuffer data = null;
+
 	public static final class MousePosition {
 		public final int x;
 		public final int y;
@@ -20,6 +22,19 @@ public class EventBuffer extends Quick3DNativeWrapper {
 		if (data == null) {
 			throw new IllegalStateException("Failed to poll EventBuffer from Display");
 		}
+	}
+
+	private SWIGTYPE_p_EventBuffer requireOpen() {
+		return requireOpen(data);
+	}
+
+	public SWIGTYPE_p_EventBuffer getPointer() {
+		return data;
+	}
+
+	@Override
+	public boolean isDisposed() {
+		return data == null;
 	}
 
 	@Override
@@ -50,7 +65,7 @@ public class EventBuffer extends Quick3DNativeWrapper {
 		if (keycode == null) {
 			return false;
 		}
-		return quick3dwrapper.key_pressed(requireOpen(), keycode);
+		return quick3dwrapper.key_pressed(requireOpen(), keycode.swigValue());
 	}
 
 	public boolean key_released(KeyCode keycode) {
@@ -61,7 +76,7 @@ public class EventBuffer extends Quick3DNativeWrapper {
 		if (keycode == null) {
 			return false;
 		}
-		return quick3dwrapper.key_released(requireOpen(), keycode);
+		return quick3dwrapper.key_released(requireOpen(), keycode.swigValue());
 	}
 
 	public boolean isMousePressedLeft() {
