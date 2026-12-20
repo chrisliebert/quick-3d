@@ -10,7 +10,7 @@ multiple GPU backends without changing user code.
 | Backend | Target Platforms | Status |
 | :--- | :--- | :--- |
 | **Vulkan 1.2** (`ash 0.38`) | Linux, Windows, Android | **Supported** (default on Linux, Windows, Android) |
-| **Apple Metal** (`objc2-metal 0.3`) | macOS (Apple Silicon / Cocoa) | **Active (Lit pass)** — default `Renderer::new` backend on macOS (`CAMetalLayer`, `Depth32Float`, `RGBA8Unorm` textures, MSL shaders, `CullBvh`/`RenderStats`); shadows, skybox, MSAA > 1, and overlays remain in progress |
+| **Apple Metal** (`objc2-metal 0.3`) | macOS (Apple Silicon / Cocoa) | **Active (Lit + Skybox + Alpha)** — default backend in `Renderer::new`, `Renderer::from_window_handle`, and `Renderer::from_raw_handles` on macOS (`CAMetalLayer`, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, MSL shaders, `CullBvh`/`RenderStats`); shadows, MSAA > 1 resolve targets, and overlays remain in progress |
 | **WASM** (`wasm32-unknown-unknown`) | Web browsers | **Supported (lib + demo)** — `quick3d` lib builds with `--no-default-features`, plus `wasm_triangle` WebGL2 example (`--features wasm-export`); full `Renderer` web backend parity is **Planned** |
 
 > Items marked **In progress** or **Planned** below are not yet wired into the
@@ -51,66 +51,94 @@ and supports external view embedding via `MetalCanvasHandle`
 
 ### Current repository state
 
-`Renderer::new` ([`src/renderer.rs`](../src/renderer.rs)) automatically selects
-`MetalSurface` on `#[cfg(target_os = "macos")]`, so `Renderer::backend_name()`
-returns `"metal"` on macOS and `"vulkan"` on other native targets.
-`src/lib.rs` also re-exports `MetalSurface` on macOS.
+`Renderer::new`, `Renderer::from_window_handle`, and `Renderer::from_raw_handles`
+([`src/renderer.rs`](../src/renderer.rs)) automatically select `MetalSurface` on
+`#[cfg(target_os = "macos")]` (via `Renderer::build_with_metal_surface`), so
+`Renderer::backend_name()` returns `"metal"` on macOS and `"vulkan"` on other
+native targets. `src/lib.rs` also re-exports `MetalSurface` on macOS.
 
 What is implemented and running on screen today:
 
 * **Window & external surface integration (`MetalSurface`)**:
-  * Standalone `winit` windows attach a `CAMetalLayer` to the AppKit `NSView`
-    via `raw_window_metal::Layer::from_ns_view` and bind
-    `MTLCreateSystemDefaultDevice()` (`MetalSurface::from_window` /
+  * Standalone `winit` windows (`Renderer::new`) and external window handles
+    (`Renderer::from_window_handle` / `Renderer::from_raw_handles`) attach a
+    `CAMetalLayer` to the AppKit `NSView` via `raw_window_metal::Layer::from_ns_view`
+    and bind `MTLCreateSystemDefaultDevice()` (`MetalSurface::from_window` /
     `attach_from_window`).
-  * External embedding via `MetalSurface::from_canvas_handle` and
+  * External Metal layer embedding via `MetalSurface::from_canvas_handle` and
     `MetalCanvasHandle { device, layer, extent }` (`id<MTLDevice>`,
     `CAMetalLayer`), plus headless/detached creation via
-    `MetalSurface::new_detached`. *(Note: `Renderer::from_window_handle` /
-    `Renderer::from_raw_handles` still routes to `VulkanState::new_from_raw_handles`.)*
-* **Resource & command pipeline (`MetalCommandPipeline`)**:
-  * `MTLCommandQueue`, shared-storage `Vertex8f32` (32-byte stride:
-    `packed_float3` position/normal, `packed_float2` texcoord) and `u32` index
-    buffers (synthesizing sequential indices for non-indexed meshes), plus
-    per-instance `Mat4` buffers (`set_instances`).
-  * Shared 288-byte `MetalFrameUniforms` buffer (`buffer(3)`: `projection`,
-    `view`, `lightSpaceMatrix`, `lightPos`, `cameraPos`, and
-    `cameraSpaceMatrix` keeping Y-up and remapping Z from `[-1, 1]` to `[0, 1]`)
-    and per-draw `MetalDrawBlock` (`buffer(4)`: `model`, `normalCols`, `diffuse`).
-  * **Depth attachment (B-057)**: `ensure_depth_attachment_for_extent` caches a
-    `MTLPixelFormat::Depth32Float` `MTLTexture` (`MTLStorageMode::Private`)
-    matched to the `CAMetalDrawable` pixel dimensions (recreated on resize /
-    Retina scale changes), bound with `MTLDepthStencilState` (`Less`, depth
-    write enabled) and `StoreAction::DontCare`.
-  * **Texture sampling (B-058)**: `Renderer::new` on macOS decodes scene images
-    and uploads `MTLPixelFormat::RGBA8Unorm` textures via
-    `upload_texture_slot` (plus a `1×1` white fallback texture and linear-repeat
-    `MTLSamplerState`), and `quick3d_lit_fragment` samples `diffuseTex`
-    (`[[texture(0)]]`, `diffuseSampler [[sampler(0)]]`).
-  * **`CAMetalDrawable` presentation**: `encode_presentable_frame` acquires
-    `nextDrawable()`, encodes indexed lit draws, commits/waits on the
-    `MTLCommandBuffer`, and calls `drawable.present()`.
+    `MetalSurface::new_detached`.
+* **Triple-buffered command & ring pipeline (`MetalCommandPipeline`)**:
+  * `MTLCommandQueue` with `METAL_FRAMES_IN_FLIGHT = 3` (`frame_ubo_ring` and
+    256-byte aligned per-draw `draw_block_ring`), bounded by `in_flight_buffers`
+    so the CPU only drains the oldest queued command buffer when all 3 slots
+    are in flight.
+  * Non-blocking presentation (`buffer.presentDrawable` + `buffer.commit`)
+    paired with `CAMetalLayer::nextDrawable`.
+  * Shared-storage `Vertex8f32` (32-byte stride: `packed_float3`
+    position/normal, `packed_float2` texcoord) and `u32` index buffers
+    (synthesizing sequential `0..n` indices for non-indexed meshes), plus
+    per-instance `Mat4` buffers (`set_instances` / `buffer(1)`).
+  * 288-byte `MetalFrameUniforms` (`buffer(3)`: `projection`, `view`,
+    `lightSpaceMatrix`, `lightPos`, `cameraPos`, and `cameraSpaceMatrix` keeping
+    Y-up and remapping Z from `[-1, 1]` to `[0, 1]`) and `MetalDrawBlock`
+    (`buffer(4)`: `model`, `normalCols`, `diffuse`, plus packed alpha/cutout
+    parameters in `normalCols[3]`).
+* **Zero-allocation frame planning & state deduplication**:
+  * `MetalSurface::render_frame` reuses per-surface scratch buffers
+    (`CullScratch`, visible/opaque/blended/draw lists), sorts opaque draws by
+    `texture_index`, and skips redundant `MTLRenderCommandEncoder` vertex,
+    instance, and fragment texture bindings.
+* **Depth attachment**:
+  * `ensure_depth_attachment_for_extent` caches a `MTLPixelFormat::Depth32Float`
+    `MTLTexture` (`MTLStorageMode::Private`) matched to the `CAMetalDrawable`
+    pixel dimensions (recreated on resize / Retina scale changes), bound with
+    `MTLDepthStencilState` (`Less`, depth write enabled) and
+    `StoreAction::DontCare` (`build_msaa_render_pass_descriptor` also binds
+    the depth attachment when constructing MSAA pass descriptors).
+* **Texture sampling**:
+  * `Renderer::build_with_metal_surface` decodes scene images in parallel and
+    uploads `MTLPixelFormat::RGBA8Unorm` textures via `upload_texture_slot`
+    (plus a `1×1` white fallback texture and linear-repeat `MTLSamplerState`),
+    sampled in `quick3d_lit_fragment` using FP16 (`half4`) math.
+* **Transparency (`AlphaMode::Mask` & `AlphaMode::Blend`)**:
+  * `AlphaMode::Mask` performs fragment alpha cutout (`discard_fragment()`).
+  * `AlphaMode::Blend` draws back-to-front after opaque meshes and the skybox
+    using `lit_blend_pipeline_states` and `blend_depth_stencil` (`Less`,
+    depth write disabled).
+* **Skybox pass (Procedural & Cubemap)**:
+  * `Renderer::build_with_metal_surface` loads cubemap faces from
+    `textures/skybox/` (`set_skybox_cubemap`) or activates the procedural
+    atmospheric skybox (`use_procedural_skybox`), and respects
+    `Renderer::set_skybox_cubemap_faces` and `Renderer::set_skybox_enabled`.
+  * `quick3d_skybox` renders after opaque meshes and before blended draws with
+    `LessEqual` depth test (`depthWrite = false`) and `clipPos.xyww` early-Z
+    rejection, matching Vulkan's Rayleigh/Mie sky, domain-warped FBM clouds,
+    and `texturecube<half>` cubemap sampling.
 * **MSL shader pipeline ([`src/backend/metal_shaders.rs`](../src/backend/metal_shaders.rs))**:
   * Compiled at runtime by the Metal framework via
     `MTLDevice::newLibraryWithSource:options:error:` (`compile_all_msl_libraries`),
-    avoiding an external SPIR-V transpiler dependency.
-  * `all_msl_libraries()` compiles 4 libraries: `quick3d_lit` (active in
-    `render_frame`, providing textured/diffuse directional + hemisphere
-    lighting), plus `quick3d_shadow_depth`, `quick3d_skybox`, and
-    `quick3d_overlay` (compiled and unit-tested, not yet wired into
-    `render_frame`).
+    avoiding MoltenVK or external SPIR-V transpiler dependencies.
+  * `all_msl_libraries()` compiles 4 libraries: `quick3d_lit` and
+    `quick3d_skybox` (both active in `render_frame`), plus
+    `quick3d_shadow_depth` and `quick3d_overlay` (compiled and unit-tested,
+    not yet wired into `render_frame`).
 * **Scene graph, `CullBvh`, and `RenderStats` parity**:
-  * `MetalSurface::render_frame` syncs moved mesh transforms, refits `CullBvh`,
-    performs SIMD frustum culling (`frustum_query`), plans opaque-then-blended
-    draw order (`plan_metal_draw_list`), and populates `RenderStats`
+  * `MetalSurface::render_frame` syncs moved mesh matrices, refits `CullBvh`,
+    performs SIMD frustum culling (`frustum_query`), and populates `RenderStats`
     (`visible_objects`, `total_objects`, `culled_objects`, `draw_calls`,
     `visible_triangles`, `cpu_frame_ms`).
-* **macOS CI**:
+* **macOS validation, tests & CI**:
+  * Headless GPU and offscreen visual-parity tests run via `cargo test`
+    (`src/backend/metal.rs`, [`tests/metal_parity.rs`](../tests/metal_parity.rs),
+    [`tests/metal_culling_stats.rs`](../tests/metal_culling_stats.rs), and
+    [`tests/metal_visual_parity.rs`](../tests/metal_visual_parity.rs)).
+  * Enable Apple's Metal API validation layer locally with
+    `MTL_DEBUG_LAYER=1 cargo test` or `MTL_DEBUG_LAYER=1 cargo run --example example`.
   * [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs a
     `build-and-test-macos` job (`macos-latest`) executing `cargo check --examples`
-    and headless `cargo test` (including `src/backend/metal.rs` device/GPU
-    tests, [`tests/metal_parity.rs`](../tests/metal_parity.rs), and
-    [`tests/metal_culling_stats.rs`](../tests/metal_culling_stats.rs)).
+    and headless `cargo test`.
 
 ### Remaining parity work (In progress / Planned)
 
@@ -118,43 +146,38 @@ What is implemented and running on screen today:
   shadow depth pass is encoded yet (`shadow_pass_rendered: false`,
   `mark_shadow_dirty()` is a no-op, and `quick3d_lit_fragment` does not sample a
   shadow map).
-* **Skybox pass**: `quick3d_skybox` MSL is a gradient placeholder and is not
-  encoded in `render_frame`; `set_skybox_cubemap` stores bytes on `MetalSurface`
-  without binding a cubemap `MTLTexture` yet (`cubemap_dims()` returns `None`),
-  and the viewport clears to a sky-blue base color (`0.38, 0.68, 0.92, 1.0`).
-* **MSAA (`4x` / `2x`)**: `build_lit_pipeline` accepts a `sample_count` and
-  `build_msaa_render_pass_descriptor` exists, but `render_frame` currently runs
-  with `msaa_samples: 1` and renders directly to the drawable without
-  multisample resolve textures.
-* **Editor overlays**: `quick3d_overlay` MSL compiles, but `set_overlay_batch`,
-  `clear_overlay`, and `set_selected_mesh_indices` on `MetalSurface` are stubs.
-* **Full PBR & alpha-blend PSO state**: Metal's lit pass uses `Vertex8f32`
-  with diffuse texture/color and directional + hemisphere lighting (rather than
-  Vulkan's `VertexPbr` Cook-Torrance GGX + normal/roughness/metallic maps), and
-  `plan_metal_draw_list` sorts `AlphaMode::Blend` meshes back-to-front without
-  alpha-blend attachment state configured on `build_lit_pipeline` yet.
+* **MSAA (`4x` / `2x`)**: `build_lit_pipeline` and
+  `build_msaa_render_pass_descriptor` support multisample descriptors, but
+  `render_frame` currently runs at `msaa_samples: 1` without multisample resolve
+  textures.
+* **Editor overlays**: `quick3d_overlay` MSL compiles (`packed_float3`,
+  column-major `viewProj`), but `set_overlay_batch`, `clear_overlay`, and
+  `set_selected_mesh_indices` on `MetalSurface` are stubs.
+* **Full PBR maps**: Metal's lit pass uses `Vertex8f32` with diffuse
+  texture/color, opacity/cutout, and directional + hemisphere lighting rather
+  than Vulkan's `VertexPbr` Cook-Torrance GGX + normal/roughness/metallic maps.
 
 ### Feature-parity matrix: Vulkan vs Metal
 
 | Feature | Vulkan | Metal | Notes |
 | :--- | :---: | :---: | :--- |
 | Indexed vertex/index buffers | Supported | Supported | Metal synthesizes sequential `0..n` indices for non-indexed meshes |
-| Swapchain presentation | Supported | Supported | `CAMetalLayer::nextDrawable` + `drawable.present()` |
-| Depth buffer (`Depth32Float` / `D32_SFLOAT`) | Supported | Supported | B-057: drawable-sized `Depth32Float` attachment, recreated on resize |
-| Diffuse texture sampling (`RGBA8Unorm`) | Supported | Supported | B-058: `upload_texture_slot` + `diffuseTex`/`diffuseSampler` + `1×1` white fallback |
+| Swapchain presentation | Supported | Supported | Triple-buffered rings + `CAMetalLayer::nextDrawable` + `presentDrawable` |
+| Depth buffer (`Depth32Float` / `D32_SFLOAT`) | Supported | Supported | Drawable-sized `Depth32Float` attachment, recreated on resize |
+| Diffuse texture sampling (`RGBA8Unorm`) | Supported | Supported | `upload_texture_slot` + `diffuseTex`/`diffuseSampler` + `1×1` white fallback |
+| Transparency (`AlphaMode::Mask` / `Blend`) | Supported | Supported | `discard_fragment()` cutout + back-to-front `lit_blend_pipeline_states` |
+| Procedural skybox | Supported | Supported | Rayleigh/Mie + domain-warped clouds (`quick3d_skybox`) with early-Z depth |
+| Cubemap skybox | Supported | Supported | Loads `textures/skybox/` or `Renderer::set_skybox_cubemap_faces` via `texturecube<half>` |
 | Instanced draws | Supported | Supported | Per-instance `Mat4` buffer at `buffer(1)` + identity fallback |
 | SIMD BVH frustum culling (`CullBvh`) | Supported | Supported | Shared `SceneGraph` + `CullBvh` + `frustum_query` traversal |
 | `RenderStats` telemetry | Supported | Supported | `visible_objects`, `total_objects`, `culled_objects`, `draw_calls`, `visible_triangles`, `cpu_frame_ms` |
 | Standalone `winit` window | Supported | Supported | `Renderer::new` selects `MetalSurface::from_window` on macOS |
+| Embedded surface (external handle) | Supported (`Renderer::from_window_handle`) | Supported (`Renderer::from_window_handle` / `from_raw_handles` / `MetalSurface::from_canvas_handle`) | `Renderer::from_window_handle`/`from_raw_handles` share `build_with_metal_surface`; `MetalCanvasHandle` wraps `id<MTLDevice>` + `CAMetalLayer` |
 | Resize handling | Supported | Supported | Syncs `CAMetalLayer::setDrawableSize` and recreates depth attachment |
 | PBR maps (normal / roughness / metallic, Cook-Torrance GGX) | Supported | *Planned* | Metal uses `Vertex8f32` diffuse + directional/hemisphere shading today |
-| Transparency (`AlphaMode::Blend` / cutout) | Supported | *In progress* | Back-to-front draw sorting wired (`plan_metal_draw_list`); PSO blend/cutout state planned |
 | MSAA (`4x`/`2x`/`1x`) | Supported | *In progress* | Runs at `1x` (`msaa_samples: 1`); `4x`/`2x` resolve targets not yet wired in `render_frame` |
 | Directional shadow mapping (Poisson PCF) | Supported | *Planned* | `quick3d_shadow_depth` MSL compiles; pass not yet encoded (`shadow_pass_rendered: false`) |
-| Procedural skybox | Supported | *Planned* | `quick3d_skybox` MSL placeholder compiles; pass not yet encoded |
-| Cubemap skybox | Supported | *Planned* | `set_skybox_cubemap` buffers RGBA bytes; cubemap `MTLTexture` pass not yet encoded |
 | Editor overlays (`OverlayBatch`) | Supported | *Planned* | `quick3d_overlay` MSL compiles; `set_overlay_batch` / selection stubs |
-| Embedded surface (external handle) | Supported (`Renderer::from_window_handle`) | Supported (`MetalSurface::from_canvas_handle`) | `MetalCanvasHandle` wraps `id<MTLDevice>` + `CAMetalLayer`; `Renderer::from_window_handle` remains Vulkan |
 | CI job | Supported (Ubuntu, Windows) | Supported (`macos-latest`) | Headless `cargo check --examples` + `cargo test` in `.github/workflows/ci.yml` |
 
 ---
@@ -219,5 +242,5 @@ parity remains **Planned**.
 | Linux | Vulkan 1.2 | Full feature set |
 | Windows | Vulkan 1.2 | Full feature set |
 | Android | Vulkan 1.2 ([guide](android.md)) | Full feature set |
-| macOS | Native Metal (`MetalSurface`, default in `Renderer::new`) | Lit pass, `Depth32Float`, `RGBA8Unorm` textures, `CullBvh`, `RenderStats` active; shadows, skybox, MSAA > 1, overlays in progress |
+| macOS | Native Metal (`MetalSurface`, default in `Renderer::new` / `from_window_handle` / `from_raw_handles`) | Lit pass, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, `CullBvh`, `RenderStats` active; shadows, MSAA > 1, overlays in progress |
 | Web (`wasm32`) | Portable lib (`--no-default-features`) + `wasm_triangle` WebGL2 example | Full `Renderer` web backend parity **Planned** |

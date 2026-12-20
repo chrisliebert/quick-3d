@@ -2,7 +2,7 @@
 
 Copyright (C) 2016–2026 Chris Liebert
 
-A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan 1.2** (`ash 0.38`), `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
+A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulkan 1.2** (`ash 0.38`) on Linux/Windows/Android and **native Apple Metal** (`objc2-metal 0.3`) on macOS, with `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
 
 ![Beach Scene Overview with Vulkan Skybox](docs/screenshots/beach_overview.png)
 *Default coastal diorama rendered with Vulkan MSAA, directional Poisson PCF shadows, SIMD BVH frustum culling, and the built-in procedural atmospheric skybox.*
@@ -31,7 +31,7 @@ A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan
 | **Language Bindings (`ffi/`)** | Modernized (C, Python, Lua, Java) · Legacy (C#) | 52-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), and [`ffi/Java`](ffi/Java) bindings; [`ffi/CSharp`](ffi/CSharp) remains legacy ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
 | **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus `wasm32-unknown-unknown` builds. |
-| **Apple Metal Backend** | Active (Lit pass) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new` on macOS): `CAMetalLayer`, `Depth32Float`, `RGBA8Unorm` texture sampling, MSL shaders, `CullBvh`/`RenderStats`; shadows, skybox, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
+| **Apple Metal Backend** | Active (Lit + Skybox + Alpha) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new`, `from_window_handle`, and `from_raw_handles` on macOS): `CAMetalLayer`, triple-buffered command/uniform rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, runtime MSL shaders, and `CullBvh`/`RenderStats`; shadows, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
 | **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
 ## Language Bindings (`ffi/`)
@@ -51,7 +51,8 @@ A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan
 ### Requirements
 
 * **Rust toolchain** (Edition 2021 — tested on modern `cargo` / `rustc`)
-* **Vulkan runtime / GPU driver** (Vulkan 1.2 capable GPU or software ICD for running examples)
+* **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs))
+* **Linux / Windows / Android (Vulkan 1.2):** Vulkan 1.2 capable GPU or software ICD for running examples
 * **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
 * **CMake + C/C++ compiler + SQLite3** *(optional — only required when enabling `--features sqlite`)*
 
@@ -61,7 +62,7 @@ A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan
 # Check library and example target
 cargo check --examples
 
-# Run headless unit test suite (no window required)
+# Run headless unit test suite (no window required; on macOS add MTL_DEBUG_LAYER=1 to enable Metal validation)
 cargo test
 ```
 
@@ -73,7 +74,7 @@ See [docs/android.md](docs/android.md) and the reference project under [docs/exa
 
 ### Rendering Backends (Vulkan / Metal / WASM)
 
-See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), the active native macOS Metal backend (`MetalSurface`, lit/depth/texture/culling parity + remaining shadow/skybox/MSAA/overlay items), the Vulkan-vs-Metal feature-parity matrix, and the `wasm32-unknown-unknown` quickstart.
+See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), the active native macOS Metal backend (`MetalSurface`, triple-buffered lit/depth/texture/alpha/skybox/culling parity + remaining shadow/MSAA/overlay/PBR items), the Vulkan-vs-Metal feature-parity matrix, and the `wasm32-unknown-unknown` quickstart.
 
 ---
 
@@ -105,7 +106,7 @@ cargo run --features sqlite --example example path/to/scene.db
 
 ### Custom Cubemap Skybox
 
-By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag`). To supply a custom cubemap instead:
+By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag` on Vulkan; `quick3d_skybox` in [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs) on macOS Metal). To supply a custom cubemap instead:
 
 1. Place six square `.png`, `.jpg`/`.jpeg`, `.tga`, or `.bmp` face textures inside `textures/skybox/` using one of the supported naming conventions:
    * `px`, `nx`, `py`, `ny`, `pz`, `nz`
@@ -113,7 +114,7 @@ By default, `Renderer` renders the built-in procedural daytime coastal skybox (`
    * `posx`, `negx`, `posy`, `negy`, `posz`, `negz`
 2. Or upload faces programmatically in Rust via `Renderer::set_skybox_cubemap_faces(&[&px, &nx, &py, &ny, &pz, &nz], size)` (and toggle with `Renderer::set_skybox_enabled` / `Renderer::use_procedural_skybox`).
 
-If modifying GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
+If modifying Vulkan GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
 
 ```bash
 glslc shaders/vulkan.vert -o shaders/vulkan.vert.spv

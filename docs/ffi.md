@@ -33,7 +33,7 @@ cargo build --lib --features sqlite
 - [`ffi/Python/quick3dwrapper.py`](../ffi/Python/quick3dwrapper.py) loads the compiled SWIG extension (`_quick3dwrapper` on `sys.path` or in `QUICK3D_PYTHON_SWIG_DIR`) when available and automatically falls back to `ctypes` against the `quick3d` shared library.
 - Run [`ffi/Python/test.py`](../ffi/Python/test.py):
   - `python -B ffi/Python/test.py --headless` — verifies `KeyCode`, struct wrappers, and all 52 `quick3d.h` exports without opening a GPU/window context.
-  - `python -B ffi/Python/test.py` — exercises hidden-display Vulkan initialization, shader validation, custom shader rendering, OBJ/Q3D2/`test.bin.gz` loading, and skybox toggles.
+  - `python -B ffi/Python/test.py` — exercises hidden-display GPU initialization (Vulkan, or native Metal on macOS), shader validation, custom shader rendering, OBJ/Q3D2/`test.bin.gz` loading, and skybox toggles.
 - Run `python -B ffi/Python/example.py` for the interactive window demo.
 
 ### Lua ([`ffi/Lua`](../ffi/Lua))
