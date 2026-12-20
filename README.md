@@ -30,9 +30,9 @@ A hardware-accelerated 3D rendering framework written in Rust, built on **Vulkan
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
 | **Language Bindings (`ffi/`)** | Modernized (C, Python, Lua, Java) · Legacy (C#) | 52-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), and [`ffi/Java`](ffi/Java) bindings; [`ffi/CSharp`](ffi/CSharp) remains legacy ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
-| **Cross-Platform CI** | Supported | GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu and Windows. |
-| **Apple Metal Backend** | *Planned* | Native macOS Metal backend in design (Sprint S4, GitHub #23) — not yet implemented. See the [backends guide](docs/backends.md) for the planned feature-parity matrix vs Vulkan. |
-| **WASM Export (`wasm32`)** | *Planned* | Web build target planned for Sprint S4 (backlog B-040); no target published yet. See the [backends guide](docs/backends.md#wasm-export-planned--b-040). |
+| **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus `wasm32-unknown-unknown` builds. |
+| **Apple Metal Backend** | Active (Lit pass) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new` on macOS): `CAMetalLayer`, `Depth32Float`, `RGBA8Unorm` texture sampling, MSL shaders, `CullBvh`/`RenderStats`; shadows, skybox, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
+| **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
 ## Language Bindings (`ffi/`)
 
@@ -73,7 +73,7 @@ See [docs/android.md](docs/android.md) and the reference project under [docs/exa
 
 ### Rendering Backends (Vulkan / Metal / WASM)
 
-See [docs/backends.md](docs/backends.md) for the rendering backend overview: current Vulkan 1.2 usage, the planned native macOS Metal backend (GitHub #23 epic, Sprint S4), the Vulkan-vs-Metal feature-parity matrix, and the planned WASM export quickstart. Items marked *planned* there are roadmap, not working functionality.
+See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), the active native macOS Metal backend (`MetalSurface`, lit/depth/texture/culling parity + remaining shadow/skybox/MSAA/overlay items), the Vulkan-vs-Metal feature-parity matrix, and the `wasm32-unknown-unknown` quickstart.
 
 ---
 

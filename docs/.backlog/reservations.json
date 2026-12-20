@@ -1,14 +1,1 @@
-{
-  "tests": {
-    "lane": "L1",
-    "agent": "tests-worker",
-    "scope": "tests/**",
-    "since": "2026-12-20T07:15Z"
-  },
-  "docs": {
-    "lane": "L2",
-    "agent": "docs-worker",
-    "scope": "README.md,docs/**",
-    "since": "2026-12-20T07:15Z"
-  }
-}
+{}
