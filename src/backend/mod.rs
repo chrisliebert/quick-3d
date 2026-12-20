@@ -5,15 +5,26 @@ use glam::Mat4;
 
 use crate::camera::Camera;
 use crate::common::{BoundingSphere, Mesh};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{MeshRenderInfo, OverlayBatch, RenderStats, RendererError};
+#[cfg(target_arch = "wasm32")]
+use crate::renderer_wasm::{MeshRenderInfo, OverlayBatch, RenderStats, RendererError};
 use crate::scene::Scene;
 use crate::scenegraph::{CullBvh, SceneGraph};
 use crate::shader::Shader;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod metal;
+#[cfg(target_os = "macos")]
+pub(crate) mod metal_shaders;
 
 /// Supported rendering backend families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BackendKind {
     Vulkan,
+    #[cfg(target_os = "macos")]
+    Metal,
+    #[cfg(not(target_os = "macos"))]
     #[allow(dead_code)]
     Metal,
 }

@@ -1,0 +1,274 @@
+// Copyright(C) 2016-2026 Chris Liebert
+//
+// WASM-safe subset of the `renderer` module's public API (B-043).
+//
+// The native `crate::renderer` module pulls in `ash`, `ash-window`, `winit`,
+// and `raw-window-handle`, none of which compile for `wasm32-unknown-unknown`
+// (ash 0.38's `loaded` feature requires `libloading`, which is not wasm-compatible).
+// This module exposes the same type names the `backend::RendererBackend` trait and
+// CPU-side consumers (scene graph, BVH, tests) reference, so the portable half of
+// quick-3d (scene loading, scene graph, culling, math) builds for wasm while the
+// GPU backend stays native-only.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+
+use crate::camera::Camera;
+use crate::common::{AlphaMode, BoundingSphere, Mesh};
+use crate::shader::ShaderError;
+
+const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// Vertex format for unlit editor overlays (world grid, selection wireframes, gizmos).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct OverlayVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// CPU-side batch of editor overlay primitives rendered after the skybox pass.
+#[derive(Clone, Debug, Default)]
+pub struct OverlayBatch {
+    /// Depth-tested line segments (`LINE_LIST`): world grid, bounds, selection wireframes.
+    pub depth_lines: Vec<OverlayVertex>,
+    /// Always-on-top line segments (`LINE_LIST`, depth test disabled): transform gizmo lines.
+    pub gizmo_lines: Vec<OverlayVertex>,
+    /// Always-on-top filled triangles (`TRIANGLE_LIST`, depth test disabled): gizmo handles.
+    pub gizmo_tris: Vec<OverlayVertex>,
+}
+
+impl OverlayBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.depth_lines.clear();
+        self.gizmo_lines.clear();
+        self.gizmo_tris.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.depth_lines.is_empty() && self.gizmo_lines.is_empty() && self.gizmo_tris.is_empty()
+    }
+
+    pub fn total_vertices(&self) -> usize {
+        self.depth_lines.len() + self.gizmo_lines.len() + self.gizmo_tris.len()
+    }
+
+    pub fn push_depth_line(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+        self.depth_lines.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.depth_lines.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+    }
+
+    pub fn push_gizmo_line(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+        self.gizmo_lines.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.gizmo_lines.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+    }
+
+    pub fn push_gizmo_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, color: [f32; 4]) {
+        self.gizmo_tris.push(OverlayVertex {
+            position: a.to_array(),
+            color,
+        });
+        self.gizmo_tris.push(OverlayVertex {
+            position: b.to_array(),
+            color,
+        });
+        self.gizmo_tris.push(OverlayVertex {
+            position: c.to_array(),
+            color,
+        });
+    }
+
+    /// Append a ground-plane XZ grid centered at the origin.
+    pub fn add_grid(&mut self, half_extent: i32, step: f32, color: [f32; 4]) {
+        let half = half_extent.max(1);
+        let max_coord = half as f32 * step;
+        for i in -half..=half {
+            let offset = i as f32 * step;
+            let x_col = if i == 0 { [0.85, 0.25, 0.25, color[3]] } else { color };
+            let z_col = if i == 0 { [0.25, 0.45, 0.9, color[3]] } else { color };
+            self.push_depth_line(Vec3::new(-max_coord, 0.0, offset), Vec3::new(max_coord, 0.0, offset), x_col);
+            self.push_depth_line(Vec3::new(offset, 0.0, -max_coord), Vec3::new(offset, 0.0, max_coord), z_col);
+        }
+    }
+
+    /// Append an always-on-top RGB XYZ axis gizmo at `origin`.
+    pub fn add_axis_gizmo(&mut self, origin: Vec3, length: f32) {
+        self.push_gizmo_line(origin, origin + Vec3::X * length, [1.0, 0.2, 0.2, 1.0]);
+        self.push_gizmo_line(origin, origin + Vec3::Y * length, [0.2, 1.0, 0.2, 1.0]);
+        self.push_gizmo_line(origin, origin + Vec3::Z * length, [0.2, 0.5, 1.0, 1.0]);
+    }
+
+    /// Append world-space triangle wireframe edges for `mesh` (used for active selection outline).
+    pub fn add_mesh_wireframe(&mut self, mesh: &Mesh, transform: Mat4, color: [f32; 4]) {
+        let tri_count = if mesh.indices.is_empty() {
+            mesh.vertices.len() / 3
+        } else {
+            mesh.indices.len() / 3
+        };
+        for t in 0..tri_count {
+            let (i0, i1, i2) = if mesh.indices.is_empty() {
+                (t * 3, t * 3 + 1, t * 3 + 2)
+            } else {
+                (
+                    mesh.indices[t * 3] as usize,
+                    mesh.indices[t * 3 + 1] as usize,
+                    mesh.indices[t * 3 + 2] as usize,
+                )
+            };
+            let (Some(v0), Some(v1), Some(v2)) = (
+                mesh.vertices.get(i0),
+                mesh.vertices.get(i1),
+                mesh.vertices.get(i2),
+            ) else {
+                continue;
+            };
+            let p0 = transform.transform_point3(Vec3::from(v0.position));
+            let p1 = transform.transform_point3(Vec3::from(v1.position));
+            let p2 = transform.transform_point3(Vec3::from(v2.position));
+            self.push_depth_line(p0, p1, color);
+            self.push_depth_line(p1, p2, color);
+            self.push_depth_line(p2, p0, color);
+        }
+    }
+}
+
+/// Per-mesh GPU resource bookkeeping mirrored from the native `renderer` module
+/// so the backend trait signature stays identical across targets.
+#[derive(Clone, Debug)]
+pub(crate) struct MeshRenderInfo {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub texture_index: usize,
+    pub material_index: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub material_diffuse: [f32; 4],
+    pub alive: bool,
+    pub has_custom_buffers: bool,
+}
+
+/// Per-frame rendering and visibility culling statistics from the last rendered frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct RenderStats {
+    pub visible_objects: usize,
+    pub total_objects: usize,
+    pub culled_objects: usize,
+    pub draw_calls: usize,
+    pub visible_triangles: usize,
+    pub cpu_frame_ms: f64,
+    pub shadow_pass_rendered: bool,
+    pub msaa_samples: u32,
+}
+
+/// Renderer errors that can occur without a Vulkan device (CPU-side validation).
+#[derive(Debug)]
+pub enum RendererError {
+    EmptySceneError,
+    ImageLoadingError(image::ImageError),
+    ShaderError(ShaderError),
+    VulkanError(String),
+}
+
+impl From<ShaderError> for RendererError {
+    fn from(err: ShaderError) -> Self {
+        RendererError::ShaderError(err)
+    }
+}
+
+impl From<image::ImageError> for RendererError {
+    fn from(err: image::ImageError) -> Self {
+        RendererError::ImageLoadingError(err)
+    }
+}
+
+/// Compute a scene-anchored directional light-space matrix (invariant under camera rotation/movement),
+/// ported from `VulkanBackend::fitDirectionalShadowMatrix` in `sdlgl3-wavefront`.
+pub fn fit_directional_shadow_matrix(
+    camera: &Camera,
+    scene_bounds: &BoundingSphere,
+    light_pos: Vec3,
+) -> Mat4 {
+    let has_bounds = scene_bounds.radius > 0.1;
+    let camera_anchored = !(has_bounds && scene_bounds.radius <= 100.0);
+    let (mut shadow_center, sphere_radius, z_padding) = if !camera_anchored {
+        let r = (scene_bounds.radius * 1.05).max(3.5);
+        (scene_bounds.center, r, r.max(10.0))
+    } else {
+        let near_dist = 0.1f32;
+        let shadow_dist = 25.0f32;
+        let p = camera.projection_matrix;
+        let p11 = if p[1][1] != 0.0 { p[1][1] } else { 2.4142 };
+        let p00 = if p[0][0] != 0.0 { p[0][0] } else { 1.358 };
+        let mut r = 10.0f32;
+        for d in [near_dist, shadow_dist] {
+            let h = d / p11;
+            let w = d / p00;
+            let c = camera.position + camera.direction * d;
+            for sx in [-1.0f32, 1.0] {
+                for sy in [-1.0f32, 1.0] {
+                    let corner = c + camera.right * (w * sx) + camera.up * (h * sy);
+                    r = r.max(corner.distance(camera.position));
+                }
+            }
+        }
+        (camera.position, r, 45.0)
+    };
+
+    let light_dir = light_pos.normalize_or_zero();
+    let light_dir = if light_dir.length_squared() > 0.0 {
+        light_dir
+    } else {
+        Vec3::new(0.3, 0.8, 0.4).normalize()
+    };
+    let light_up = if light_dir.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+
+    if camera_anchored {
+        // Snap camera-anchored shadow frustum to shadow-map texel increments to stop shadow edge crawl.
+        let light_right = light_up.cross(light_dir).normalize();
+        let ortho_up = light_dir.cross(light_right).normalize();
+        let texel_size = (2.0 * sphere_radius) / (SHADOW_MAP_SIZE as f32);
+        if texel_size > 0.0 {
+            let x = (shadow_center.dot(light_right) / texel_size).round() * texel_size;
+            let y = (shadow_center.dot(ortho_up) / texel_size).round() * texel_size;
+            let z = shadow_center.dot(light_dir);
+            shadow_center = light_right * x + ortho_up * y + light_dir * z;
+        }
+    }
+
+    let light_distance = sphere_radius + z_padding;
+    let light_eye = shadow_center + light_dir * light_distance;
+    let light_view = Mat4::look_at_rh(light_eye, shadow_center, light_up);
+    let light_proj = Mat4::orthographic_rh_gl(
+        -sphere_radius,
+        sphere_radius,
+        -sphere_radius,
+        sphere_radius,
+        0.0,
+        2.0 * light_distance,
+    );
+
+    let clip = Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0,
+    ]);
+
+    clip * light_proj * light_view
+}

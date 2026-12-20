@@ -127,6 +127,7 @@ impl Shader {
 }
 
 /// `extern Shader shader_default(Display display);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn shader_default(_display: *const libc::c_void) -> Box<Shader> {
     match Shader::default_vulkan() {
@@ -136,6 +137,7 @@ pub extern "C" fn shader_default(_display: *const libc::c_void) -> Box<Shader> {
 }
 
 /// `extern void free_shader(Shader shader);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn free_shader(ptr: *mut Shader) {
     if !ptr.is_null() {
@@ -146,6 +148,7 @@ pub extern "C" fn free_shader(ptr: *mut Shader) {
 
 /// `extern Shader get_shader_from_dbloader(const char* name, DBLoader dbloader, Display display);`
 #[cfg(feature = "sqlite")]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn get_shader_from_dbloader(
     shader_name_cstr: *const libc::c_char,
@@ -161,6 +164,7 @@ pub extern "C" fn get_shader_from_dbloader(
 }
 
 #[cfg(not(feature = "sqlite"))]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn get_shader_from_dbloader(
     _shader_name_cstr: *const libc::c_char,
@@ -171,6 +175,7 @@ pub extern "C" fn get_shader_from_dbloader(
 }
 
 /// `extern Shader get_shader_from_source(const char* vertex, const char* fragment, Display display);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn get_shader_from_source(
     vertex_cstr: *const libc::c_char,
@@ -184,6 +189,7 @@ pub extern "C" fn get_shader_from_source(
 }
 
 /// `extern bool shader_source_is_valid(const char* vertex, const char* fragment, Display display);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn shader_source_is_valid(
     vertex_cstr: *const libc::c_char,

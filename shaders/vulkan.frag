@@ -185,7 +185,12 @@ void main() {
     vec3 envColor = mix(groundColor, vec3(0.65, 0.80, 0.98), skyR);
     vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
-    vec3 specIBL = F_ibl * envColor * (1.0 - roughness * 0.85) * 0.45;
+    // Roughness-attenuated environment specular: smooth surfaces keep a sharper
+    // reflection lobe, rough surfaces fall back toward the diffuse irradiance.
+    float specPower = mix(512.0, 2.0, roughness);
+    float envSharpness = pow(clamp(dot(R, normalize(vec3(0.3, 0.8, 0.4))), 0.0, 1.0), specPower);
+    vec3 envReflection = mix(envColor * 0.35, envColor, envSharpness);
+    vec3 specIBL = F_ibl * envReflection * (1.0 - roughness * 0.85) * 0.45;
     vec3 color = diffuseIBL + specIBL + Lo;
 
     outColor = vec4(color, outAlpha);

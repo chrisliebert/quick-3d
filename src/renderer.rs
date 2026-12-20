@@ -704,7 +704,7 @@ impl VulkanState {
             validate_mesh_indices(mesh)?;
         }
 
-        let entry = ash::Entry::load()
+        let entry = ash_entry()
             .map_err(|e| RendererError::VulkanError(format!("Failed to load Vulkan: {}", e)))?;
 
         let required_extensions = ash_window::enumerate_required_extensions(raw_display)?;
@@ -2136,6 +2136,9 @@ impl VulkanState {
                 meshes_moved = true;
             }
         }
+        scene_graph.refresh_dirty_transforms();
+        scene_graph.propagate_visibility();
+        cull_bvh.set_node_visibility(scene_graph);
         if cull_bvh.is_dirty() {
             *cull_bvh = CullBvh::build(scene_graph, 16);
             self.cached_scene_bounds = scene_graph.compute_scene_bounds();
@@ -2192,7 +2195,7 @@ impl VulkanState {
             &camera.modelview_matrix,
             &camera.projection_matrix,
         );
-        cull_bvh.collect_visible_into(&frustum, &mut self.cull_scratch, &mut self.visible_meshes);
+        cull_bvh.collect_visible_into(scene_graph, &frustum, &mut self.cull_scratch, &mut self.visible_meshes);
         self.visible_meshes
             .sort_unstable_by_key(|&idx| mesh_infos[idx].texture_index);
 
@@ -2988,15 +2991,59 @@ impl Renderer {
         let shader = Shader::default_vulkan()?;
         let scene_graph = SceneGraph::from_scene(&scene);
         let cull_bvh = CullBvh::build(&scene_graph, 16);
+        #[cfg(target_os = "macos")]
+        let mut vulkan = {
+            let _ = &shader;
+            use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+            let raw_window = display
+                .window()
+                .window_handle()
+                .map_err(|e| RendererError::VulkanError(e.to_string()))?
+                .as_raw();
+            // SAFETY: the winit AppKit window handle is valid on this thread and
+            // outlives the renderer; MetalSurface attaches the CAMetalLayer on the
+            // main thread (winit's AppKit NSViews are main-thread-only).
+            unsafe {
+                crate::backend::metal::MetalSurface::from_window(
+                    raw_window_handle::RawDisplayHandle::AppKit(
+                        raw_window_handle::AppKitDisplayHandle::new(),
+                    ),
+                    raw_window,
+                    display.inner_size().0.max(1),
+                    display.inner_size().1.max(1),
+                )
+            }?
+        };
+        #[cfg(not(target_os = "macos"))]
         let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
+        #[cfg(target_os = "macos")]
+        let mesh_infos: Vec<MeshRenderInfo> = Vec::new();
         let mesh_slots = SlotTable::new(mesh_infos.len());
-        let texture_slots = SlotTable::new(vulkan.textures.len());
-        let mut texture_names = vec![None; vulkan.textures.len()];
-        texture_names[0] = Some("__default_white__".to_string());
-        vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+        #[cfg(target_os = "macos")]
+        let texture_slot_count = 0usize;
+        #[cfg(not(target_os = "macos"))]
+        let texture_slot_count = vulkan.textures.len();
+        let texture_slots = SlotTable::new(texture_slot_count);
+        let mut texture_names = vec![None; texture_slot_count];
+        if !texture_names.is_empty() {
+            texture_names[0] = Some("__default_white__".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bounds = scene_graph.compute_scene_bounds();
+            vulkan.set_scene_bounds(bounds);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+        }
+        #[cfg(target_os = "macos")]
+        let msaa_raw = 1u32;
+        #[cfg(not(target_os = "macos"))]
+        let msaa_raw = vulkan.msaa_samples.as_raw();
         let initial_stats = RenderStats {
             total_objects: mesh_slots.alive_count(),
-            msaa_samples: vulkan.msaa_samples.as_raw(),
+            msaa_samples: msaa_raw,
             ..Default::default()
         };
 
@@ -3058,13 +3105,31 @@ impl Renderer {
             None,
         )?;
         let mesh_slots = SlotTable::new(mesh_infos.len());
-        let texture_slots = SlotTable::new(vulkan.textures.len());
-        let mut texture_names = vec![None; vulkan.textures.len()];
-        texture_names[0] = Some("__default_white__".to_string());
-        vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+        #[cfg(target_os = "macos")]
+        let texture_slot_count = 0usize;
+        #[cfg(not(target_os = "macos"))]
+        let texture_slot_count = vulkan.textures.len();
+        let texture_slots = SlotTable::new(texture_slot_count);
+        let mut texture_names = vec![None; texture_slot_count];
+        if !texture_names.is_empty() {
+            texture_names[0] = Some("__default_white__".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bounds = scene_graph.compute_scene_bounds();
+            vulkan.set_scene_bounds(bounds);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+        }
+        #[cfg(target_os = "macos")]
+        let msaa_raw = 1u32;
+        #[cfg(not(target_os = "macos"))]
+        let msaa_raw = vulkan.msaa_samples.as_raw();
         let initial_stats = RenderStats {
             total_objects: mesh_slots.alive_count(),
-            msaa_samples: vulkan.msaa_samples.as_raw(),
+            msaa_samples: msaa_raw,
             ..Default::default()
         };
 
@@ -5992,4 +6057,16 @@ mod tests {
         let inst = InstanceData::from_mat4(t);
         assert_eq!(inst.model[3], [1.0, 2.0, 3.0, 1.0]);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "ash-loaded")]
+fn ash_entry() -> Result<ash::Entry, String> {
+    unsafe { ash::Entry::load() }.map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(feature = "ash-loaded"))]
+fn ash_entry() -> Result<ash::Entry, String> {
+    Ok(ash::Entry::linked())
 }

@@ -1,0 +1,51 @@
+# Copyright(C) 2016-2026 Chris Liebert
+# This software is available under the "MIT License" see LICENSE
+#
+# Standalone example crate for building quick-3d to wasm32-unknown-unknown.
+# It depends on quick-3d via a path dependency so the workspace root
+# Cargo.toml (owned by the core lane) needs no changes.
+#
+# Local build (requires `rustup target add wasm32-unknown-unknown`):
+#   cd examples-wasm
+#   cargo build --release --target wasm32-unknown-unknown
+#   wasm-bindgen target/wasm32-unknown-unknown/release/quick3d_wasm_example.js \
+#       --target web --out-dir web/pkg
+#   then serve web/ with any static file server and open index.html.
+#
+# NOTE: quick-3d's Vulkan backends (ash/ash-window/winit) currently fail to
+# compile for wasm32. The CI workflow (.github/workflows/wasm.yml) therefore
+# builds with `continue-on-error` until backlog row B-043 gates the native
+# backends behind a native-only cfg; after that it becomes a hard gate.
+[package]
+name = "quick3d-wasm-example"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+quick3d = { path = "..", default-features = false }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+	"console",
+	"Document",
+	"Element",
+	"HtmlCanvasElement",
+	"WebGl2RenderingContext",
+	"WebGlBuffer",
+	"WebGlProgram",
+	"WebGlShader",
+	"WebGlUniformLocation",
+]
+
+[profile.release]
+lto = true
+opt-level = "s"
