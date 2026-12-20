@@ -84,6 +84,66 @@ impl MetalDrawBlock {
     }
 }
 
+/// Number of overlapping frames kept in flight on the Metal command queue
+/// (triple-buffered ring for `FrameUniforms` and packed per-draw blocks).
+#[cfg(target_os = "macos")]
+const METAL_FRAMES_IN_FLIGHT: usize = 3;
+
+/// Constant-buffer offset alignment required by macOS Metal (`setVertexBufferOffset`).
+#[cfg(target_os = "macos")]
+const METAL_CONSTANT_BUFFER_ALIGN: usize = 256;
+
+/// Aligned byte stride of one `MetalDrawBlock` inside the per-frame draw ring.
+#[cfg(target_os = "macos")]
+const METAL_DRAW_BLOCK_STRIDE: usize =
+    (std::mem::size_of::<MetalDrawBlock>() + METAL_CONSTANT_BUFFER_ALIGN - 1)
+        & !(METAL_CONSTANT_BUFFER_ALIGN - 1);
+
+/// Zero-allocation draw-list planner into caller-owned scratch buffers: drops
+/// explicitly dead/empty meshes, collects opaque draws sorted by texture index
+/// for state-change minimization, and collects `AlphaMode::Blend` draws sorted
+/// back-to-front (farthest first).
+#[cfg(target_os = "macos")]
+fn plan_metal_draw_list_into(
+    visible_meshes: &[usize],
+    mesh_infos: &[MeshRenderInfo],
+    scene_meshes: &[Mesh],
+    camera_pos: glam::Vec3,
+    opaque_out: &mut Vec<usize>,
+    blended_out: &mut Vec<(f32, usize)>,
+) {
+    opaque_out.clear();
+    blended_out.clear();
+    for &mesh_idx in visible_meshes {
+        match mesh_infos.get(mesh_idx) {
+            Some(info) if !info.alive || info.index_count == 0 => continue,
+            Some(info) => {
+                if info.alpha_mode == crate::common::AlphaMode::Blend {
+                    let dist_sq = scene_meshes
+                        .get(mesh_idx)
+                        .map(|m| m.matrix.borrow().w_axis.truncate().distance_squared(camera_pos))
+                        .unwrap_or(0.0);
+                    blended_out.push((dist_sq, mesh_idx));
+                } else {
+                    opaque_out.push(mesh_idx);
+                }
+            }
+            None => opaque_out.push(mesh_idx),
+        }
+    }
+    // Batch opaque draws by texture_index (then slot order) to cut redundant
+    // setFragmentTexture / pipeline state churn on Metal.
+    if !mesh_infos.is_empty() && opaque_out.len() > 1 {
+        opaque_out.sort_unstable_by_key(|&idx| {
+            (
+                mesh_infos.get(idx).map(|i| i.texture_index).unwrap_or(0),
+                idx,
+            )
+        });
+    }
+    blended_out.sort_by(|a, b| b.0.total_cmp(&a.0));
+}
+
 /// Pure draw-list planner mirroring `VulkanState::render_frame`'s visible-mesh
 /// loop: drop explicitly dead/empty meshes, draw opaque first, then
 /// `AlphaMode::Blend` meshes back-to-front (farthest first). Meshes without a
@@ -93,6 +153,7 @@ impl MetalDrawBlock {
 /// indices in draw order.
 #[cfg(target_os = "macos")]
 #[must_use]
+#[allow(dead_code)]
 fn plan_metal_draw_list(
     visible_meshes: &[usize],
     mesh_infos: &[MeshRenderInfo],
@@ -401,6 +462,12 @@ pub struct MetalSurface {
     last_mesh_matrices: Vec<Mat4>,
     /// Per-mesh cached normal matrices for the last-seen matrices.
     last_mesh_normal_cols: Vec<[[f32; 4]; 3]>,
+    /// Reusable per-frame scratch buffers to avoid steady-state heap allocations.
+    cull_scratch: crate::scenegraph::CullScratch,
+    visible_meshes_scratch: Vec<usize>,
+    opaque_scratch: Vec<usize>,
+    blended_scratch: Vec<(f32, usize)>,
+    draws_scratch: Vec<MetalFrameDraw>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
     /// device so buffer/texture resources stay coherent.
@@ -454,6 +521,11 @@ impl MetalSurface {
             pending_attach: true,
             last_mesh_matrices: Vec::new(),
             last_mesh_normal_cols: Vec::new(),
+            cull_scratch: crate::scenegraph::CullScratch::default(),
+            visible_meshes_scratch: Vec::new(),
+            opaque_scratch: Vec::new(),
+            blended_scratch: Vec::new(),
+            draws_scratch: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
             pipeline: MetalCommandPipeline::new_detached()?,
@@ -723,12 +795,15 @@ impl RendererBackend for MetalSurface {
         transform: Mat4,
         normal_cols: [[f32; 4]; 3],
     ) -> Result<u32, RendererError> {
-        // B-052/B-053: vertex/index buffer creation on the command pipeline.
         let triangles = self
             .pipeline
             .upsert_mesh(slot_idx, &mesh.vertices, &mesh.indices)?;
-        // Stage the initial draw block so the first frame has one ready.
-        self.pipeline.set_mesh_draw_block(slot_idx, transform, &normal_cols, [1.0; 4])?;
+        if self.last_mesh_matrices.len() <= slot_idx {
+            self.last_mesh_matrices.resize(slot_idx + 1, Mat4::ZERO);
+            self.last_mesh_normal_cols.resize(slot_idx + 1, [[0.0; 4]; 3]);
+        }
+        self.last_mesh_matrices[slot_idx] = transform;
+        self.last_mesh_normal_cols[slot_idx] = normal_cols;
         Ok(self
             .pipeline
             .mesh_slot(slot_idx)
@@ -737,10 +812,10 @@ impl RendererBackend for MetalSurface {
     }
 
     fn update_mesh_transform(&mut self, slot_idx: usize, transform: Mat4, normal_cols: [[f32; 4]; 3]) {
-        // B-053: keep the draw block's model matrix in sync with the mesh
-        // transform; render_frame also refreshes it lazily per frame.
-        self.pipeline.set_mesh_draw_block(slot_idx, transform, &normal_cols, [1.0, 1.0, 1.0, 1.0])
-            .ok();
+        if slot_idx < self.last_mesh_matrices.len() {
+            self.last_mesh_matrices[slot_idx] = transform;
+            self.last_mesh_normal_cols[slot_idx] = normal_cols;
+        }
     }
 
     fn remove_mesh_slot(&mut self, slot_idx: usize) {
@@ -844,40 +919,28 @@ impl RendererBackend for MetalSurface {
         );
         self.pipeline.set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
 
-        // Frustum-cull the scene graph (same traversal as the Vulkan path).
+        // Frustum-cull the scene graph into reusable scratch buffers (zero steady-state alloc).
         let frustum = frustum_query::frustum::Frustum::from_modelview_and_projection_2d(
             &camera.modelview_matrix,
             &camera.projection_matrix,
         );
-        let mut visible_meshes: Vec<usize> = Vec::new();
-        let mut scratch = crate::scenegraph::CullScratch::default();
-        cull_bvh.collect_visible_into(scene_graph, &frustum, &mut scratch, &mut visible_meshes);
+        self.visible_meshes_scratch.clear();
+        cull_bvh.collect_visible_into(
+            scene_graph,
+            &frustum,
+            &mut self.cull_scratch,
+            &mut self.visible_meshes_scratch,
+        );
 
-        // Plan the draw order: opaque first, then blended back-to-front.
+        // Plan the draw order: texture-sorted opaque first, then blended back-to-front.
         let cam_pos = glam::Vec3::new(camera_pos[0], camera_pos[1], camera_pos[2]);
-        let alpha_modes: Vec<crate::common::AlphaMode> = scene
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(idx, _mesh)| {
-                mesh_infos
-                    .get(idx)
-                    .map(|info| info.alpha_mode)
-                    .unwrap_or(crate::common::AlphaMode::Opaque)
-            })
-            .collect();
-        let mesh_centers: Vec<glam::Vec3> = scene
-            .meshes
-            .iter()
-            .map(|mesh| *mesh.matrix.borrow())
-            .map(|m| m.w_axis.truncate())
-            .collect();
-        let (opaque, blended) = plan_metal_draw_list(
-            &visible_meshes,
+        plan_metal_draw_list_into(
+            &self.visible_meshes_scratch,
             mesh_infos,
-            &alpha_modes,
-            &mesh_centers,
+            &scene.meshes,
             cam_pos,
+            &mut self.opaque_scratch,
+            &mut self.blended_scratch,
         );
 
         // Ensure runtime-added meshes have GPU buffers even when `mesh_infos`
@@ -891,10 +954,14 @@ impl RendererBackend for MetalSurface {
             }
         }
 
-        let mut draws: Vec<MetalFrameDraw> = Vec::new();
+        self.draws_scratch.clear();
         let mut draw_calls = 0usize;
         let mut visible_triangles = 0usize;
-        for mesh_idx in opaque.into_iter().chain(blended.into_iter()) {
+        for &mesh_idx in self
+            .opaque_scratch
+            .iter()
+            .chain(self.blended_scratch.iter().map(|(_, idx)| idx))
+        {
             let (diffuse, texture_index) = mesh_infos
                 .get(mesh_idx)
                 .map(|info| (info.material_diffuse, info.texture_index))
@@ -925,7 +992,7 @@ impl RendererBackend for MetalSurface {
                 .unwrap_or_else(|| {
                     crate::renderer::compute_normal_matrix_cols_public(model)
                 });
-            draws.push(MetalFrameDraw::new(
+            self.draws_scratch.push(MetalFrameDraw::new(
                 mesh_idx,
                 slot.index_count,
                 slot.instance_count,
@@ -938,10 +1005,10 @@ impl RendererBackend for MetalSurface {
             visible_triangles += slot.index_count / 3;
         }
 
-        // On-screen presentation (B-052): acquire the CAMetalLayer drawable,
-        // encode the lit pass, and present. Detached/headless surfaces have no
-        // layer; the uniform + culling work above still runs.
-        self.pipeline.encode_presentable_frame(self.layer.as_ref(), &draws)?;
+        // On-screen presentation (B-052): triple-buffered non-blocking encode +
+        // presentDrawable. Detached/headless surfaces have no layer.
+        self.pipeline
+            .encode_presentable_frame(self.layer.as_ref(), &self.draws_scratch)?;
         self.pipeline.advance_frame();
 
         // Stats parity with the Vulkan path: `total_objects` counts alive
@@ -951,7 +1018,7 @@ impl RendererBackend for MetalSurface {
         } else {
             mesh_infos.iter().filter(|m| m.alive).count()
         };
-        let visible = draws.len();
+        let visible = self.draws_scratch.len();
         Ok(RenderStats {
             visible_objects: visible,
             total_objects: total,
@@ -1612,11 +1679,10 @@ use objc2_metal::{
     MTLDepthStencilState, MTLDevice, MTLLibrary, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLTexture,
 };
-use objc2_metal::MTLDrawable;
 use objc2_quartz_core::CAMetalDrawable;
 
 use objc2_metal::{MTLStorageMode, MTLTextureUsage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Best-effort description of an `NSError` for error reporting.
 #[cfg(target_os = "macos")]
@@ -1685,10 +1751,12 @@ pub struct MetalCommandPipeline {
     default_white_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     default_sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
     uniform_bytes: Vec<u8>,
-    /// Shared `FrameUniforms` buffer written per frame (B-052, buffer(3)).
-    frame_ubo: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    /// Per-mesh model/normal/material draw block buffers (B-052, buffers 4-6).
-    mesh_uniform_blocks: HashMap<usize, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Triple-buffered `FrameUniforms` ring (buffer(3)) for CPU/GPU overlap.
+    frame_ubo_ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; METAL_FRAMES_IN_FLIGHT],
+    /// Triple-buffered packed per-draw uniform ring (buffer(4), 256-byte stride).
+    draw_block_ring: [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
+    /// In-flight command buffers bounded to `METAL_FRAMES_IN_FLIGHT`.
+    in_flight_buffers: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// Cached lit PSOs keyed by MSAA sample count.
     lit_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     /// Cached depth-stencil state bound alongside the lit PSO.
@@ -1764,8 +1832,9 @@ impl MetalCommandPipeline {
             default_white_texture,
             default_sampler,
             uniform_bytes: Vec::new(),
-            frame_ubo: None,
-            mesh_uniform_blocks: HashMap::new(),
+            frame_ubo_ring: [None, None, None],
+            draw_block_ring: [None, None, None],
+            in_flight_buffers: VecDeque::with_capacity(METAL_FRAMES_IN_FLIGHT),
             lit_pipeline_states: HashMap::new(),
             frame_depth_stencil: None,
             depth_attachment: None,
@@ -1947,7 +2016,6 @@ impl MetalCommandPipeline {
         self.meshes.remove(&slot_idx);
         self.instance_buffers.remove(&slot_idx);
         self.mesh_buffers.remove(&slot_idx);
-        self.mesh_uniform_blocks.remove(&slot_idx);
     }
 
     /// Upload a batch of per-instance transform matrices (dynamic buffer).
@@ -2035,15 +2103,32 @@ impl MetalCommandPipeline {
         self.uniform_bytes.len()
     }
 
-    /// Ensure the shared `FrameUniforms` buffer exists and mirror the latest
-    /// staged uniform payload into it (B-052 MSL buffer(3) binding).
-    fn ensure_frame_ubo(&mut self) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
-        let len = self.uniform_bytes.len().max(std::mem::size_of::<MetalFrameUniforms>());
-        if self.frame_ubo.is_none() {
-            self.frame_ubo = Some(self.create_shared_buffer(len)?);
+    /// Wait for the oldest in-flight command buffer when the ring is full
+    /// (keeps up to `METAL_FRAMES_IN_FLIGHT` frames overlapping CPU & GPU).
+    fn drain_oldest_in_flight_if_full(&mut self) -> Result<(), RendererError> {
+        while self.in_flight_buffers.len() >= METAL_FRAMES_IN_FLIGHT {
+            if let Some(cmd) = self.in_flight_buffers.pop_front() {
+                cmd.waitUntilCompleted();
+                if cmd.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+                    return Err(RendererError::VulkanError(
+                        "Metal in-flight command buffer failed".to_string(),
+                    ));
+                }
+            }
         }
-        let buf = self.frame_ubo.as_ref().expect("just created").clone();
-        // SAFETY: the buffer was allocated for at least `uniform_bytes.len()` bytes.
+        Ok(())
+    }
+
+    /// Ensure the current ring slot's `FrameUniforms` buffer exists and write
+    /// the staged uniform payload into it (MSL buffer(3)).
+    fn ensure_frame_ubo(&mut self, ring_idx: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+        let len = self.uniform_bytes.len().max(std::mem::size_of::<MetalFrameUniforms>());
+        if self.frame_ubo_ring[ring_idx].is_none() {
+            self.frame_ubo_ring[ring_idx] = Some(self.create_shared_buffer(len)?);
+        }
+        let buf = self.frame_ubo_ring[ring_idx].as_ref().expect("just created").clone();
+        // SAFETY: the buffer was allocated for at least `uniform_bytes.len()` bytes
+        // and the ring slot is idle because in_flight_buffers is drained beyond 3.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 self.uniform_bytes.as_ptr() as *const u8,
@@ -2054,43 +2139,45 @@ impl MetalCommandPipeline {
         Ok(buf)
     }
 
-    /// Stage a per-mesh `MetalDrawBlock` (model/normal/diffuse at MSL buffer 4)
-    /// for `slot_idx`, reusing the slot's buffer when already allocated.
-    fn set_mesh_draw_block(
+    /// Ensure the current ring slot's packed draw-block buffer can hold
+    /// `draws.len()` 256-byte-aligned `MetalDrawBlock`s and write them in one
+    /// contiguous CPU pass (no per-mesh HashMap or MTLBuffer allocations).
+    fn stage_draw_block_ring(
         &mut self,
-        slot_idx: usize,
-        model: glam::Mat4,
-        normal_cols: &[[f32; 4]; 3],
-        diffuse: [f32; 4],
-    ) -> Result<(), RendererError> {
-        let block = MetalDrawBlock::from_parts(model, normal_cols, diffuse);
-        let block_bytes = bytemuck::bytes_of(&block);
-        if let Some(buf) = self.mesh_uniform_blocks.get(&slot_idx) {
+        ring_idx: usize,
+        draws: &[MetalFrameDraw],
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+        let needed_draws = draws.len().max(1);
+        let needed_bytes = needed_draws * METAL_DRAW_BLOCK_STRIDE;
+        let needs_alloc = match &self.draw_block_ring[ring_idx] {
+            Some((cap_bytes, _)) => *cap_bytes < needed_bytes,
+            None => true,
+        };
+        if needs_alloc {
+            let alloc_draws = needed_draws.next_power_of_two().max(32);
+            let alloc_bytes = alloc_draws * METAL_DRAW_BLOCK_STRIDE;
+            let buf = self.create_shared_buffer(alloc_bytes)?;
+            self.draw_block_ring[ring_idx] = Some((alloc_bytes, buf));
+        }
+        let buf = self.draw_block_ring[ring_idx]
+            .as_ref()
+            .expect("just allocated")
+            .1
+            .clone();
+        let base_ptr = buf.contents().as_ptr().cast::<u8>();
+        for (i, draw) in draws.iter().enumerate() {
+            let block = MetalDrawBlock::from_parts(draw.model, &draw.normal_cols, draw.diffuse);
+            let block_bytes = bytemuck::bytes_of(&block);
+            // SAFETY: `buf` was allocated with at least `draws.len() * METAL_DRAW_BLOCK_STRIDE` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     block_bytes.as_ptr(),
-                    buf.contents().as_ptr().cast::<u8>(),
+                    base_ptr.add(i * METAL_DRAW_BLOCK_STRIDE),
                     block_bytes.len(),
                 );
             }
-            return Ok(());
         }
-        let buf = self.create_shared_buffer(block_bytes.len())?;
-        // SAFETY: buffer length matches the block byte size exactly.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                block_bytes.as_ptr(),
-                buf.contents().as_ptr().cast::<u8>(),
-                block_bytes.len(),
-            );
-        }
-        self.mesh_uniform_blocks.insert(slot_idx, buf);
-        Ok(())
-    }
-
-    /// Drop a mesh's draw block (paired with [`Self::remove_mesh`]).
-    fn remove_mesh_draw_block(&mut self, slot_idx: usize) {
-        self.mesh_uniform_blocks.remove(&slot_idx);
+        Ok(buf)
     }
 
     /// The lit render pipeline state for an MSAA sample count (cached).
@@ -2116,13 +2203,11 @@ impl MetalCommandPipeline {
         descriptor: &MTLRenderPassDescriptor,
         draws: &[MetalFrameDraw],
     ) -> Result<(), RendererError> {
-        let frame_ubo = self.ensure_frame_ubo()?;
+        let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
+        let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
+        let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let pipeline_state = self.lit_pipeline_state(1)?;
         let depth_state = self.depth_stencil_state()?.clone();
-
-        for draw in draws {
-            self.set_mesh_draw_block(draw.slot_idx, draw.model, &draw.normal_cols, draw.diffuse)?;
-        }
 
         let encoder = buffer
             .renderCommandEncoderWithDescriptor(descriptor)
@@ -2131,8 +2216,8 @@ impl MetalCommandPipeline {
             })?;
 
         // SAFETY: each draw's index_count matches the bound index buffer's
-        // byte length; the draw block, instance, and texture resources live
-        // through waitUntilCompleted().
+        // byte length; the ring buffers stay untouched until their command
+        // buffer completes (`in_flight_buffers`).
         unsafe {
             encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
             encoder.setCullMode(objc2_metal::MTLCullMode::None);
@@ -2141,11 +2226,15 @@ impl MetalCommandPipeline {
             encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
-            for draw in draws {
+            encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
+
+            let mut last_vbuf_ptr: usize = 0;
+            let mut last_inst_ptr: usize = 0;
+            let mut last_tex_ptr: usize = 0;
+
+            for (i, draw) in draws.iter().enumerate() {
                 let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
-                    continue;
-                };
-                let Some(block) = self.mesh_uniform_blocks.get(&draw.slot_idx) else {
                     continue;
                 };
                 let inst_buf = self
@@ -2156,11 +2245,29 @@ impl MetalCommandPipeline {
                     .textures
                     .get(&draw.texture_index)
                     .unwrap_or(&self.default_white_texture);
-                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
-                encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
-                encoder.setVertexBuffer_offset_atIndex(Some(block), 0, 4);
-                encoder.setFragmentBuffer_offset_atIndex(Some(block), 0, 4);
-                encoder.setFragmentTexture_atIndex(Some(tex), 0);
+
+                let vbuf_ptr = Retained::as_ptr(&mesh_buffers.vertex_buffer) as usize;
+                if vbuf_ptr != last_vbuf_ptr {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                    last_vbuf_ptr = vbuf_ptr;
+                }
+                let inst_ptr = Retained::as_ptr(inst_buf) as usize;
+                if inst_ptr != last_inst_ptr {
+                    encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
+                    last_inst_ptr = inst_ptr;
+                }
+                let tex_ptr = Retained::as_ptr(tex) as usize;
+                if tex_ptr != last_tex_ptr {
+                    encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                    last_tex_ptr = tex_ptr;
+                }
+
+                if i > 0 {
+                    let offset = (i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger;
+                    encoder.setVertexBufferOffset_atIndex(offset, 4);
+                    encoder.setFragmentBufferOffset_atIndex(offset, 4);
+                }
+
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
                     objc2_metal::MTLPrimitiveType::Triangle,
                     draw.index_count as NSUInteger,
@@ -2175,16 +2282,10 @@ impl MetalCommandPipeline {
         Ok(())
     }
 
-    /// Encode a complete presentable frame (B-052): acquire the layer's next
-    /// drawable, stage the shared frame-uniforms buffer + per-mesh draw blocks,
-    /// encode the lit render pass (indexed triangle draws through the
-    /// pipeline's vertex/index buffers), commit the command buffer, and
-    /// present.
-    ///
-    /// `draws` lists, per visible mesh slot, the slot's index count and the
-    /// model matrix / normal columns / diffuse for its draw block. Returns
-    /// `Ok(None)` when the layer is detached (headless) or the display yields
-    /// no drawable (occluded/minimized window).
+    /// Encode a complete presentable frame (B-052): drain oldest in-flight
+    /// frame if 3 are queued, acquire the next drawable, pack ring uniforms,
+    /// encode the lit pass, schedule async presentation (`presentDrawable`),
+    /// and commit without stalling the CPU thread.
     pub fn encode_presentable_frame(
         &mut self,
         layer: Option<&RetainedLayer>,
@@ -2193,6 +2294,7 @@ impl MetalCommandPipeline {
         let Some(drawable) = layer.and_then(|l| l.next_drawable()) else {
             return Ok(None);
         };
+        self.drain_oldest_in_flight_if_full()?;
         let descriptor = self.build_drawable_render_pass_descriptor(&drawable)?;
         let buffer = self
             .queue
@@ -2202,14 +2304,9 @@ impl MetalCommandPipeline {
 
         self.encode_lit_pass_into_buffer(&buffer, &descriptor, draws)?;
 
+        buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
         buffer.commit();
-        buffer.waitUntilCompleted();
-        if buffer.status() != objc2_metal::MTLCommandBufferStatus::Completed {
-            return Err(RendererError::VulkanError(
-                "Metal presentable frame command buffer failed".to_string(),
-            ));
-        }
-        drawable.present();
+        self.in_flight_buffers.push_back(buffer);
         Ok(Some(drawable))
     }
 
@@ -2646,5 +2743,14 @@ impl MetalCommandPipeline {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalCommandPipeline {
+    fn drop(&mut self) {
+        while let Some(cmd) = self.in_flight_buffers.pop_front() {
+            cmd.waitUntilCompleted();
+        }
     }
 }

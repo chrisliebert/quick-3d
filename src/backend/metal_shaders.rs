@@ -89,28 +89,28 @@ vertex VertexOut quick3d_lit_vertex(
     return out;
 }
 
-fragment float4 quick3d_lit_fragment(
+fragment half4 quick3d_lit_fragment(
     VertexOut in [[stage_in]],
     constant FrameUniforms& uniforms [[buffer(3)]],
     constant DrawBlock& draw [[buffer(4)]],
-    texture2d<float> diffuseTex [[texture(0)]],
+    texture2d<half> diffuseTex [[texture(0)]],
     sampler diffuseSampler [[sampler(0)]])
 {
-    float4 texColor = diffuseTex.sample(diffuseSampler, in.uv);
-    float hasTex = draw.diffuse.a;
-    float3 albedo = (hasTex > 0.5) ? texColor.rgb : draw.diffuse.rgb;
-    if (dot(albedo, albedo) < 1e-6) {
-        albedo = float3(0.75, 0.75, 0.75);
+    half4 texColor = diffuseTex.sample(diffuseSampler, in.uv);
+    half hasTex = half(draw.diffuse.a);
+    half3 albedo = (hasTex > half(0.5)) ? texColor.rgb : half3(draw.diffuse.rgb);
+    if (dot(albedo, albedo) < half(1e-5)) {
+        albedo = half3(0.75h, 0.75h, 0.75h);
     }
     float nLenSq = dot(in.worldNormal, in.worldNormal);
-    float3 n = (nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+    half3 n = half3((nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0));
     float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
-    float3 l = (lLenSq > 1e-12) ? (uniforms.lightPos.xyz * rsqrt(lLenSq)) : normalize(float3(0.3, 0.8, 0.4));
-    float ndl = max(dot(n, l), 0.0);
-    float up = n.y * 0.5 + 0.5;
-    float3 ambient = mix(float3(0.18, 0.16, 0.14), float3(0.28, 0.38, 0.50), up);
-    float3 color = albedo * (ambient + float3(0.72, 0.70, 0.64) * ndl);
-    return float4(color, 1.0);
+    half3 l = half3((lLenSq > 1e-12) ? (uniforms.lightPos.xyz * rsqrt(lLenSq)) : normalize(float3(0.3, 0.8, 0.4)));
+    half ndl = max(dot(n, l), half(0.0));
+    half up = n.y * half(0.5) + half(0.5);
+    half3 ambient = mix(half3(0.18h, 0.16h, 0.14h), half3(0.28h, 0.38h, 0.50h), up);
+    half3 color = albedo * (ambient + half3(0.72h, 0.70h, 0.64h) * ndl);
+    return half4(color, half(1.0));
 }
 "#;
 
