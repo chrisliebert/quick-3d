@@ -102,6 +102,17 @@ fragment half4 quick3d_lit_fragment(
     if (dot(albedo, albedo) < half(1e-5)) {
         albedo = half3(0.75h, 0.75h, 0.75h);
     }
+    // normalCols[3].x encodes (1.0 - opacity), normalCols[3].y encodes (alphaCutoff + 1.0)
+    // so default [0, 0, 0, 1] yields opacity=1.0 and cutout disabled.
+    half opacity = clamp(half(1.0) - half(draw.normalCols[3].x), half(0.0), half(1.0));
+    half baseAlpha = (hasTex > half(0.5)) ? texColor.a : half(1.0);
+    half outAlpha = clamp(baseAlpha * opacity, half(0.0), half(1.0));
+    if (draw.normalCols[3].y > 0.0) {
+        half cutoff = half(draw.normalCols[3].y - 1.0);
+        if (outAlpha < cutoff) {
+            discard_fragment();
+        }
+    }
     float nLenSq = dot(in.worldNormal, in.worldNormal);
     half3 n = half3((nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0));
     float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
@@ -110,7 +121,7 @@ fragment half4 quick3d_lit_fragment(
     half up = n.y * half(0.5) + half(0.5);
     half3 ambient = mix(half3(0.18h, 0.16h, 0.14h), half3(0.28h, 0.38h, 0.50h), up);
     half3 color = albedo * (ambient + half3(0.72h, 0.70h, 0.64h) * ndl);
-    return half4(color, half(1.0));
+    return half4(color, outAlpha);
 }
 "#;
 
@@ -121,11 +132,11 @@ pub const SHADOW_DEPTH_MSL: &str = r#"
 using namespace metal;
 
 vertex float4 quick3d_shadow_depth_vertex(
-    device const float3* positions [[buffer(0)]],
+    device const packed_float3* positions [[buffer(0)]],
     constant float4x4& lightSpaceMatrix [[buffer(1)]],
     uint vid [[vertex_id]])
 {
-    return lightSpaceMatrix * float4(positions[vid], 1.0);
+    return lightSpaceMatrix * float4(float3(positions[vid]), 1.0);
 }
 "#;
 
@@ -140,6 +151,14 @@ struct FrameUniforms {
     float4x4 view;
     float4x4 lightSpaceMatrix;
     float4 lightPos;
+    float4 cameraPos;
+    float4x4 cameraSpaceMatrix;
+};
+
+struct SkyboxParams {
+    // x > 0.5 => sample cubemap; x <= 0.5 => procedural atmospheric sky
+    // y => sun intensity multiplier
+    float4 params;
 };
 
 struct SkyboxVertexOut {
@@ -148,21 +167,124 @@ struct SkyboxVertexOut {
 };
 
 vertex SkyboxVertexOut quick3d_skybox_vertex(
-    device const float3* positions [[buffer(0)]],
-    constant FrameUniforms& uniforms [[buffer(1)]],
+    device const packed_float3* positions [[buffer(0)]],
+    constant FrameUniforms& uniforms [[buffer(3)]],
     uint vid [[vertex_id]])
 {
     SkyboxVertexOut out;
-    out.dir = positions[vid];
-    out.position = uniforms.projection * uniforms.view * float4(positions[vid], 1.0);
+    float3 pos = float3(positions[vid]);
+    out.dir = pos;
+    float4x4 rotView = float4x4(
+        float4(uniforms.view[0].xyz, 0.0),
+        float4(uniforms.view[1].xyz, 0.0),
+        float4(uniforms.view[2].xyz, 0.0),
+        float4(0.0, 0.0, 0.0, 1.0)
+    );
+    float4 clipPos = uniforms.cameraSpaceMatrix * uniforms.projection * rotView * float4(pos, 1.0);
+    out.position = clipPos.xyww;
     return out;
 }
 
-fragment float4 quick3d_skybox_fragment(SkyboxVertexOut in [[stage_in]])
+static float waveBasis(float2 p) {
+    float2 warp = float2(sin(p.y * 1.13 + 0.71), cos(p.x * 1.27 - 0.53));
+    float2 q = p + 0.42 * warp;
+    float a = sin(q.x * 1.07 + cos(q.y * 0.93 + 0.41));
+    float b = sin(q.y * 1.19 - sin(q.x * 0.89 - 1.13));
+    float c = cos((q.x + q.y) * 0.77 + sin((q.x - q.y) * 0.71 + 0.29));
+    return (a + b + c) * (1.0 / 3.0);
+}
+
+static float fbmSmooth(float2 p) {
+    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+    float sum = 0.0;
+    float amp = 0.50;
+    float norm = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        sum += amp * (0.5 + 0.5 * waveBasis(p));
+        norm += amp;
+        p = rot * p * 1.97 + float2(11.3, 19.7);
+        amp *= 0.50;
+    }
+    return sum / norm;
+}
+
+static float cloudDensity(float2 uv) {
+    float2 q = uv * 1.45 + float2(0.8, -1.2);
+    float2 warp = float2(
+        fbmSmooth(q * 0.55 + float2(2.3, -1.7)),
+        fbmSmooth(q * 0.55 + float2(-4.1, 3.5))
+    );
+    float base = fbmSmooth(q + 1.40 * (warp - 0.5));
+    float detail = fbmSmooth(q * 2.65 + 0.90 * (warp - 0.5) + float2(7.4, -5.1));
+    float raw = mix(base, detail, 0.42);
+    return smoothstep(0.50, 0.69, raw);
+}
+
+fragment half4 quick3d_skybox_fragment(
+    SkyboxVertexOut in [[stage_in]],
+    constant FrameUniforms& uniforms [[buffer(3)]],
+    constant SkyboxParams& skyParams [[buffer(4)]],
+    texturecube<half> skyboxCubemap [[texture(0)]],
+    sampler skyboxSampler [[sampler(0)]])
 {
-    // Procedural gradient sky placeholder; cubemap sampling lands with B-037.
-    float t = clamp(in.dir.z * 0.5 + 0.5, 0.0, 1.0);
-    return float4(mix(float3(0.05, 0.07, 0.12), float3(0.35, 0.55, 0.85), t), 1.0);
+    float3 dir = normalize(in.dir);
+    if (skyParams.params.x > 0.5) {
+        return skyboxCubemap.sample(skyboxSampler, dir);
+    }
+
+    float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
+    float3 sunDir = (lLenSq > 1e-6)
+        ? (uniforms.lightPos.xyz * rsqrt(lLenSq))
+        : normalize(float3(0.4, 0.8, 0.3));
+
+    float elev = clamp(dir.y, -1.0, 1.0);
+    float up = max(elev, 0.0);
+
+    // Coastal daytime sky palette (BGRA8Unorm swapchain-ready).
+    float3 zenithColor  = float3(0.12, 0.38, 0.78);
+    float3 midSkyColor  = float3(0.28, 0.58, 0.90);
+    float3 horizonColor = float3(0.66, 0.84, 0.96);
+    float3 seaHazeColor = float3(0.42, 0.64, 0.82);
+    float3 deepSeaColor = float3(0.14, 0.31, 0.48);
+
+    float3 sky = mix(horizonColor, midSkyColor, (up > 0.0) ? pow(up, 0.45) : 0.0);
+    sky = mix(sky, zenithColor, smoothstep(0.14, 0.90, up));
+    if (elev < 0.0) {
+        float down = clamp(-elev, 0.0, 1.0);
+        float3 below = mix(horizonColor, seaHazeColor, smoothstep(0.0, 0.14, down));
+        below = mix(below, deepSeaColor, smoothstep(0.08, 0.65, down));
+        sky = below;
+    }
+
+    float sunDot = max(dot(dir, sunDir), 0.0);
+    float aboveHorizonFade = smoothstep(-0.08, 0.12, elev);
+    float oneMinusElev = max(1.0 - abs(elev), 0.0);
+    float oneMinusElev2 = oneMinusElev * oneMinusElev;
+    float horizonWarmth = (oneMinusElev2 * oneMinusElev2 * oneMinusElev) * (sunDot * sunDot * sunDot);
+    sky += float3(0.25, 0.17, 0.08) * horizonWarmth;
+
+    float mieHalo = (sunDot > 0.0) ? (pow(sunDot, 10.0) * 0.16 + pow(sunDot, 96.0) * 0.45) : 0.0;
+    float sunDisc = smoothstep(0.9988, 0.99965, sunDot) * 2.0;
+    sky += float3(1.0, 0.93, 0.78) * (mieHalo + sunDisc) * aboveHorizonFade * skyParams.params.y;
+
+    if (elev > 0.005) {
+        float2 cloudUv = dir.xz / (elev + 0.18);
+        float density = cloudDensity(cloudUv);
+        float horizonFade = smoothstep(0.005, 0.17, elev);
+        float cloudAlpha = density * horizonFade * 0.90;
+        if (cloudAlpha > 0.001) {
+            float2 sunStep = sunDir.xz / max(abs(sunDir.y) + 0.25, 0.25);
+            float densityTowardSun = cloudDensity(cloudUv + sunStep * 0.12);
+            float shadowFactor = clamp(0.55 + 1.65 * (density - densityTowardSun), 0.0, 1.0);
+            float3 cloudShadow = mix(float3(0.58, 0.68, 0.80), horizonColor * 0.95, 0.25);
+            float3 cloudLit = float3(0.99, 0.98, 0.96);
+            float3 cloudColor = mix(cloudShadow, cloudLit, shadowFactor);
+            sky = mix(sky, cloudColor, cloudAlpha);
+        }
+    }
+
+    sky = sky / (float3(1.0) + sky * 0.15);
+    return half4(half3(clamp(sky, 0.0, 1.0)), half(1.0));
 }
 "#;
 
@@ -182,13 +304,13 @@ struct OverlayVertexOut {
 };
 
 vertex OverlayVertexOut quick3d_overlay_vertex(
-    device const float3* positions [[buffer(0)]],
+    device const packed_float3* positions [[buffer(0)]],
     device const float4* colors [[buffer(1)]],
     constant OverlayUniforms& uniforms [[buffer(2)]],
     uint vid [[vertex_id]])
 {
     OverlayVertexOut out;
-    out.position = float4(positions[vid], 1.0) * uniforms.viewProj;
+    out.position = uniforms.viewProj * float4(float3(positions[vid]), 1.0);
     out.color = colors[vid];
     return out;
 }

@@ -3012,130 +3012,88 @@ impl Renderer {
         self.backend.borrow().kind().as_str()
     }
 
-    /// Create a new Vulkan renderer from a `Scene` owned by a `quick3d::display::Display`.
-    /// Empty scenes (0 meshes) are allowed and render the skybox / clear color.
-    pub fn new(display: &Display, scene: Scene) -> Result<Self, RendererError> {
-        let shader = Shader::default_vulkan()?;
-        let scene_graph = SceneGraph::from_scene(&scene);
-        let cull_bvh = CullBvh::build(&scene_graph, 16);
-        #[cfg(target_os = "macos")]
-        let mut vulkan = {
-            let _ = &shader;
-            use raw_window_handle::HasWindowHandle;
-            let raw_window = display
-                .window()
-                .window_handle()
-                .map_err(|e| RendererError::VulkanError(e.to_string()))?
-                .as_raw();
-            // SAFETY: the winit AppKit window handle is valid on this thread and
-            // outlives the renderer; MetalSurface attaches the CAMetalLayer on the
-            // main thread (winit's AppKit NSViews are main-thread-only).
-            unsafe {
-                crate::backend::metal::MetalSurface::from_window(
-                    raw_window_handle::RawDisplayHandle::AppKit(
-                        raw_window_handle::AppKitDisplayHandle::new(),
-                    ),
-                    raw_window,
-                    display.inner_size().0.max(1),
-                    display.inner_size().1.max(1),
-                )
-            }?
-        };
-        #[cfg(not(target_os = "macos"))]
-        let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
-        #[cfg(target_os = "macos")]
-        let (mesh_infos, texture_names) = {
-            let decoded_images = decode_scene_images_parallel(&scene.images);
-            let mut tex_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
-            let mut texture_by_name: HashMap<String, usize> =
-                HashMap::with_capacity(decoded_images.len());
-            vulkan.upload_texture_slot(0, false, &[255, 255, 255, 255], 1, 1)?;
-            tex_names.push(Some("__default_white__".to_string()));
-            for (img, decoded_opt) in scene.images.iter().zip(decoded_images) {
-                if let Some(decoded) = decoded_opt {
-                    let idx = tex_names.len();
-                    vulkan.upload_texture_slot(
-                        idx,
-                        false,
-                        &decoded.pixels,
-                        decoded.width,
-                        decoded.height,
-                    )?;
-                    texture_by_name.insert(img.name.clone(), idx);
-                    tex_names.push(Some(img.name.clone()));
-                }
-            }
-
-            let mut infos = Vec::with_capacity(scene.meshes.len());
-            for (i, mesh) in scene.meshes.iter().enumerate() {
-                let transform = *mesh.matrix.borrow();
-                let index_count = vulkan.upsert_mesh_slot(
-                    i,
-                    true,
-                    mesh,
-                    transform,
-                    compute_normal_matrix_cols(transform),
+    /// Shared macOS Metal backend initialization for `Renderer::new` and
+    /// `Renderer::from_raw_handles`.
+    #[cfg(target_os = "macos")]
+    fn build_with_metal_surface(
+        mut surface: crate::backend::metal::MetalSurface,
+        scene: Scene,
+        scene_graph: SceneGraph,
+        cull_bvh: CullBvh,
+    ) -> Result<Self, RendererError> {
+        let decoded_images = decode_scene_images_parallel(&scene.images);
+        let mut texture_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
+        let mut texture_by_name: HashMap<String, usize> =
+            HashMap::with_capacity(decoded_images.len());
+        surface.upload_texture_slot(0, false, &[255, 255, 255, 255], 1, 1)?;
+        texture_names.push(Some("__default_white__".to_string()));
+        for (img, decoded_opt) in scene.images.iter().zip(decoded_images) {
+            if let Some(decoded) = decoded_opt {
+                let idx = texture_names.len();
+                surface.upload_texture_slot(
+                    idx,
+                    false,
+                    &decoded.pixels,
+                    decoded.width,
+                    decoded.height,
                 )?;
-                let mat = scene.materials.get(mesh.material_index);
-                let mat_opt = mat.map(|_| mesh.material_index);
-                let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
-                let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
-                let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
-                let is_blank_name =
-                    tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
-                let tex_idx = if tex_name.is_empty() {
-                    0
-                } else {
-                    texture_by_name.get(tex_name).copied().unwrap_or(0)
-                };
-                let has_custom_texture = !is_blank_name && tex_idx > 0;
-                infos.push(MeshRenderInfo {
-                    first_index: 0,
-                    index_count,
-                    texture_index: tex_idx,
-                    material_index: mat_opt,
-                    alpha_mode,
-                    material_diffuse: [
-                        diffuse[0],
-                        diffuse[1],
-                        diffuse[2],
-                        if has_custom_texture { 1.0 } else { 0.0 },
-                    ],
-                    alive: true,
-                    has_custom_buffers: false,
-                });
+                texture_by_name.insert(img.name.clone(), idx);
+                texture_names.push(Some(img.name.clone()));
             }
-            (infos, tex_names)
-        };
+        }
+
+        let mut mesh_infos = Vec::with_capacity(scene.meshes.len());
+        for (i, mesh) in scene.meshes.iter().enumerate() {
+            let transform = *mesh.matrix.borrow();
+            let index_count = surface.upsert_mesh_slot(
+                i,
+                true,
+                mesh,
+                transform,
+                compute_normal_matrix_cols(transform),
+            )?;
+            let mat = scene.materials.get(mesh.material_index);
+            let mat_opt = mat.map(|_| mesh.material_index);
+            let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+            let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+            let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
+            let is_blank_name =
+                tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
+            let tex_idx = if tex_name.is_empty() {
+                0
+            } else {
+                texture_by_name.get(tex_name).copied().unwrap_or(0)
+            };
+            let has_custom_texture = !is_blank_name && tex_idx > 0;
+            mesh_infos.push(MeshRenderInfo {
+                first_index: 0,
+                index_count,
+                texture_index: tex_idx,
+                material_index: mat_opt,
+                alpha_mode,
+                material_diffuse: [
+                    diffuse[0],
+                    diffuse[1],
+                    diffuse[2],
+                    if has_custom_texture { 1.0 } else { 0.0 },
+                ],
+                alive: true,
+                has_custom_buffers: false,
+            });
+        }
+
+        if let Some((size, pixels)) = try_load_skybox_dir(Path::new("textures/skybox")) {
+            surface.set_skybox_cubemap(size, &pixels)?;
+        } else {
+            surface.use_procedural_skybox();
+        }
+        surface.set_scene_bounds(scene_graph.compute_scene_bounds());
+
         let mesh_slots = SlotTable::new(mesh_infos.len());
-        #[cfg(not(target_os = "macos"))]
-        let texture_slot_count = vulkan.textures.len();
-        #[cfg(not(target_os = "macos"))]
-        let texture_slots = SlotTable::new(texture_slot_count);
-        #[cfg(not(target_os = "macos"))]
-        let mut texture_names = vec![None; texture_slot_count];
-        #[cfg(target_os = "macos")]
         let texture_slots = SlotTable::new(texture_names.len());
-        #[cfg(not(target_os = "macos"))]
-        if !texture_names.is_empty() {
-            texture_names[0] = Some("__default_white__".to_string());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let bounds = scene_graph.compute_scene_bounds();
-            vulkan.set_scene_bounds(bounds);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
-        }
-        #[cfg(target_os = "macos")]
-        let msaa_raw = 1u32;
-        #[cfg(not(target_os = "macos"))]
-        let msaa_raw = vulkan.msaa_samples.as_raw();
         let initial_stats = RenderStats {
             total_objects: mesh_slots.alive_count(),
-            msaa_samples: msaa_raw,
+            msaa_samples: 1,
             ..Default::default()
         };
 
@@ -3147,12 +3105,74 @@ impl Renderer {
             mesh_slots,
             texture_slots,
             texture_names,
-            backend: RefCell::new(Box::new(vulkan)),
+            backend: RefCell::new(Box::new(surface)),
             last_stats: RefCell::new(initial_stats),
         })
     }
 
-    /// Create a new Vulkan renderer bound to an external window/surface implementing
+    /// Create a new renderer from a `Scene` owned by a `quick3d::display::Display`.
+    /// Empty scenes (0 meshes) are allowed and render the skybox / clear color.
+    pub fn new(display: &Display, scene: Scene) -> Result<Self, RendererError> {
+        let shader = Shader::default_vulkan()?;
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &shader;
+            use raw_window_handle::HasWindowHandle;
+            let raw_window = display
+                .window()
+                .window_handle()
+                .map_err(|e| RendererError::VulkanError(e.to_string()))?
+                .as_raw();
+            // SAFETY: the winit AppKit window handle is valid on this thread and
+            // outlives the renderer; MetalSurface attaches the CAMetalLayer on the
+            // main thread (winit's AppKit NSViews are main-thread-only).
+            let surface = unsafe {
+                crate::backend::metal::MetalSurface::from_window(
+                    raw_window_handle::RawDisplayHandle::AppKit(
+                        raw_window_handle::AppKitDisplayHandle::new(),
+                    ),
+                    raw_window,
+                    display.inner_size().0.max(1),
+                    display.inner_size().1.max(1),
+                )
+            }?;
+            return Self::build_with_metal_surface(surface, scene, scene_graph, cull_bvh);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
+            let mesh_slots = SlotTable::new(mesh_infos.len());
+            let texture_slot_count = vulkan.textures.len();
+            let texture_slots = SlotTable::new(texture_slot_count);
+            let mut texture_names = vec![None; texture_slot_count];
+            if !texture_names.is_empty() {
+                texture_names[0] = Some("__default_white__".to_string());
+            }
+            vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+            let msaa_raw = vulkan.msaa_samples.as_raw();
+            let initial_stats = RenderStats {
+                total_objects: mesh_slots.alive_count(),
+                msaa_samples: msaa_raw,
+                ..Default::default()
+            };
+
+            Ok(Self {
+                scene,
+                scene_graph: RefCell::new(scene_graph),
+                cull_bvh: RefCell::new(cull_bvh),
+                mesh_infos,
+                mesh_slots,
+                texture_slots,
+                texture_names,
+                backend: RefCell::new(Box::new(vulkan)),
+                last_stats: RefCell::new(initial_stats),
+            })
+        }
+    }
+
+    /// Create a new renderer bound to an external window/surface implementing
     /// `raw-window-handle` 0.6 (`HasDisplayHandle + HasWindowHandle`).
     pub fn from_window_handle<W: HasDisplayHandle + HasWindowHandle>(
         window: &W,
@@ -3171,7 +3191,7 @@ impl Renderer {
         unsafe { Self::from_raw_handles(raw_display, raw_window, width, height, scene) }
     }
 
-    /// Create a new Vulkan renderer from raw `raw-window-handle` 0.6 handles and an initial extent.
+    /// Create a new renderer from raw `raw-window-handle` 0.6 handles and an initial extent.
     /// Empty scenes (0 meshes) are allowed and render the skybox / clear color.
     ///
     /// # Safety
@@ -3187,55 +3207,57 @@ impl Renderer {
         let shader = Shader::default_vulkan()?;
         let scene_graph = SceneGraph::from_scene(&scene);
         let cull_bvh = CullBvh::build(&scene_graph, 16);
-        let (mut vulkan, mesh_infos) = VulkanState::new_from_raw_handles(
-            raw_display,
-            raw_window,
-            width,
-            height,
-            &scene,
-            &shader,
-            None,
-        )?;
-        let mesh_slots = SlotTable::new(mesh_infos.len());
-        #[cfg(target_os = "macos")]
-        let texture_slot_count = 0usize;
-        #[cfg(not(target_os = "macos"))]
-        let texture_slot_count = vulkan.textures.len();
-        let texture_slots = SlotTable::new(texture_slot_count);
-        let mut texture_names = vec![None; texture_slot_count];
-        if !texture_names.is_empty() {
-            texture_names[0] = Some("__default_white__".to_string());
-        }
         #[cfg(target_os = "macos")]
         {
-            let bounds = scene_graph.compute_scene_bounds();
-            vulkan.set_scene_bounds(bounds);
+            let _ = &shader;
+            let surface = unsafe {
+                crate::backend::metal::MetalSurface::from_window(
+                    raw_display,
+                    raw_window,
+                    width.max(1),
+                    height.max(1),
+                )
+            }?;
+            return Self::build_with_metal_surface(surface, scene, scene_graph, cull_bvh);
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let (mut vulkan, mesh_infos) = VulkanState::new_from_raw_handles(
+                raw_display,
+                raw_window,
+                width,
+                height,
+                &scene,
+                &shader,
+                None,
+            )?;
+            let mesh_slots = SlotTable::new(mesh_infos.len());
+            let texture_slot_count = vulkan.textures.len();
+            let texture_slots = SlotTable::new(texture_slot_count);
+            let mut texture_names = vec![None; texture_slot_count];
+            if !texture_names.is_empty() {
+                texture_names[0] = Some("__default_white__".to_string());
+            }
             vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
-        }
-        #[cfg(target_os = "macos")]
-        let msaa_raw = 1u32;
-        #[cfg(not(target_os = "macos"))]
-        let msaa_raw = vulkan.msaa_samples.as_raw();
-        let initial_stats = RenderStats {
-            total_objects: mesh_slots.alive_count(),
-            msaa_samples: msaa_raw,
-            ..Default::default()
-        };
+            let msaa_raw = vulkan.msaa_samples.as_raw();
+            let initial_stats = RenderStats {
+                total_objects: mesh_slots.alive_count(),
+                msaa_samples: msaa_raw,
+                ..Default::default()
+            };
 
-        Ok(Self {
-            scene,
-            scene_graph: RefCell::new(scene_graph),
-            cull_bvh: RefCell::new(cull_bvh),
-            mesh_infos,
-            mesh_slots,
-            texture_slots,
-            texture_names,
-            backend: RefCell::new(Box::new(vulkan)),
-            last_stats: RefCell::new(initial_stats),
-        })
+            Ok(Self {
+                scene,
+                scene_graph: RefCell::new(scene_graph),
+                cull_bvh: RefCell::new(cull_bvh),
+                mesh_infos,
+                mesh_slots,
+                texture_slots,
+                texture_names,
+                backend: RefCell::new(Box::new(vulkan)),
+                last_stats: RefCell::new(initial_stats),
+            })
+        }
     }
 
     /// Current swapchain extent `(width, height)` in physical pixels.

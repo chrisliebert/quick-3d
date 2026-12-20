@@ -205,6 +205,9 @@ pub struct MetalFrameDraw {
     model: glam::Mat4,
     normal_cols: [[f32; 4]; 3],
     diffuse: [f32; 4],
+    opacity: f32,
+    alpha_cutoff: f32,
+    is_blend: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -227,7 +230,18 @@ impl MetalFrameDraw {
             model,
             normal_cols,
             diffuse,
+            opacity: 1.0,
+            alpha_cutoff: -1.0,
+            is_blend: false,
         }
+    }
+
+    #[must_use]
+    fn with_alpha(mut self, opacity: f32, alpha_cutoff: f32, is_blend: bool) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self.alpha_cutoff = alpha_cutoff;
+        self.is_blend = is_blend;
+        self
     }
 }
 
@@ -737,6 +751,7 @@ impl RendererBackend for MetalSurface {
 
     fn set_skybox_enabled(&mut self, enabled: bool) {
         self.skybox_enabled = enabled;
+        self.pipeline.skybox_enabled = enabled;
     }
 
     fn is_skybox_enabled(&self) -> bool {
@@ -744,8 +759,6 @@ impl RendererBackend for MetalSurface {
     }
 
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
-        // B-035: retain the cubemap face bytes + dims; B-036 binds an
-        // MTLTextureCube descriptor against these during pipeline creation.
         let expected = (size as usize) * (size as usize) * 4 * 6;
         if !packed_rgba.is_empty() && packed_rgba.len() != expected {
             return Err(RendererError::VulkanError(format!(
@@ -755,11 +768,21 @@ impl RendererBackend for MetalSurface {
         }
         self.cubemap_dims = if size > 0 { Some((size, size)) } else { None };
         self.cubemap_bytes = packed_rgba.to_vec();
+        if size > 0 && !packed_rgba.is_empty() {
+            self.pipeline.upload_skybox_cubemap(size, packed_rgba)?;
+            self.skybox_enabled = true;
+            self.pipeline.skybox_enabled = true;
+        } else {
+            self.pipeline.skybox_has_cubemap = false;
+            self.pipeline.skybox_cubemap_dims = None;
+        }
         Ok(())
     }
 
     fn use_procedural_skybox(&mut self) {
         self.skybox_enabled = true;
+        self.pipeline.skybox_enabled = true;
+        self.pipeline.skybox_has_cubemap = false;
     }
 
     fn set_overlay_batch(&mut self, _batch: OverlayBatch) {
@@ -962,27 +985,31 @@ impl RendererBackend for MetalSurface {
             .iter()
             .chain(self.blended_scratch.iter().map(|(_, idx)| idx))
         {
-            let (diffuse, texture_index) = mesh_infos
+            let mesh_ref = scene.meshes.get(mesh_idx);
+            let mat_ref = mesh_ref.and_then(|m| scene.materials.get(m.material_index));
+            let (diffuse, texture_index, alpha_mode) = mesh_infos
                 .get(mesh_idx)
-                .map(|info| (info.material_diffuse, info.texture_index))
+                .map(|info| (info.material_diffuse, info.texture_index, info.alpha_mode))
                 .unwrap_or_else(|| {
-                    let mat_diffuse = scene
-                        .meshes
-                        .get(mesh_idx)
-                        .and_then(|m| scene.materials.get(m.material_index))
+                    let mat_diffuse = mat_ref
                         .map(|mat| [mat.diffuse[0], mat.diffuse[1], mat.diffuse[2], 0.0])
                         .unwrap_or([0.8, 0.8, 0.8, 0.0]);
-                    (mat_diffuse, 0)
+                    let am = mat_ref.map(|mat| mat.alpha_mode).unwrap_or(crate::common::AlphaMode::Opaque);
+                    (mat_diffuse, 0, am)
                 });
+            let opacity = mat_ref.map(|m| m.opacity.clamp(0.0, 1.0)).unwrap_or(1.0);
+            let (alpha_cutoff, is_blend) = match alpha_mode {
+                crate::common::AlphaMode::Opaque => (-1.0, false),
+                crate::common::AlphaMode::Mask(c) => (c.clamp(0.0, 1.0), false),
+                crate::common::AlphaMode::Blend => (-1.0, true),
+            };
             let Some(slot) = self.pipeline.mesh_slot(mesh_idx) else {
                 continue;
             };
             if slot.index_count == 0 {
                 continue;
             }
-            let model = scene
-                .meshes
-                .get(mesh_idx)
+            let model = mesh_ref
                 .map(|m| *m.matrix.borrow())
                 .unwrap_or(glam::Mat4::IDENTITY);
             let normal_cols = self
@@ -992,18 +1019,22 @@ impl RendererBackend for MetalSurface {
                 .unwrap_or_else(|| {
                     crate::renderer::compute_normal_matrix_cols_public(model)
                 });
-            self.draws_scratch.push(MetalFrameDraw::new(
-                mesh_idx,
-                slot.index_count,
-                slot.instance_count,
-                texture_index,
-                model,
-                normal_cols,
-                diffuse,
-            ));
+            self.draws_scratch.push(
+                MetalFrameDraw::new(
+                    mesh_idx,
+                    slot.index_count,
+                    slot.instance_count,
+                    texture_index,
+                    model,
+                    normal_cols,
+                    diffuse,
+                )
+                .with_alpha(opacity, alpha_cutoff, is_blend),
+            );
             draw_calls += 1;
             visible_triangles += slot.index_count / 3;
         }
+        self.pipeline.skybox_enabled = self.skybox_enabled;
 
         // On-screen presentation (B-052): triple-buffered non-blocking encode +
         // presentDrawable. Detached/headless surfaces have no layer.
@@ -1759,6 +1790,22 @@ pub struct MetalCommandPipeline {
     in_flight_buffers: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// Cached lit PSOs keyed by MSAA sample count.
     lit_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    /// Cached alpha-blended lit PSOs keyed by MSAA sample count.
+    lit_blend_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    /// Cached depth-stencil state for alpha-blended draws (Less, depth write off).
+    blend_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// Skybox GPU resources (early-Z procedural / cubemap skybox).
+    skybox_pipeline_state: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    skybox_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    skybox_vertex_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    skybox_index_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    skybox_params_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    skybox_cubemap: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    skybox_default_cubemap: Retained<ProtocolObject<dyn MTLTexture>>,
+    skybox_sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
+    skybox_cubemap_dims: Option<(u32, u32)>,
+    skybox_enabled: bool,
+    skybox_has_cubemap: bool,
     /// Cached depth-stencil state bound alongside the lit PSO.
     frame_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Cached depth attachment texture, recreated when the drawable extent
@@ -1819,6 +1866,19 @@ impl MetalCommandPipeline {
             .ok_or_else(|| {
                 RendererError::VulkanError("MTLSamplerState creation failed".to_string())
             })?;
+        let skybox_sampler_desc = objc2_metal::MTLSamplerDescriptor::new();
+        skybox_sampler_desc.setMinFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
+        skybox_sampler_desc.setMagFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
+        skybox_sampler_desc.setSAddressMode(objc2_metal::MTLSamplerAddressMode::ClampToEdge);
+        skybox_sampler_desc.setTAddressMode(objc2_metal::MTLSamplerAddressMode::ClampToEdge);
+        skybox_sampler_desc.setRAddressMode(objc2_metal::MTLSamplerAddressMode::ClampToEdge);
+        let skybox_sampler = device
+            .inner()
+            .newSamplerStateWithDescriptor(&skybox_sampler_desc)
+            .ok_or_else(|| {
+                RendererError::VulkanError("skybox MTLSamplerState creation failed".to_string())
+            })?;
+        let skybox_default_cubemap = Self::create_rgba8_cubemap(&device, 1, &[0u8; 6 * 4])?;
         Ok(Self {
             device,
             queue: MetalCommandQueueOwner(queue),
@@ -1836,6 +1896,19 @@ impl MetalCommandPipeline {
             draw_block_ring: [None, None, None],
             in_flight_buffers: VecDeque::with_capacity(METAL_FRAMES_IN_FLIGHT),
             lit_pipeline_states: HashMap::new(),
+            lit_blend_pipeline_states: HashMap::new(),
+            blend_depth_stencil: None,
+            skybox_pipeline_state: None,
+            skybox_depth_stencil: None,
+            skybox_vertex_buffer: None,
+            skybox_index_buffer: None,
+            skybox_params_buffer: None,
+            skybox_cubemap: None,
+            skybox_default_cubemap,
+            skybox_sampler,
+            skybox_cubemap_dims: None,
+            skybox_enabled: false,
+            skybox_has_cubemap: false,
             frame_depth_stencil: None,
             depth_attachment: None,
             drawable_extent: (0, 0),
@@ -2083,10 +2156,72 @@ impl MetalCommandPipeline {
         self.textures.remove(&slot_idx);
     }
 
-    /// Track an uploaded cubemap face size (B-036 binds the MTLTexture).
+    fn create_rgba8_cubemap(
+        device: &RetainedMetalDevice,
+        size: u32,
+        packed_rgba: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
+        use objc2_metal::{MTLRegion, MTLTextureDescriptor};
+        let s = size as NSUInteger;
+        let face_bytes = (size as usize) * (size as usize) * 4;
+        if size == 0 || packed_rgba.len() != face_bytes * 6 {
+            return Err(RendererError::VulkanError(format!(
+                "cubemap: expected {} RGBA bytes for 6x{size}x{size}, got {}",
+                face_bytes * 6,
+                packed_rgba.len()
+            )));
+        }
+        let desc = unsafe {
+            MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(
+                objc2_metal::MTLPixelFormat::RGBA8Unorm,
+                s,
+                false,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        let tex = device
+            .inner()
+            .newTextureWithDescriptor(&desc)
+            .ok_or_else(|| RendererError::VulkanError("cubemap MTLTexture allocation failed".to_string()))?;
+        let region = MTLRegion {
+            origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            size: objc2_metal::MTLSize {
+                width: s,
+                height: s,
+                depth: 1,
+            },
+        };
+        for face in 0..6usize {
+            let slice_bytes = &packed_rgba[face * face_bytes..(face + 1) * face_bytes];
+            unsafe {
+                tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region,
+                    0,
+                    face as NSUInteger,
+                    std::ptr::NonNull::new(slice_bytes.as_ptr() as *mut std::ffi::c_void)
+                        .ok_or_else(|| RendererError::VulkanError("null cubemap data".to_string()))?,
+                    s * 4,
+                    face_bytes as NSUInteger,
+                );
+            }
+        }
+        Ok(tex)
+    }
+
+    /// Upload 6 square RGBA8 cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) to the GPU.
+    pub fn upload_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
+        let tex = Self::create_rgba8_cubemap(&self.device, size, packed_rgba)?;
+        self.skybox_cubemap = Some(tex);
+        self.skybox_cubemap_dims = Some((size, size));
+        self.skybox_has_cubemap = true;
+        Ok(())
+    }
+
+    /// Track an uploaded cubemap face size.
     #[must_use]
     pub fn cubemap_dims(&self) -> Option<(u32, u32)> {
-        None
+        self.skybox_cubemap_dims
     }
 
     /// Store the camera/uniform buffer contents for the current frame
@@ -2166,7 +2301,13 @@ impl MetalCommandPipeline {
             .clone();
         let base_ptr = buf.contents().as_ptr().cast::<u8>();
         for (i, draw) in draws.iter().enumerate() {
-            let block = MetalDrawBlock::from_parts(draw.model, &draw.normal_cols, draw.diffuse);
+            let mut block = MetalDrawBlock::from_parts(draw.model, &draw.normal_cols, draw.diffuse);
+            block.normal_cols[3][0] = 1.0 - draw.opacity;
+            block.normal_cols[3][1] = if draw.alpha_cutoff >= 0.0 {
+                draw.alpha_cutoff + 1.0
+            } else {
+                0.0
+            };
             let block_bytes = bytemuck::bytes_of(&block);
             // SAFETY: `buf` was allocated with at least `draws.len() * METAL_DRAW_BLOCK_STRIDE` bytes.
             unsafe {
@@ -2180,7 +2321,7 @@ impl MetalCommandPipeline {
         Ok(buf)
     }
 
-    /// The lit render pipeline state for an MSAA sample count (cached).
+    /// The opaque lit render pipeline state for an MSAA sample count (cached).
     fn lit_pipeline_state(
         &mut self,
         sample_count: u64,
@@ -2189,14 +2330,135 @@ impl MetalCommandPipeline {
         if let Some(state) = self.lit_pipeline_states.get(&sample_count) {
             return Ok(state.clone());
         }
-        let state = self.build_lit_pipeline(metal_base_pixel_format(), sample_count)?;
+        let state = self.build_lit_pipeline_with_blend(metal_base_pixel_format(), sample_count, false)?;
         self.lit_pipeline_states.insert(sample_count, state.clone());
         Ok(state)
     }
 
-    /// Encode the lit render pass into a caller-supplied command buffer and
-    /// render pass descriptor. Shared by on-screen presentation and headless
-    /// offscreen render tests.
+    /// The alpha-blended lit render pipeline state for an MSAA sample count (cached).
+    fn lit_blend_pipeline_state(
+        &mut self,
+        sample_count: u64,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError>
+    {
+        if let Some(state) = self.lit_blend_pipeline_states.get(&sample_count) {
+            return Ok(state.clone());
+        }
+        let state = self.build_lit_pipeline_with_blend(metal_base_pixel_format(), sample_count, true)?;
+        self.lit_blend_pipeline_states.insert(sample_count, state.clone());
+        Ok(state)
+    }
+
+    fn blend_depth_stencil_state(
+        &mut self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, RendererError> {
+        if let Some(s) = &self.blend_depth_stencil {
+            return Ok(s.clone());
+        }
+        let descriptor = objc2_metal::MTLDepthStencilDescriptor::new();
+        descriptor.setDepthCompareFunction(objc2_metal::MTLCompareFunction::Less);
+        descriptor.setDepthWriteEnabled(false);
+        let state = self
+            .device
+            .inner()
+            .newDepthStencilStateWithDescriptor(&descriptor)
+            .ok_or_else(|| RendererError::VulkanError("MTLDepthStencilState creation failed".to_string()))?;
+        self.blend_depth_stencil = Some(state.clone());
+        Ok(state)
+    }
+
+    fn ensure_skybox_resources(
+        &mut self,
+    ) -> Result<
+        (
+            Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
+            Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+            Retained<ProtocolObject<dyn MTLBuffer>>,
+            Retained<ProtocolObject<dyn MTLBuffer>>,
+            Retained<ProtocolObject<dyn MTLBuffer>>,
+        ),
+        RendererError,
+    > {
+        if self.skybox_pipeline_state.is_none() {
+            let library = self
+                .libraries
+                .get("quick3d_skybox")
+                .ok_or_else(|| RendererError::VulkanError("quick3d_skybox library not compiled".to_string()))?;
+            let vertex = library
+                .newFunctionWithName(&objc2_foundation::NSString::from_str("quick3d_skybox_vertex"))
+                .ok_or_else(|| RendererError::VulkanError("quick3d_skybox_vertex not found".to_string()))?;
+            let fragment = library
+                .newFunctionWithName(&objc2_foundation::NSString::from_str("quick3d_skybox_fragment"))
+                .ok_or_else(|| RendererError::VulkanError("quick3d_skybox_fragment not found".to_string()))?;
+            let descriptor = objc2_metal::MTLRenderPipelineDescriptor::new();
+            descriptor.setVertexFunction(Some(&vertex));
+            descriptor.setFragmentFunction(Some(&fragment));
+            #[allow(deprecated)]
+            descriptor.setSampleCount(1);
+            let attachments = descriptor.colorAttachments();
+            let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
+            attachment.setPixelFormat(metal_base_pixel_format());
+            descriptor.setDepthAttachmentPixelFormat(objc2_metal::MTLPixelFormat::Depth32Float);
+            let pso = self
+                .device
+                .inner()
+                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .map_err(|err| {
+                    RendererError::VulkanError(format!(
+                        "skybox MTLPipelineState failed: {}",
+                        ns_error_description(&err)
+                    ))
+                })?;
+            self.skybox_pipeline_state = Some(pso);
+        }
+        if self.skybox_depth_stencil.is_none() {
+            let desc = objc2_metal::MTLDepthStencilDescriptor::new();
+            desc.setDepthCompareFunction(objc2_metal::MTLCompareFunction::LessEqual);
+            desc.setDepthWriteEnabled(false);
+            let ds = self
+                .device
+                .inner()
+                .newDepthStencilStateWithDescriptor(&desc)
+                .ok_or_else(|| RendererError::VulkanError("skybox depth state failed".to_string()))?;
+            self.skybox_depth_stencil = Some(ds);
+        }
+        if self.skybox_vertex_buffer.is_none() || self.skybox_index_buffer.is_none() {
+            let (verts, inds) = crate::renderer::skybox_cube_geometry();
+            let vbytes = bytemuck::cast_slice(verts);
+            let ibytes = bytemuck::cast_slice(inds);
+            let vbuf = self.create_shared_buffer(vbytes.len())?;
+            let ibuf = self.create_shared_buffer(ibytes.len())?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(vbytes.as_ptr(), vbuf.contents().as_ptr().cast::<u8>(), vbytes.len());
+                std::ptr::copy_nonoverlapping(ibytes.as_ptr(), ibuf.contents().as_ptr().cast::<u8>(), ibytes.len());
+            }
+            self.skybox_vertex_buffer = Some(vbuf);
+            self.skybox_index_buffer = Some(ibuf);
+        }
+        if self.skybox_params_buffer.is_none() {
+            let pbuf = self.create_shared_buffer(std::mem::size_of::<[f32; 4]>())?;
+            self.skybox_params_buffer = Some(pbuf);
+        }
+        let pbuf = self.skybox_params_buffer.as_ref().expect("just created").clone();
+        let params: [f32; 4] = [if self.skybox_has_cubemap { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::bytes_of(&params).as_ptr(),
+                pbuf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of::<[f32; 4]>(),
+            );
+        }
+        Ok((
+            self.skybox_pipeline_state.as_ref().unwrap().clone(),
+            self.skybox_depth_stencil.as_ref().unwrap().clone(),
+            self.skybox_vertex_buffer.as_ref().unwrap().clone(),
+            self.skybox_index_buffer.as_ref().unwrap().clone(),
+            pbuf,
+        ))
+    }
+
+    /// Encode the lit render pass (opaque meshes -> early-Z skybox -> blended
+    /// meshes back-to-front) into a caller-supplied command buffer and descriptor.
     fn encode_lit_pass_into_buffer(
         &mut self,
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -2208,6 +2470,22 @@ impl MetalCommandPipeline {
         let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let pipeline_state = self.lit_pipeline_state(1)?;
         let depth_state = self.depth_stencil_state()?.clone();
+        let has_blend = draws.iter().any(|d| d.is_blend);
+        let blend_pso = if has_blend {
+            Some(self.lit_blend_pipeline_state(1)?)
+        } else {
+            None
+        };
+        let blend_depth = if has_blend {
+            Some(self.blend_depth_stencil_state()?)
+        } else {
+            None
+        };
+        let skybox_res = if self.skybox_enabled && self.libraries.contains_key("quick3d_skybox") {
+            Some(self.ensure_skybox_resources()?)
+        } else {
+            None
+        };
 
         let encoder = buffer
             .renderCommandEncoderWithDescriptor(descriptor)
@@ -2232,8 +2510,41 @@ impl MetalCommandPipeline {
             let mut last_vbuf_ptr: usize = 0;
             let mut last_inst_ptr: usize = 0;
             let mut last_tex_ptr: usize = 0;
+            let mut in_blend_phase = false;
+            let mut skybox_drawn = false;
 
             for (i, draw) in draws.iter().enumerate() {
+                if draw.is_blend && !in_blend_phase {
+                    if let Some((ref sb_pso, ref sb_ds, ref sb_vb, ref sb_ib, ref sb_params)) = skybox_res {
+                        encoder.setRenderPipelineState(sb_pso);
+                        encoder.setDepthStencilState(Some(sb_ds));
+                        encoder.setVertexBuffer_offset_atIndex(Some(sb_vb), 0, 0);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(sb_params), 0, 4);
+                        let cube = self.skybox_cubemap.as_ref().unwrap_or(&self.skybox_default_cubemap);
+                        encoder.setFragmentTexture_atIndex(Some(cube), 0);
+                        encoder.setFragmentSamplerState_atIndex(Some(&self.skybox_sampler), 0);
+                        encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                            objc2_metal::MTLPrimitiveType::Triangle,
+                            36,
+                            objc2_metal::MTLIndexType::UInt32,
+                            sb_ib,
+                            0,
+                        );
+                        // Restore lit sampler & draw ring before blended draws.
+                        encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
+                        encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
+                        last_vbuf_ptr = 0;
+                        last_tex_ptr = 0;
+                        skybox_drawn = true;
+                    }
+                    if let (Some(ref bpso), Some(ref bds)) = (blend_pso.as_ref(), blend_depth.as_ref()) {
+                        encoder.setRenderPipelineState(bpso);
+                        encoder.setDepthStencilState(Some(bds));
+                    }
+                    in_blend_phase = true;
+                }
+
                 let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
                     continue;
                 };
@@ -2262,7 +2573,7 @@ impl MetalCommandPipeline {
                     last_tex_ptr = tex_ptr;
                 }
 
-                if i > 0 {
+                if i > 0 || skybox_drawn {
                     let offset = (i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger;
                     encoder.setVertexBufferOffset_atIndex(offset, 4);
                     encoder.setFragmentBufferOffset_atIndex(offset, 4);
@@ -2276,6 +2587,25 @@ impl MetalCommandPipeline {
                     0,
                     draw.instance_count.max(1) as NSUInteger,
                 );
+            }
+
+            if !skybox_drawn {
+                if let Some((ref sb_pso, ref sb_ds, ref sb_vb, ref sb_ib, ref sb_params)) = skybox_res {
+                    encoder.setRenderPipelineState(sb_pso);
+                    encoder.setDepthStencilState(Some(sb_ds));
+                    encoder.setVertexBuffer_offset_atIndex(Some(sb_vb), 0, 0);
+                    encoder.setFragmentBuffer_offset_atIndex(Some(sb_params), 0, 4);
+                    let cube = self.skybox_cubemap.as_ref().unwrap_or(&self.skybox_default_cubemap);
+                    encoder.setFragmentTexture_atIndex(Some(cube), 0);
+                    encoder.setFragmentSamplerState_atIndex(Some(&self.skybox_sampler), 0);
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                        objc2_metal::MTLPrimitiveType::Triangle,
+                        36,
+                        objc2_metal::MTLIndexType::UInt32,
+                        sb_ib,
+                        0,
+                    );
+                }
             }
             encoder.endEncoding();
         }
@@ -2601,13 +2931,13 @@ impl MetalCommandPipeline {
         }
         // Depth attachment: clear depth on load, store on complete.
         let depth = objc2_metal::MTLRenderPassDepthAttachmentDescriptor::new();
+        if let Some(dt) = depth_texture {
+            depth.setTexture(Some(dt));
+        }
         depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
         depth.setStoreAction(objc2_metal::MTLStoreAction::Store);
         depth.setClearDepth(1.0);
         descriptor.setDepthAttachment(Some(&depth));
-        // The depth attachment's texture is bound by the caller once the
-        // multisample resolve target exists (resize path, B-037).
-        let _ = depth_texture;
         Ok(descriptor)
     }
 
@@ -2680,6 +3010,15 @@ impl MetalCommandPipeline {
         color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
     ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError> {
+        self.build_lit_pipeline_with_blend(color_format, sample_count, false)
+    }
+
+    fn build_lit_pipeline_with_blend(
+        &self,
+        color_format: objc2_metal::MTLPixelFormat,
+        sample_count: u64,
+        alpha_blend: bool,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError> {
         let library = self
             .libraries
             .get("quick3d_lit")
@@ -2708,6 +3047,15 @@ impl MetalCommandPipeline {
         let attachments = descriptor.colorAttachments();
         let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
         attachment.setPixelFormat(color_format);
+        if alpha_blend {
+            attachment.setBlendingEnabled(true);
+            attachment.setRgbBlendOperation(objc2_metal::MTLBlendOperation::Add);
+            attachment.setAlphaBlendOperation(objc2_metal::MTLBlendOperation::Add);
+            attachment.setSourceRGBBlendFactor(objc2_metal::MTLBlendFactor::SourceAlpha);
+            attachment.setDestinationRGBBlendFactor(objc2_metal::MTLBlendFactor::OneMinusSourceAlpha);
+            attachment.setSourceAlphaBlendFactor(objc2_metal::MTLBlendFactor::One);
+            attachment.setDestinationAlphaBlendFactor(objc2_metal::MTLBlendFactor::OneMinusSourceAlpha);
+        }
         descriptor.setDepthAttachmentPixelFormat(objc2_metal::MTLPixelFormat::Depth32Float);
         self.device
             .inner()
