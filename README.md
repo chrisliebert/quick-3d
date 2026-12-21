@@ -130,11 +130,11 @@ glslc shaders/skybox.frag -o shaders/skybox.frag.spv
 
 All example models, textures, shaders, and bundled third-party data in this repository come from the following sources:
 
-> **Provenance note (beach demo data):** this row's assets are gitignored and were originally placed here by an agent download on 2026-12-10 (backlog B-016); they went missing on 2026-12-19. On 2026-12-19 they were restored as **programmatically generated placeholder stand-ins** (documented in `models/README.md`; generator: `cache/generate_beach_placeholder.py`, Pillow) after an exhaustive search found no legitimately free download of the original CGTrader asset — the diorama renders correctly but lacks the original textures/fidelity. To restore full fidelity, purchase from CGTrader and replace `models/` + `textures/`. Append future download date + source URL to this cell.
+> **Note (beach demo data):** These assets are gitignored and are **not** stored in `quick-3d` or `sdlgl3-wavefront`. See [docs/beach-scene.md](docs/beach-scene.md) and [`scripts/setup_beach_scene.py`](scripts/setup_beach_scene.py) for exact download URLs, Blender export flags, and checksum verification.
 
 | Asset / File(s) | Description | Source & Attribution |
 | :--- | :--- | :--- |
-| `models/scene.obj`, `models/scene.mtl`, `textures/{bar,cloth_ball,water}/` | Coastal beach house diorama (`28` sub-meshes, `bar`, `ground`, `tree`, `pier`, `water`, `boat_back`, `boat_waves`, `umbrella`, `towel1`, `towel2`, `chair1`, `chair2`, `football`, `ball` + PBR/diffuse textures) — **gitignored, must be obtained locally, see [Beach Demo Data](#beach-demo-data-gitignored----not-in-the-repo)** | Adapted from [`chrisliebert/sdlgl3-wavefront`](https://github.com/chrisliebert/sdlgl3-wavefront); exported from `scene.blend` using **Blender 5.2.0 LTS** ([blender.org](https://www.blender.org/)). Model credit per `sdlgl3-wavefront`: **"Holiday Beach Cartoon Scene"** (also listed as *"Beach Scene Cartoon Style"* / *"Beach House"*) — [CGTrader](https://www.cgtrader.com/3d-models/architectural/engineering/beach-house-9bcb27c9-5c45-41e1-963e-f7ab77eae1ea), [Open3DModel](https://open3dmodel.com/3d-models/collections/19-restaurant-most-popular-2022). *(Note: the source `scene.blend` also references [`san_giuseppe_bridge_4k.hdr`](https://polyhaven.com/a/san_giuseppe_bridge) by Greg Zaal & Rico Cilliers on Poly Haven, CC0, which is not bundled in `textures/`.)* |
+| `models/scene.obj`, `models/scene.mtl`, `textures/{bar,cloth_ball,water}/` | Coastal beach house diorama (`bar`, `ground`, `tree`, `pier`, `water`, `boat_back`, `boat_waves`, `umbrella`, `towel1`, `towel2`, `chair1`, `chair2`, `football`, `ball` + 72 PBR/diffuse textures) — **gitignored, see [docs/beach-scene.md](docs/beach-scene.md)** | Exported from `scene.blend` using **Blender 5.2.0 LTS** ([blender.org](https://www.blender.org/)). Model: **"Holiday Beach Cartoon Scene"** / **"Beach Scene Cartoon Style"** — [Open3DModel #476601](https://open3dmodel.com/3d-models/beach-scene-cartoon-style_476601.html), [Free3D #431138](https://free3d.com/3d-model/holiday-beach-cartoon-scene-431138.html), [CGTrader](https://www.cgtrader.com/3d-models/architectural/engineering/beach-house-9bcb27c9-5c45-41e1-963e-f7ab77eae1ea). *(Note: the source `scene.blend` also references [`san_giuseppe_bridge_4k.hdr`](https://polyhaven.com/a/san_giuseppe_bridge) by Greg Zaal & Rico Cilliers on Poly Haven, CC0, which is not bundled in `textures/`.)* |
 | `test.bin.gz`, `ffi/Lua/models/test.obj`, `ffi/Lua/models/test.mtl` | Legacy test scene (`Plane`, `Cube.001`, `Suzanne`, `Torus` with 4 materials) | Created by Chris Liebert in **Blender v2.76** (`test.blend`, [blender.org](https://www.blender.org/)), incorporating Blender's built-in **Suzanne** monkey mesh and primitive meshes. |
 | `ffi/Lua/textures/debug.png`, `ffi/Lua/textures/DEFAULT_BLANK_TEXTURE.png` | `128×128` grayscale checkerboard debug texture and `8×8` white placeholder texture | Created by Chris Liebert for `quick-3d` (`test.bin.gz` / `ffi/Lua` example assets). |
 | `shaders.db` | Legacy SQLite GLSL shader table (`110`–`450`, `300 es`) | Authored by Chris Liebert (`Copyright (C) 2016 Chris Liebert` in `shaders.db` `info` table). |
@@ -144,15 +144,24 @@ All example models, textures, shaders, and bundled third-party data in this repo
 
 ### Beach Demo Data (gitignored — not in the repo)
 
-`models/`, `textures/`, `cache/`, and `artifacts/` are listed in `.gitignore`, so `models/scene.obj`, `models/scene.mtl`, and the beach textures are **not** downloaded when you clone this repo. That means `cargo run --example example` panics with `Wavefront OBJ file not found: models/scene.obj` on a fresh checkout. Use one of the following to restore the beach scene:
+`models/`, `textures/`, `cache/`, and `artifacts/` are listed in `.gitignore`, so `models/scene.obj`, `models/scene.mtl`, and the beach textures are **not** included when you clone this repo. Full reproducible instructions live in **[docs/beach-scene.md](docs/beach-scene.md)** and are automated by **[scripts/setup_beach_scene.py](scripts/setup_beach_scene.py)**:
 
-1. **No-setup fallback (tracked, always available):** `cargo run --example example test.bin.gz` renders the bundled `Suzanne`/`Torus`/`Cube` test scene instead — no external assets required.
-2. **Ask a coding agent to fetch it (the proven path):** when the beach data went missing here (2026-12-19), a background agent re-downloaded the CGTrader model and placed it at `models/scene.obj` + `textures/` — it works end-to-end. Just ask: *"download the 'Beach House' CGTrader demo model used by quick-3d and place it at `models/scene.obj`, `models/scene.mtl`, and `textures/`"*. The agent must honor the model's license (personal/editorial use per the CGTrader listing) — record the download source in the [asset table](#example-data--asset-sources) below when re-fetching.
-3. **Manual re-source:** the beach diorama is a purchasable asset, ["Beach House" on CGTrader](https://www.cgtrader.com/3d-models/architectural/engineering/beach-house-9bcb27c9-5c45-41e1-963e-f7ab77eae1ea) (also listed as *"Holiday Beach Cartoon Scene"* / *"Beach Scene Cartoon Style"*; see [Open3DModel](https://open3dmodel.com/3d-models/collections/19-restaurant-most-popular-2022)). After downloading, export the OBJ/MTL and textures (PNG/JPEG) from `scene.blend` with **Blender 5.2.0 LTS** and place them at:
-   * `models/scene.obj`, `models/scene.mtl`
-   * `textures/bar/`, `textures/cloth_ball/`, `textures/water/` (per `scene.mtl` `map_Kd` paths)
-4. **Restore from an existing local copy:** if you previously had a working checkout (or an `sdlgl3-wavefront` working tree containing the assets), copy `models/` and `textures/` from it. Note that [`chrisliebert/sdlgl3-wavefront`](https://github.com/chrisliebert/sdlgl3-wavefront) itself only tracks `PLACE_OBJ_FILES_HERE.txt` placeholders — the model files are not distributed there or in its releases either.
-5. **Time Machine / backup:** restore `~/Documents/quick-3d/models` and `.../textures` from a backup taken before the loss.
+```bash
+# No-setup fallback (tracked, always available — no external files required)
+cargo run --example example test.bin.gz
+
+# Print exact upstream URLs (Open3DModel #476601, Free3D #431138, CGTrader)
+python scripts/setup_beach_scene.py --print-sources
+
+# Copy from an existing local checkout (e.g. sdlgl3-wavefront)
+python scripts/setup_beach_scene.py --from-dir ../sdlgl3-wavefront
+
+# Or extract a browser-downloaded archive & export its .blend via Blender
+python scripts/setup_beach_scene.py --from-archive path/to/downloaded.zip
+
+# Verify installed files, texture references, and reference SHA-256 hashes
+python scripts/setup_beach_scene.py --verify
+```
 
 Once `models/scene.obj` exists, the loader caches it to `cache/scene.obj.q3d2.bin` for instant subsequent startup; deleting `cache/` is safe but forces a re-parse.
 
