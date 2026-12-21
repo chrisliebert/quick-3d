@@ -707,6 +707,7 @@ impl MetalSurface {
             .ok_or_else(|| {
                 RendererError::VulkanError("null/invalid CAMetalLayer pointer".to_string())
             })?;
+        layer.inner().setPixelFormat(metal_base_pixel_format());
         layer.set_drawable_size(self.extent.0, self.extent.1);
 
         // Resolve a device: use provided, else system default.
@@ -992,7 +993,7 @@ impl RendererBackend for MetalSurface {
             };
             return Ok(RenderStats {
                 total_objects: total,
-                msaa_samples: 1,
+                msaa_samples: self.pipeline.msaa_sample_count() as u32,
                 ..Default::default()
             });
         }
@@ -1235,7 +1236,7 @@ impl RendererBackend for MetalSurface {
             visible_triangles,
             cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
             shadow_pass_rendered: shadow_will_render,
-            msaa_samples: 1,
+            msaa_samples: self.pipeline.msaa_sample_count() as u32,
         })
     }
 }
@@ -1861,18 +1862,19 @@ mod device_runtime_tests {
         };
         let px = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * w + x) * 4) as usize;
-            // BGRA8Unorm -> [B, G, R, A]
+            // BGRA8Unorm_sRGB -> [B, G, R, A]
             [pixels[i + 2], pixels[i + 1], pixels[i], pixels[i + 3]]
         };
 
         // Corner (0, 0) stays pure blue clear color (no exploded vertices).
         assert_eq!(px(0, 0), [0, 0, 255, 255], "corner should stay clear color");
         // Upper-center (32, 20) hits near red quad in front of far green quad (Y-up + depth test).
+        // sRGB encoding lifts the tiny ~0.012 Fresnel specular floor from ~3 to ~28 in non-red channels.
         let upper = px(32, 20);
-        assert!(upper[0] > 100 && upper[1] < 20 && upper[2] < 20, "expected red near quad at upper center, got {upper:?}");
+        assert!(upper[0] > 100 && upper[1] < 50 && upper[2] < 50, "expected red near quad at upper center, got {upper:?}");
         // Lower-center (32, 44) hits far green textured quad (not occluded by upper red quad).
         let lower = px(32, 44);
-        assert!(lower[1] > 100 && lower[0] < 20 && lower[2] < 20, "expected green textured quad at lower center, got {lower:?}");
+        assert!(lower[1] > 100 && lower[0] < 50 && lower[2] < 50, "expected green textured quad at lower center, got {lower:?}");
     }
 }
 
@@ -1898,11 +1900,23 @@ fn ns_error_description(err: &objc2_foundation::NSError) -> String {
     err.localizedDescription().to_string()
 }
 
-/// Pixel format shared by all quick3d Metal textures (8-bit BGRA, unorm).
+/// Pixel format shared by quick3d Metal drawable/render-target attachments (8-bit BGRA, sRGB).
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn metal_base_pixel_format() -> objc2_metal::MTLPixelFormat {
-    objc2_metal::MTLPixelFormat::BGRA8Unorm
+    objc2_metal::MTLPixelFormat::BGRA8Unorm_sRGB
+}
+
+/// Select the highest supported MSAA sample count on this Metal device (4x -> 2x -> 1x).
+#[cfg(target_os = "macos")]
+fn choose_metal_msaa_samples(device: &ProtocolObject<dyn MTLDevice>) -> u64 {
+    if device.supportsTextureSampleCount(4) {
+        4
+    } else if device.supportsTextureSampleCount(2) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Opaque owner for an `id<MTLCommandQueue>` created from a quick3d device.
@@ -1973,9 +1987,9 @@ pub struct MetalCommandPipeline {
     overlay_depth_vertices: Vec<OverlayVertex>,
     overlay_gizmo_line_vertices: Vec<OverlayVertex>,
     overlay_gizmo_tri_vertices: Vec<OverlayVertex>,
-    overlay_depth_line_pso: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
-    overlay_xray_line_pso: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
-    overlay_xray_tri_pso: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    overlay_depth_line_psos: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    overlay_xray_line_psos: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    overlay_xray_tri_psos: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     overlay_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     overlay_xray_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     overlay_vertex_ring: [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
@@ -1996,7 +2010,7 @@ pub struct MetalCommandPipeline {
     /// Cached depth-stencil state for alpha-blended draws (Less, depth write off).
     blend_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Skybox GPU resources (early-Z procedural / cubemap skybox).
-    skybox_pipeline_state: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    skybox_pipeline_states: HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     skybox_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     skybox_vertex_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     skybox_index_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -2007,11 +2021,15 @@ pub struct MetalCommandPipeline {
     skybox_cubemap_dims: Option<(u32, u32)>,
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
+    /// Active MSAA sample count selected for the Metal device (4, 2, or 1).
+    msaa_samples: u64,
+    /// Cached multisampled color attachment for `msaa_samples > 1`.
+    msaa_color_attachment: Option<(u32, u32, u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     /// Cached depth-stencil state bound alongside the lit PSO.
     frame_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
-    /// Cached depth attachment texture, recreated when the drawable extent
-    /// changes (B-057: without a depth attachment the depth test is a no-op).
-    depth_attachment: Option<(u32, u32, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    /// Cached depth attachment texture, recreated when the drawable extent or
+    /// sample count changes (B-057: without a depth attachment the depth test is a no-op).
+    depth_attachment: Option<(u32, u32, u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     /// Current drawable extent in physical pixels (drives depth attachment).
     drawable_extent: (u32, u32),
     frame_index: u64,
@@ -2120,6 +2138,7 @@ impl MetalCommandPipeline {
             .ok_or_else(|| {
                 RendererError::VulkanError("skybox MTLSamplerState creation failed".to_string())
             })?;
+        let msaa_samples = choose_metal_msaa_samples(device.inner());
         let skybox_default_cubemap = Self::create_rgba8_cubemap(&device, 1, &[0u8; 6 * 4])?;
         Ok(Self {
             device,
@@ -2146,9 +2165,9 @@ impl MetalCommandPipeline {
             overlay_depth_vertices: Vec::new(),
             overlay_gizmo_line_vertices: Vec::new(),
             overlay_gizmo_tri_vertices: Vec::new(),
-            overlay_depth_line_pso: None,
-            overlay_xray_line_pso: None,
-            overlay_xray_tri_pso: None,
+            overlay_depth_line_psos: HashMap::new(),
+            overlay_xray_line_psos: HashMap::new(),
+            overlay_xray_tri_psos: HashMap::new(),
             overlay_depth_stencil: None,
             overlay_xray_stencil: None,
             overlay_vertex_ring: [None, None, None],
@@ -2161,7 +2180,7 @@ impl MetalCommandPipeline {
             lit_pipeline_states: HashMap::new(),
             lit_blend_pipeline_states: HashMap::new(),
             blend_depth_stencil: None,
-            skybox_pipeline_state: None,
+            skybox_pipeline_states: HashMap::new(),
             skybox_depth_stencil: None,
             skybox_vertex_buffer: None,
             skybox_index_buffer: None,
@@ -2172,6 +2191,8 @@ impl MetalCommandPipeline {
             skybox_cubemap_dims: None,
             skybox_enabled: false,
             skybox_has_cubemap: false,
+            msaa_samples,
+            msaa_color_attachment: None,
             frame_depth_stencil: None,
             depth_attachment: None,
             drawable_extent: (0, 0),
@@ -2253,6 +2274,12 @@ impl MetalCommandPipeline {
     #[must_use]
     pub fn frame_index(&self) -> u64 {
         self.frame_index
+    }
+
+    /// Active MSAA sample count for this Metal device (4, 2, or 1).
+    #[must_use]
+    pub fn msaa_sample_count(&self) -> u64 {
+        self.msaa_samples
     }
 
     /// Advance the frame counter after a successful frame submission.
@@ -2461,7 +2488,7 @@ impl MetalCommandPipeline {
         }
         let desc = unsafe {
             MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(
-                objc2_metal::MTLPixelFormat::RGBA8Unorm,
+                objc2_metal::MTLPixelFormat::RGBA8Unorm_sRGB,
                 s,
                 false,
             )
@@ -2775,6 +2802,15 @@ impl MetalCommandPipeline {
         color_format: objc2_metal::MTLPixelFormat,
         alpha_blend: bool,
     ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError> {
+        self.build_overlay_pipeline_with_samples(color_format, 1, alpha_blend)
+    }
+
+    fn build_overlay_pipeline_with_samples(
+        &self,
+        color_format: objc2_metal::MTLPixelFormat,
+        sample_count: u64,
+        alpha_blend: bool,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError> {
         let library = self
             .libraries
             .get("quick3d_overlay")
@@ -2795,7 +2831,7 @@ impl MetalCommandPipeline {
         descriptor.setVertexFunction(Some(&vertex));
         descriptor.setFragmentFunction(Some(&fragment));
         #[allow(deprecated)]
-        descriptor.setSampleCount(1);
+        descriptor.setSampleCount(sample_count as NSUInteger);
         let attachments = descriptor.colorAttachments();
         let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
         attachment.setPixelFormat(color_format);
@@ -2861,6 +2897,7 @@ impl MetalCommandPipeline {
     fn ensure_overlay_resources(
         &mut self,
         ring_idx: usize,
+        sample_count: u64,
     ) -> Result<
         (
             Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
@@ -2876,11 +2913,14 @@ impl MetalCommandPipeline {
         ),
         RendererError,
     > {
-        if self.overlay_depth_line_pso.is_none() {
+        if !self.overlay_depth_line_psos.contains_key(&sample_count) {
             let fmt = metal_base_pixel_format();
-            self.overlay_depth_line_pso = Some(self.build_overlay_pipeline(fmt, true)?);
-            self.overlay_xray_line_pso = Some(self.build_overlay_pipeline(fmt, true)?);
-            self.overlay_xray_tri_pso = Some(self.build_overlay_pipeline(fmt, true)?);
+            let dline = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
+            let xline = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
+            let xtri = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
+            self.overlay_depth_line_psos.insert(sample_count, dline);
+            self.overlay_xray_line_psos.insert(sample_count, xline);
+            self.overlay_xray_tri_psos.insert(sample_count, xtri);
         }
         if self.overlay_depth_stencil.is_none() {
             let desc = objc2_metal::MTLDepthStencilDescriptor::new();
@@ -2963,9 +3003,9 @@ impl MetalCommandPipeline {
         }
 
         Ok((
-            self.overlay_depth_line_pso.as_ref().unwrap().clone(),
-            self.overlay_xray_line_pso.as_ref().unwrap().clone(),
-            self.overlay_xray_tri_pso.as_ref().unwrap().clone(),
+            self.overlay_depth_line_psos.get(&sample_count).unwrap().clone(),
+            self.overlay_xray_line_psos.get(&sample_count).unwrap().clone(),
+            self.overlay_xray_tri_psos.get(&sample_count).unwrap().clone(),
             self.overlay_depth_stencil.as_ref().unwrap().clone(),
             self.overlay_xray_stencil.as_ref().unwrap().clone(),
             vbuf,
@@ -3024,6 +3064,7 @@ impl MetalCommandPipeline {
 
     fn ensure_skybox_resources(
         &mut self,
+        sample_count: u64,
     ) -> Result<
         (
             Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
@@ -3034,7 +3075,7 @@ impl MetalCommandPipeline {
         ),
         RendererError,
     > {
-        if self.skybox_pipeline_state.is_none() {
+        if !self.skybox_pipeline_states.contains_key(&sample_count) {
             let library = self
                 .libraries
                 .get("quick3d_skybox")
@@ -3049,7 +3090,7 @@ impl MetalCommandPipeline {
             descriptor.setVertexFunction(Some(&vertex));
             descriptor.setFragmentFunction(Some(&fragment));
             #[allow(deprecated)]
-            descriptor.setSampleCount(1);
+            descriptor.setSampleCount(sample_count as NSUInteger);
             let attachments = descriptor.colorAttachments();
             let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
             attachment.setPixelFormat(metal_base_pixel_format());
@@ -3064,7 +3105,7 @@ impl MetalCommandPipeline {
                         ns_error_description(&err)
                     ))
                 })?;
-            self.skybox_pipeline_state = Some(pso);
+            self.skybox_pipeline_states.insert(sample_count, pso);
         }
         if self.skybox_depth_stencil.is_none() {
             let desc = objc2_metal::MTLDepthStencilDescriptor::new();
@@ -3104,7 +3145,7 @@ impl MetalCommandPipeline {
             );
         }
         Ok((
-            self.skybox_pipeline_state.as_ref().unwrap().clone(),
+            self.skybox_pipeline_states.get(&sample_count).unwrap().clone(),
             self.skybox_depth_stencil.as_ref().unwrap().clone(),
             self.skybox_vertex_buffer.as_ref().unwrap().clone(),
             self.skybox_index_buffer.as_ref().unwrap().clone(),
@@ -3113,22 +3154,32 @@ impl MetalCommandPipeline {
     }
 
     /// Encode the lit render pass (opaque meshes -> early-Z skybox -> blended
-    /// meshes back-to-front) into a caller-supplied command buffer and descriptor.
+    /// meshes back-to-front) into a caller-supplied 1x descriptor.
     fn encode_lit_pass_into_buffer(
         &mut self,
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         descriptor: &MTLRenderPassDescriptor,
         draws: &[MetalFrameDraw],
     ) -> Result<(), RendererError> {
+        self.encode_lit_pass_with_samples(buffer, descriptor, draws, 1)
+    }
+
+    fn encode_lit_pass_with_samples(
+        &mut self,
+        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        descriptor: &MTLRenderPassDescriptor,
+        draws: &[MetalFrameDraw],
+        sample_count: u64,
+    ) -> Result<(), RendererError> {
         let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
         let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
         let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let mat_ring = self.stage_material_block_ring(ring_idx, draws)?;
-        let pipeline_state = self.lit_pipeline_state(1)?;
+        let pipeline_state = self.lit_pipeline_state(sample_count)?;
         let depth_state = self.depth_stencil_state()?.clone();
         let has_blend = draws.iter().any(|d| d.is_blend);
         let blend_pso = if has_blend {
-            Some(self.lit_blend_pipeline_state(1)?)
+            Some(self.lit_blend_pipeline_state(sample_count)?)
         } else {
             None
         };
@@ -3138,12 +3189,12 @@ impl MetalCommandPipeline {
             None
         };
         let skybox_res = if self.skybox_enabled && self.libraries.contains_key("quick3d_skybox") {
-            Some(self.ensure_skybox_resources()?)
+            Some(self.ensure_skybox_resources(sample_count)?)
         } else {
             None
         };
         let overlay_res = if self.has_overlay_vertices() && self.libraries.contains_key("quick3d_overlay") {
-            Some(self.ensure_overlay_resources(ring_idx)?)
+            Some(self.ensure_overlay_resources(ring_idx, sample_count)?)
         } else {
             None
         };
@@ -3388,7 +3439,7 @@ impl MetalCommandPipeline {
             self.encode_shadow_pass_into_buffer(&buffer, &frame_ubo, &draw_ring, draws)?;
         }
 
-        self.encode_lit_pass_into_buffer(&buffer, &descriptor, draws)?;
+        self.encode_lit_pass_with_samples(&buffer, &descriptor, draws, self.msaa_samples)?;
 
         buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
         buffer.commit();
@@ -3409,11 +3460,19 @@ impl MetalCommandPipeline {
         let texture = drawable.texture();
         let tex_w = texture.width() as u32;
         let tex_h = texture.height() as u32;
+        let sample_count = self.msaa_samples;
         let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
         let color = objc2_metal::MTLRenderPassColorAttachmentDescriptor::new();
-        color.setTexture(Some(&texture));
+        if sample_count > 1 {
+            let msaa_color = self.ensure_msaa_color_attachment(tex_w, tex_h, sample_count)?;
+            color.setTexture(Some(&msaa_color));
+            color.setResolveTexture(Some(&texture));
+            color.setStoreAction(objc2_metal::MTLStoreAction::MultisampleResolve);
+        } else {
+            color.setTexture(Some(&texture));
+            color.setStoreAction(objc2_metal::MTLStoreAction::Store);
+        }
         color.setLoadAction(objc2_metal::MTLLoadAction::Clear);
-        color.setStoreAction(objc2_metal::MTLStoreAction::Store);
         color.setClearColor(objc2_metal::MTLClearColor {
             red: 0.38,
             green: 0.68,
@@ -3426,8 +3485,9 @@ impl MetalCommandPipeline {
                 .colorAttachments()
                 .setObject_atIndexedSubscript(Some(&color), 0);
         }
-        // Depth attachment (B-057), always matching the drawable's pixel extent.
-        let depth_texture = self.ensure_depth_attachment_for_extent(tex_w, tex_h)?;
+        // Depth attachment (B-057), always matching the drawable's pixel extent and MSAA sample count.
+        let depth_texture =
+            self.ensure_depth_attachment_for_extent_and_samples(tex_w, tex_h, sample_count)?;
         let depth = descriptor.depthAttachment();
         depth.setTexture(Some(&depth_texture));
         depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
@@ -3436,20 +3496,30 @@ impl MetalCommandPipeline {
         Ok(descriptor)
     }
 
-    /// Lazily (re)create the Depth32Float depth attachment for `(width, height)`.
+    /// Lazily (re)create the 1x Depth32Float depth attachment for `(width, height)`.
     fn ensure_depth_attachment_for_extent(
         &mut self,
         width: u32,
         height: u32,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
-        use objc2_metal::MTLTextureDescriptor;
+        self.ensure_depth_attachment_for_extent_and_samples(width, height, 1)
+    }
+
+    /// Lazily (re)create the Depth32Float depth attachment for `(width, height, sample_count)`.
+    fn ensure_depth_attachment_for_extent_and_samples(
+        &mut self,
+        width: u32,
+        height: u32,
+        sample_count: u64,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
+        use objc2_metal::{MTLTextureDescriptor, MTLTextureType};
         if width == 0 || height == 0 {
             return Err(RendererError::VulkanError(
                 "cannot create depth attachment: drawable extent is zero".to_string(),
             ));
         }
-        if let Some((w, h, tex)) = self.depth_attachment.as_ref() {
-            if *w == width && *h == height {
+        if let Some((w, h, s, tex)) = self.depth_attachment.as_ref() {
+            if *w == width && *h == height && *s == sample_count {
                 return Ok(tex.clone());
             }
         }
@@ -3461,6 +3531,13 @@ impl MetalCommandPipeline {
                 false,
             )
         };
+        if sample_count > 1 {
+            descriptor.setTextureType(MTLTextureType::Type2DMultisample);
+            // SAFETY: `sample_count` was validated by `choose_metal_msaa_samples`.
+            unsafe {
+                descriptor.setSampleCount(sample_count as NSUInteger);
+            }
+        }
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
         descriptor.setStorageMode(MTLStorageMode::Private);
         let texture = self
@@ -3470,7 +3547,51 @@ impl MetalCommandPipeline {
             .ok_or_else(|| {
                 RendererError::VulkanError("depth attachment texture allocation failed".to_string())
             })?;
-        self.depth_attachment = Some((width, height, texture.clone()));
+        self.depth_attachment = Some((width, height, sample_count, texture.clone()));
+        Ok(texture)
+    }
+
+    /// Lazily (re)create the multisampled color attachment for `(width, height, sample_count)`.
+    fn ensure_msaa_color_attachment(
+        &mut self,
+        width: u32,
+        height: u32,
+        sample_count: u64,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RendererError> {
+        use objc2_metal::{MTLTextureDescriptor, MTLTextureType};
+        if width == 0 || height == 0 || sample_count <= 1 {
+            return Err(RendererError::VulkanError(
+                "invalid MSAA color attachment parameters".to_string(),
+            ));
+        }
+        if let Some((w, h, s, tex)) = self.msaa_color_attachment.as_ref() {
+            if *w == width && *h == height && *s == sample_count {
+                return Ok(tex.clone());
+            }
+        }
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                metal_base_pixel_format(),
+                width as NSUInteger,
+                height as NSUInteger,
+                false,
+            )
+        };
+        descriptor.setTextureType(MTLTextureType::Type2DMultisample);
+        // SAFETY: `sample_count` was validated by `choose_metal_msaa_samples`.
+        unsafe {
+            descriptor.setSampleCount(sample_count as NSUInteger);
+        }
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let texture = self
+            .device
+            .inner()
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                RendererError::VulkanError("MSAA color attachment allocation failed".to_string())
+            })?;
+        self.msaa_color_attachment = Some((width, height, sample_count, texture.clone()));
         Ok(texture)
     }
 

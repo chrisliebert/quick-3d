@@ -91,6 +91,9 @@ if sys.platform == "win32":
         user32.GetClientRect(hwnd, ctypes.byref(rect))
         return rect.right - rect.left, rect.bottom - rect.top
 
+    def ensure_focused(hwnd):
+        pass
+
     def capture_window(hwnd, output_path: Path) -> bool:
         rect = wintypes.RECT()
         user32.GetClientRect(hwnd, ctypes.byref(rect))
@@ -236,6 +239,12 @@ elif sys.platform == "darwin":
         time.sleep(0.4)
         _refresh_mac_bounds(win)
         return win["w"], win["h"]
+
+    def ensure_focused(win):
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
+        if app is not None and not app.isActive():
+            app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            time.sleep(0.05)
 
     def capture_window(win, output_path: Path) -> bool:
         res = subprocess.run(
@@ -418,6 +427,7 @@ def main():
             # Phase 5 (27.0-35.0s): hold I to drive Torus vertical, then S to pull back
             if elapsed - last_nav >= 0.45:
                 last_nav = elapsed
+                ensure_focused(hwnd)
                 if 5.0 <= elapsed < 12.0:
                     # Hold W forward for a brief beat per tick (release resets speed)
                     send_key_down(hwnd, VK_W)

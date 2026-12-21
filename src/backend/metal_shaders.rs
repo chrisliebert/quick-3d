@@ -365,7 +365,7 @@ static float waveBasis(float2 p) {
 }
 
 static float fbmSmooth(float2 p) {
-    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+    const float2x2 rot = float2x2(float2(0.80, -0.60), float2(0.60, 0.80));
     float sum = 0.0;
     float amp = 0.50;
     float norm = 0.0;
@@ -390,16 +390,20 @@ static float cloudDensity(float2 uv) {
     return smoothstep(0.50, 0.69, raw);
 }
 
+static float screenDither(float2 coord) {
+    return fract(52.9829189 * fract(dot(coord, float2(0.06711056, 0.00583715))));
+}
+
 fragment half4 quick3d_skybox_fragment(
     SkyboxVertexOut in [[stage_in]],
     constant FrameUniforms& uniforms [[buffer(3)]],
     constant SkyboxParams& skyParams [[buffer(4)]],
-    texturecube<half> skyboxCubemap [[texture(0)]],
+    texturecube<float> skyboxCubemap [[texture(0)]],
     sampler skyboxSampler [[sampler(0)]])
 {
     float3 dir = normalize(in.dir);
     if (skyParams.params.x > 0.5) {
-        return skyboxCubemap.sample(skyboxSampler, dir);
+        return half4(skyboxCubemap.sample(skyboxSampler, dir));
     }
 
     float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
@@ -410,14 +414,14 @@ fragment half4 quick3d_skybox_fragment(
     float elev = clamp(dir.y, -1.0, 1.0);
     float up = max(elev, 0.0);
 
-    // Coastal daytime sky palette (BGRA8Unorm swapchain-ready).
-    float3 zenithColor  = float3(0.12, 0.38, 0.78);
-    float3 midSkyColor  = float3(0.28, 0.58, 0.90);
-    float3 horizonColor = float3(0.66, 0.84, 0.96);
-    float3 seaHazeColor = float3(0.42, 0.64, 0.82);
-    float3 deepSeaColor = float3(0.14, 0.31, 0.48);
+    // Linear-space coastal daytime palette (matches shaders/skybox.frag; target is BGRA8Unorm_sRGB).
+    float3 zenithColor  = float3(0.015, 0.120, 0.520);
+    float3 midSkyColor  = float3(0.095, 0.365, 0.830);
+    float3 horizonColor = float3(0.450, 0.735, 0.945);
+    float3 seaHazeColor = float3(0.220, 0.440, 0.630);
+    float3 deepSeaColor = float3(0.025, 0.095, 0.190);
 
-    float3 sky = mix(horizonColor, midSkyColor, (up > 0.0) ? pow(up, 0.45) : 0.0);
+    float3 sky = mix(horizonColor, midSkyColor, (up > 0.0) ? pow(up, 0.38) : 0.0);
     sky = mix(sky, zenithColor, smoothstep(0.14, 0.90, up));
     if (elev < 0.0) {
         float down = clamp(-elev, 0.0, 1.0);
@@ -431,30 +435,35 @@ fragment half4 quick3d_skybox_fragment(
     float oneMinusElev = max(1.0 - abs(elev), 0.0);
     float oneMinusElev2 = oneMinusElev * oneMinusElev;
     float horizonWarmth = (oneMinusElev2 * oneMinusElev2 * oneMinusElev) * (sunDot * sunDot * sunDot);
-    sky += float3(0.25, 0.17, 0.08) * horizonWarmth;
+    sky += float3(0.30, 0.20, 0.09) * horizonWarmth;
 
-    float mieHalo = (sunDot > 0.0) ? (pow(sunDot, 10.0) * 0.16 + pow(sunDot, 96.0) * 0.45) : 0.0;
-    float sunDisc = smoothstep(0.9988, 0.99965, sunDot) * 2.0;
-    sky += float3(1.0, 0.93, 0.78) * (mieHalo + sunDisc) * aboveHorizonFade * skyParams.params.y;
+    float mieHalo = (sunDot > 0.0) ? (pow(sunDot, 10.0) * 0.18 + pow(sunDot, 96.0) * 0.50) : 0.0;
+    float sunDisc = smoothstep(0.9988, 0.99965, sunDot) * 2.4;
+    sky += float3(1.0, 0.92, 0.76) * (mieHalo + sunDisc) * aboveHorizonFade * skyParams.params.y;
 
     if (elev > 0.005) {
         float2 cloudUv = dir.xz / (elev + 0.18);
         float density = cloudDensity(cloudUv);
         float horizonFade = smoothstep(0.005, 0.17, elev);
-        float cloudAlpha = density * horizonFade * 0.90;
+        float cloudAlpha = density * horizonFade * 0.92;
         if (cloudAlpha > 0.001) {
             float2 sunStep = sunDir.xz / max(abs(sunDir.y) + 0.25, 0.25);
             float densityTowardSun = cloudDensity(cloudUv + sunStep * 0.12);
             float shadowFactor = clamp(0.55 + 1.65 * (density - densityTowardSun), 0.0, 1.0);
-            float3 cloudShadow = mix(float3(0.58, 0.68, 0.80), horizonColor * 0.95, 0.25);
-            float3 cloudLit = float3(0.99, 0.98, 0.96);
+            float sunDot2 = sunDot * sunDot;
+            float forwardScatter = (sunDot2 * sunDot2 * sunDot) * 0.28;
+
+            float3 cloudShadow = mix(float3(0.40, 0.51, 0.67), horizonColor * 0.95, 0.25);
+            float3 cloudLit = float3(1.06, 1.04, 1.00) + float3(0.18, 0.13, 0.05) * forwardScatter;
             float3 cloudColor = mix(cloudShadow, cloudLit, shadowFactor);
             sky = mix(sky, cloudColor, cloudAlpha);
         }
     }
 
-    sky = sky / (float3(1.0) + sky * 0.15);
-    return half4(half3(clamp(sky, 0.0, 1.0)), half(1.0));
+    sky = sky / (float3(1.0) + sky * 0.35);
+    float dither = (screenDither(in.position.xy) - 0.5) / 255.0;
+    sky = max(sky + float3(dither), float3(0.0));
+    return half4(half3(sky), half(1.0));
 }
 "#;
 

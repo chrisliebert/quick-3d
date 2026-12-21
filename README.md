@@ -7,7 +7,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | Windows — Vulkan 1.2 (`ash 0.38`) | macOS — Native Apple Metal (`objc2-metal`) |
 | :---: | :---: |
 | ![Beach Scene Overview on Windows (Vulkan 1.2)](docs/screenshots/beach_overview.png) | ![Beach Scene Overview on macOS (Apple Metal)](docs/screenshots/beach_overview_macos.png) |
-| *Vulkan 4x MSAA, directional Poisson PCF shadows, SIMD BVH culling, and procedural skybox* | *Native Apple Metal (`CAMetalLayer`), PBR textures, SIMD BVH culling, and procedural skybox* |
+| *Vulkan 4x MSAA, directional Poisson PCF shadows, SIMD BVH culling, and procedural skybox* | *Native Apple Metal (`CAMetalLayer`), 4x MSAA, directional Poisson PCF shadows, SIMD BVH culling, and procedural skybox* |
 
 ---
 
