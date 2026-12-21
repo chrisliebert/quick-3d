@@ -67,8 +67,15 @@ pub struct Material {
     pub roughness_texname: String,
     #[serde(default)]
     pub metallic_texname: String,
+    /// Scalar metallic factor in `[0.0, 1.0]`. Acts as a **multiplier** on the
+    /// blue channel of `metallic_texname` when a metallic map is bound (so set
+    /// this to `1.0` to use the texture values unattenuated). The OBJ/MTL
+    /// loader defaults this to `1.0` when `map_Pm` is present without an
+    /// explicit `Pm` value, and `0.0` otherwise.
     #[serde(default)]
     pub metallic_factor: f32,
+    /// Scalar roughness factor in `[0.04, 1.0]`. Acts as a **multiplier** on the
+    /// green channel of `roughness_texname` when a roughness map is bound.
     #[serde(default = "default_roughness_factor")]
     pub roughness_factor: f32,
     #[serde(default = "default_opacity")]

@@ -15,18 +15,15 @@ using namespace metal;
 
 // Mirrors renderer.rs `FrameUniforms` (projection, view, lightSpaceMatrix,
 // lightPos, cameraPos) plus the Metal-specific camera-space clip conversion
-// matrix. The Vulkan path bakes its Y-flip/Z-remap clip matrix inline in the
-// vertex shader; here the same matrix is `cameraSpaceMatrix`.
+// matrix. MSL matrices are column-major, matching `Mat4::to_cols_array_2d`.
 //
-// MSL matrices are column-major, matching `Mat4::to_cols_array_2d` CPU layout.
-// Note: `Vertex8f32` uses `packed_float3` / `packed_float2` (stride 32 bytes)
-// to match Rust's `#[repr(C)] Vertex8f32` ([f32; 3], [f32; 3], [f32; 2])
-// 1:1. Unpacked MSL `float3` has 16-byte size/alignment (48-byte stride),
-// which scrambles vertex reads into exploded geometry.
-struct Vertex8f32 {
+// `VertexPbr` uses packed vectors (stride 48 bytes) to match Rust's
+// `#[repr(C)] VertexPbr` ([f32; 3], [f32; 3], [f32; 2], [f32; 4]) 1:1.
+struct VertexPbr {
     packed_float3 position;
     packed_float3 normal;
     packed_float2 texcoord;
+    packed_float4 tangent;
 };
 
 struct FrameUniforms {
@@ -44,18 +41,100 @@ struct DrawBlock {
     float4 diffuse;       // offset 128 (rgb = diffuse, a = hasCustomTexture)
 };
 
+// Mirrors renderer.rs `MaterialUniforms` (48 bytes).
+struct MaterialUniforms {
+    // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
+    float4 pbrParams;
+    // xy = uvScale, zw = uvOffset
+    float4 uvTransform;
+    // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
+    float4 mapFlags;
+};
+
 struct VertexOut {
     float4 position [[position]];
     float3 worldNormal;
+    float3 worldPos;
+    float4 lightSpacePos;
+    float4 worldTangent;
     float2 uv;
 };
 
+constant float PI = 3.14159265359;
+
+constant float2 poissonDisk[16] = {
+    float2(-0.94201624, -0.39906216),
+    float2( 0.94558609, -0.76890725),
+    float2(-0.09418410, -0.92938870),
+    float2( 0.34495938,  0.29387760),
+    float2(-0.91588581,  0.45771432),
+    float2(-0.81544232, -0.87912464),
+    float2(-0.38277543,  0.27676845),
+    float2( 0.97484398,  0.75648379),
+    float2( 0.44323325, -0.97511554),
+    float2( 0.53742981, -0.47373420),
+    float2(-0.26496911, -0.41893023),
+    float2( 0.79197514,  0.19090188),
+    float2(-0.24188840,  0.99706507),
+    float2(-0.81409955,  0.91437590),
+    float2( 0.19984126,  0.78641367),
+    float2( 0.14383161, -0.14100790)
+};
+
+static float shadowCalculation(
+    float4 fragLightSpacePos,
+    float3 normal,
+    float3 lightDir,
+    texture2d<float> shadowMap,
+    sampler shadowSampler)
+{
+    float3 projCoords = fragLightSpacePos.xyz / max(fragLightSpacePos.w, 0.0001);
+    float2 uv = float2(projCoords.x * 0.5 + 0.5, 0.5 - projCoords.y * 0.5);
+
+    if (uv.x < 0.0 || uv.x > 1.0 ||
+        uv.y < 0.0 || uv.y > 1.0 ||
+        projCoords.z < 0.0 || projCoords.z > 1.0) {
+        return 0.0;
+    }
+
+    float currentDepth = projCoords.z;
+    float bias = max(0.0015 * (1.0 - dot(normal, lightDir)), 0.00035);
+    float2 texelSize = 1.0 / float2(shadowMap.get_width(), shadowMap.get_height());
+    float shadow = 0.0;
+    float filterRadius = 2.0;
+    for (int i = 0; i < 16; ++i) {
+        float pcfDepth = shadowMap.sample(shadowSampler, uv + poissonDisk[i] * texelSize * filterRadius).r;
+        shadow += (currentDepth - bias) > pcfDepth ? 1.0 : 0.0;
+    }
+    return shadow / 16.0;
+}
+
+static float distributionGGX(float3 N, float3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotH2 = NdotH * NdotH;
+    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+static float geometrySchlickGGX(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-6);
+}
+
+static float geometrySmith(float3 N, float3 V, float3 L, float roughness) {
+    return geometrySchlickGGX(max(dot(N, V), 0.0), roughness) *
+           geometrySchlickGGX(max(dot(N, L), 0.0), roughness);
+}
+
+static float3 fresnelSchlick(float cosTheta, float3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
 vertex VertexOut quick3d_lit_vertex(
-    // Interleaved `Vertex8f32` vertex buffer (pos | normal | uv, stride 32),
-    // indexed by the mesh's index buffer; the per-instance model matrix buffer
-    // (buffer 1, bound to an identity buffer for non-instanced draws); then
-    // the shared FrameUniforms (buffer 3) and the per-draw block (buffer 4).
-    device const Vertex8f32* vertices [[buffer(0)]],
+    device const VertexPbr* vertices [[buffer(0)]],
     device const float4x4* instance_models [[buffer(1)]],
     constant FrameUniforms& uniforms [[buffer(3)]],
     constant DrawBlock& draw [[buffer(4)]],
@@ -63,17 +142,18 @@ vertex VertexOut quick3d_lit_vertex(
     uint instance_id [[instance_id]])
 {
     VertexOut out;
-    // Mirrors the Vulkan path: worldMat = push-constant model * instance model.
     float4x4 instModel = instance_models[instance_id];
     float4x4 worldMat = draw.model * instModel;
     float3 pos = float3(vertices[vid].position);
     float3 norm = float3(vertices[vid].normal);
     float2 tc = float2(vertices[vid].texcoord);
+    float4 tan = float4(vertices[vid].tangent);
     float4 world = worldMat * float4(pos, 1.0);
     float4 viewPos = uniforms.view * world;
-    // OpenGL-style clip space -> Metal clip space: Metal NDC is Y-up (no Y
-    // flip needed), z [-1,1] -> [0,1].
+    // OpenGL-style clip space -> Metal clip space (Y-up, z [-1,1] -> [0,1]).
     out.position = uniforms.cameraSpaceMatrix * uniforms.projection * viewPos;
+    out.worldPos = world.xyz;
+    out.lightSpacePos = uniforms.lightSpaceMatrix * world;
     float3x3 normalMat = float3x3(
         draw.normalCols[0].xyz,
         draw.normalCols[1].xyz,
@@ -85,6 +165,8 @@ vertex VertexOut quick3d_lit_vertex(
         instModel[2].xyz
     );
     out.worldNormal = normalMat * (instMat3 * norm);
+    float3x3 worldMat3 = float3x3(worldMat[0].xyz, worldMat[1].xyz, worldMat[2].xyz);
+    out.worldTangent = float4(worldMat3 * tan.xyz, tan.w);
     out.uv = float2(tc.x, 1.0 - tc.y);
     return out;
 }
@@ -93,35 +175,96 @@ fragment half4 quick3d_lit_fragment(
     VertexOut in [[stage_in]],
     constant FrameUniforms& uniforms [[buffer(3)]],
     constant DrawBlock& draw [[buffer(4)]],
-    texture2d<half> diffuseTex [[texture(0)]],
-    sampler diffuseSampler [[sampler(0)]])
+    constant MaterialUniforms& matUbo [[buffer(5)]],
+    texture2d<float> diffuseTex [[texture(0)]],
+    texture2d<float> shadowMap [[texture(1)]],
+    texture2d<float> normalTex [[texture(2)]],
+    texture2d<float> roughnessTex [[texture(3)]],
+    texture2d<float> metallicTex [[texture(4)]],
+    sampler diffuseSampler [[sampler(0)]],
+    sampler shadowSampler [[sampler(1)]])
 {
-    half4 texColor = diffuseTex.sample(diffuseSampler, in.uv);
-    half hasTex = half(draw.diffuse.a);
-    half3 albedo = (hasTex > half(0.5)) ? texColor.rgb : half3(draw.diffuse.rgb);
-    if (dot(albedo, albedo) < half(1e-5)) {
-        albedo = half3(0.75h, 0.75h, 0.75h);
+    float2 uv = in.uv * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
+    float3 matColor = draw.diffuse.rgb;
+    float hasCustomTexture = max(draw.diffuse.a, matUbo.mapFlags.x);
+    float4 texColor = (hasCustomTexture > 0.5)
+        ? diffuseTex.sample(diffuseSampler, uv)
+        : float4(1.0);
+
+    float3 albedo = (hasCustomTexture > 0.5) ? texColor.rgb : matColor;
+    if (dot(albedo, albedo) < 1e-6) {
+        albedo = float3(0.75, 0.75, 0.75);
     }
-    // normalCols[3].x encodes (1.0 - opacity), normalCols[3].y encodes (alphaCutoff + 1.0)
-    // so default [0, 0, 0, 1] yields opacity=1.0 and cutout disabled.
-    half opacity = clamp(half(1.0) - half(draw.normalCols[3].x), half(0.0), half(1.0));
-    half baseAlpha = (hasTex > half(0.5)) ? texColor.a : half(1.0);
-    half outAlpha = clamp(baseAlpha * opacity, half(0.0), half(1.0));
-    if (draw.normalCols[3].y > 0.0) {
-        half cutoff = half(draw.normalCols[3].y - 1.0);
-        if (outAlpha < cutoff) {
-            discard_fragment();
+
+    float baseAlpha = (hasCustomTexture > 0.5) ? texColor.a : 1.0;
+    float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
+    if (matUbo.pbrParams.w >= 0.0 && outAlpha < matUbo.pbrParams.w) {
+        discard_fragment();
+    }
+
+    float nLenSq = dot(in.worldNormal, in.worldNormal);
+    float3 N = (nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+
+    if (matUbo.mapFlags.y > 0.5) {
+        float tLenSq = dot(in.worldTangent.xyz, in.worldTangent.xyz);
+        if (tLenSq > 1e-8) {
+            float3 T = in.worldTangent.xyz * rsqrt(tLenSq);
+            T = normalize(T - N * dot(N, T));
+            float3 B = cross(N, T) * (in.worldTangent.w < 0.0 ? -1.0 : 1.0);
+            float3 mapN = normalTex.sample(diffuseSampler, uv).xyz * 2.0 - 1.0;
+            N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
         }
     }
-    float nLenSq = dot(in.worldNormal, in.worldNormal);
-    half3 n = half3((nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0));
+
+    float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
+    if (matUbo.mapFlags.z > 0.5) {
+        roughness = clamp(roughness * roughnessTex.sample(diffuseSampler, uv).g, 0.04, 1.0);
+    }
+
+    float metallic = clamp(matUbo.pbrParams.x, 0.0, 1.0);
+    if (matUbo.mapFlags.w > 0.5) {
+        metallic = clamp(metallic * metallicTex.sample(diffuseSampler, uv).b, 0.0, 1.0);
+    }
+
     float lLenSq = dot(uniforms.lightPos.xyz, uniforms.lightPos.xyz);
-    half3 l = half3((lLenSq > 1e-12) ? (uniforms.lightPos.xyz * rsqrt(lLenSq)) : normalize(float3(0.3, 0.8, 0.4)));
-    half ndl = max(dot(n, l), half(0.0));
-    half up = n.y * half(0.5) + half(0.5);
-    half3 ambient = mix(half3(0.18h, 0.16h, 0.14h), half3(0.28h, 0.38h, 0.50h), up);
-    half3 color = albedo * (ambient + half3(0.72h, 0.70h, 0.64h) * ndl);
-    return half4(color, outAlpha);
+    float3 L = (lLenSq > 1e-12)
+        ? (uniforms.lightPos.xyz * rsqrt(lLenSq))
+        : normalize(float3(0.3, 0.8, 0.4));
+    float3 V = normalize(uniforms.cameraPos.xyz - in.worldPos);
+    float3 H = normalize(V + L);
+
+    float3 F0 = mix(float3(0.04), albedo, metallic);
+    float NDF = distributionGGX(N, H, roughness);
+    float G = geometrySmith(N, V, L, roughness);
+    float3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+
+    float3 numerator = NDF * G * F;
+    float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
+    float3 specular = numerator / denominator;
+
+    float3 kD = (float3(1.0) - F) * (1.0 - metallic);
+    float NdotL = max(dot(N, L), 0.0);
+    float shadow = shadowCalculation(in.lightSpacePos, N, L, shadowMap, shadowSampler);
+
+    float3 sunRadiance = float3(2.45, 2.38, 2.25);
+    float3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
+
+    float up = N.y * 0.5 + 0.5;
+    float3 skyColor = float3(0.45, 0.62, 0.85);
+    float3 groundColor = float3(0.28, 0.25, 0.21);
+    float3 irradiance = mix(groundColor, skyColor, up);
+    float3 R = reflect(-V, N);
+    float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+    float3 envColor = mix(groundColor, float3(0.65, 0.80, 0.98), skyR);
+    float3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
+    float3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
+    float specPower = mix(512.0, 2.0, roughness);
+    float envSharpness = pow(clamp(dot(R, normalize(float3(0.3, 0.8, 0.4))), 0.0, 1.0), specPower);
+    float3 envReflection = mix(envColor * 0.35, envColor, envSharpness);
+    float3 specIBL = F_ibl * envReflection * (1.0 - roughness * 0.85) * 0.45;
+    float3 color = diffuseIBL + specIBL + Lo;
+
+    return half4(half3(color), half(outAlpha));
 }
 "#;
 
@@ -131,12 +274,39 @@ pub const SHADOW_DEPTH_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+struct VertexPbr {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 texcoord;
+    packed_float4 tangent;
+};
+
+struct FrameUniforms {
+    float4x4 projection;
+    float4x4 view;
+    float4x4 lightSpaceMatrix;
+    float4 lightPos;
+    float4 cameraPos;
+    float4x4 cameraSpaceMatrix;
+};
+
+struct DrawBlock {
+    float4x4 model;
+    float4x4 normalCols;
+    float4 diffuse;
+};
+
 vertex float4 quick3d_shadow_depth_vertex(
-    device const packed_float3* positions [[buffer(0)]],
-    constant float4x4& lightSpaceMatrix [[buffer(1)]],
-    uint vid [[vertex_id]])
+    device const VertexPbr* vertices [[buffer(0)]],
+    device const float4x4* instance_models [[buffer(1)]],
+    constant FrameUniforms& uniforms [[buffer(3)]],
+    constant DrawBlock& draw [[buffer(4)]],
+    uint vid [[vertex_id]],
+    uint instance_id [[instance_id]])
 {
-    return lightSpaceMatrix * float4(float3(positions[vid]), 1.0);
+    float4x4 instModel = instance_models[instance_id];
+    float4 world = draw.model * instModel * float4(float3(vertices[vid].position), 1.0);
+    return uniforms.lightSpaceMatrix * world;
 }
 "#;
 
@@ -294,6 +464,12 @@ pub const OVERLAY_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+// Interleaved vertex format matching Rust `#[repr(C)] OverlayVertex` (28 bytes).
+struct OverlayVertex {
+    packed_float3 position;
+    packed_float4 color;
+};
+
 struct OverlayUniforms {
     float4x4 viewProj;
 };
@@ -304,14 +480,13 @@ struct OverlayVertexOut {
 };
 
 vertex OverlayVertexOut quick3d_overlay_vertex(
-    device const packed_float3* positions [[buffer(0)]],
-    device const float4* colors [[buffer(1)]],
+    device const OverlayVertex* vertices [[buffer(0)]],
     constant OverlayUniforms& uniforms [[buffer(2)]],
     uint vid [[vertex_id]])
 {
     OverlayVertexOut out;
-    out.position = uniforms.viewProj * float4(float3(positions[vid]), 1.0);
-    out.color = colors[vid];
+    out.position = uniforms.viewProj * float4(float3(vertices[vid].position), 1.0);
+    out.color = float4(vertices[vid].color);
     return out;
 }
 

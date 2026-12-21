@@ -23,8 +23,8 @@ use objc2_metal::{
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLWinding,
 };
 use quick3d::camera::Camera;
-use quick3d::common::Vertex8f32;
-use quick3d::renderer::compute_normal_matrix_cols_public;
+use quick3d::common::{generate_pbr_vertices, Vertex8f32, VertexPbr};
+use quick3d::renderer::{compute_normal_matrix_cols_public, OverlayBatch, OverlayVertex, Renderer, TextureColorSpace};
 use quick3d::scene::Scene;
 use quick3d::scenegraph::SceneGraph;
 use quick3d::MetalSurface;
@@ -56,6 +56,25 @@ struct DrawBlockPayload {
     model: [[f32; 4]; 4],
     normal_cols: [[f32; 4]; 4],
     diffuse: [f32; 4],
+}
+
+/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` (`quick3d_lit`).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MaterialUniformsPayload {
+    pbr_params: [f32; 4],
+    uv_transform: [f32; 4],
+    map_flags: [f32; 4],
+}
+
+impl Default for MaterialUniformsPayload {
+    fn default() -> Self {
+        Self {
+            pbr_params: [0.0, 0.85, 1.0, -1.0],
+            uv_transform: [1.0, 1.0, 0.0, 0.0],
+            map_flags: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
 }
 
 impl FrameUniformsPayload {
@@ -116,8 +135,11 @@ struct OffscreenMetalHarness {
     height: u32,
     color_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     depth_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    shadow_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     default_white_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    default_normal_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    shadow_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
 }
 
 impl OffscreenMetalHarness {
@@ -159,6 +181,18 @@ impl OffscreenMetalHarness {
             .newTextureWithDescriptor(&depth_desc)
             .expect("depth_tex");
 
+        let shadow_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::Depth32Float,
+                16,
+                16,
+                false,
+            )
+        };
+        shadow_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        shadow_desc.setStorageMode(MTLStorageMode::Private);
+        let shadow_tex = device.newTextureWithDescriptor(&shadow_desc).expect("shadow_tex");
+
         let sampler_desc = MTLSamplerDescriptor::new();
         sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
@@ -168,7 +202,18 @@ impl OffscreenMetalHarness {
             .newSamplerStateWithDescriptor(&sampler_desc)
             .expect("sampler");
 
+        let shadow_sampler_desc = MTLSamplerDescriptor::new();
+        shadow_sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Nearest);
+        shadow_sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Nearest);
+        shadow_sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToBorderColor);
+        shadow_sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToBorderColor);
+        shadow_sampler_desc.setBorderColor(objc2_metal::MTLSamplerBorderColor::OpaqueWhite);
+        let shadow_sampler = device
+            .newSamplerStateWithDescriptor(&shadow_sampler_desc)
+            .expect("shadow_sampler");
+
         let default_white_tex = Self::make_rgba8_texture(device, 1, 1, &[255, 255, 255, 255]);
+        let default_normal_tex = Self::make_rgba8_texture(device, 1, 1, &[128, 128, 255, 255]);
 
         Self {
             surface,
@@ -176,8 +221,11 @@ impl OffscreenMetalHarness {
             height,
             color_tex,
             depth_tex,
+            shadow_tex,
             default_white_tex,
+            default_normal_tex,
             sampler,
+            shadow_sampler,
         }
     }
 
@@ -268,7 +316,8 @@ impl OffscreenMetalHarness {
             } else {
                 d.indices
             };
-            let vbuf = self.upload_shared_bytes(bytemuck::cast_slice(d.vertices));
+            let pbr_verts = generate_pbr_vertices(d.vertices, idx_slice);
+            let vbuf = self.upload_shared_bytes(bytemuck::cast_slice(&pbr_verts));
             let ibuf = self.upload_shared_bytes(bytemuck::cast_slice(idx_slice));
             let inst_slice: &[Mat4] = if d.instances.is_empty() {
                 &[Mat4::IDENTITY]
@@ -278,6 +327,8 @@ impl OffscreenMetalHarness {
             let inst_buf = self.upload_shared_bytes(bytemuck::cast_slice(inst_slice));
             let block = DrawBlockPayload::new(d.model, d.diffuse);
             let block_buf = self.upload_shared_bytes(bytemuck::bytes_of(&block));
+            let mat_u = MaterialUniformsPayload::default();
+            let mat_buf = self.upload_shared_bytes(bytemuck::bytes_of(&mat_u));
             prepared.push((
                 vbuf,
                 ibuf,
@@ -285,6 +336,7 @@ impl OffscreenMetalHarness {
                 inst_buf,
                 inst_slice.len(),
                 block_buf,
+                mat_buf,
                 d.texture,
             ));
         }
@@ -328,7 +380,9 @@ impl OffscreenMetalHarness {
             encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-            for (vbuf, ibuf, index_count, inst_buf, inst_count, block_buf, tex_opt) in &prepared {
+            encoder.setFragmentSamplerState_atIndex(Some(&self.shadow_sampler), 1);
+            encoder.setFragmentTexture_atIndex(Some(&self.shadow_tex), 1);
+            for (vbuf, ibuf, index_count, inst_buf, inst_count, block_buf, mat_buf, tex_opt) in &prepared {
                 if *index_count == 0 {
                     continue;
                 }
@@ -337,7 +391,11 @@ impl OffscreenMetalHarness {
                 encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
                 encoder.setVertexBuffer_offset_atIndex(Some(block_buf), 0, 4);
                 encoder.setFragmentBuffer_offset_atIndex(Some(block_buf), 0, 4);
+                encoder.setFragmentBuffer_offset_atIndex(Some(mat_buf), 0, 5);
                 encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_normal_tex), 2);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 3);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 4);
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
                     MTLPrimitiveType::Triangle,
                     *index_count as NSUInteger,
@@ -647,7 +705,7 @@ fn vertex_stride_32_and_non_indexed_mesh_upload_render_cleanly() {
         let tris = pipe.upsert_mesh(0, &verts, &[]).expect("non-indexed upsert");
         assert_eq!(tris, 2);
         let slot = pipe.mesh_slot(0).expect("mesh_slot");
-        assert_eq!(slot.vertex_bytes, 6 * 32);
+        assert_eq!(slot.vertex_bytes, 6 * std::mem::size_of::<VertexPbr>());
         assert_eq!(slot.index_count, 6);
     }
 
@@ -857,4 +915,50 @@ fn test_bin_gz_scene_uploads_and_renders_offscreen_under_debug_layer() {
         non_clear_pixels > 50,
         "expected test.bin.gz to rasterize >50 pixels on Metal, got {non_clear_pixels}"
     );
+}
+
+#[test]
+fn pbr_shadow_overlay_pipelines_and_canvas_constructor_parity() {
+    assert_eq!(std::mem::size_of::<VertexPbr>(), 48);
+    assert_eq!(std::mem::size_of::<MaterialUniformsPayload>(), 48);
+    assert_eq!(std::mem::size_of::<OverlayVertex>(), 28);
+
+    let mut harness = OffscreenMetalHarness::new(W, H);
+    let pipe = harness.surface.pipeline_mut();
+
+    // Directional shadow depth PSO compiles against Depth32Float.
+    let _shadow_pso = pipe.build_shadow_pipeline().expect("build_shadow_pipeline");
+    // Editor overlay PSO compiles against interleaved OverlayVertex (28B).
+    let _overlay_pso = pipe
+        .build_overlay_pipeline(MTLPixelFormat::BGRA8Unorm, true)
+        .expect("build_overlay_pipeline");
+
+    // Non-color PBR maps upload with linear pixel format without error.
+    let neutral_normal = [128u8, 128, 255, 255];
+    pipe.upload_texture_slot_with_color_space(10, &neutral_normal, 1, 1, TextureColorSpace::Linear)
+        .expect("linear normal upload");
+    pipe.upload_texture_slot_with_color_space(11, &[255u8, 128, 64, 255], 1, 1, TextureColorSpace::Srgb)
+        .expect("srgb albedo upload");
+
+    // Verify OverlayBatch wires cleanly onto MetalSurface.
+    let mut batch = OverlayBatch::new();
+    batch.add_grid(2, 1.0, [0.5, 0.5, 0.5, 1.0]);
+    batch.add_axis_gizmo(Vec3::ZERO, 1.0);
+    assert!(!batch.is_empty());
+
+    // Verify direct Renderer::from_metal_canvas_handle rejects zero-extent cleanly.
+    let empty_scene = Scene {
+        materials: Vec::new(),
+        meshes: Vec::new(),
+        images: Vec::new(),
+    };
+    let bad = Renderer::from_metal_canvas_handle(
+        quick3d::MetalCanvasHandle {
+            device: std::ptr::null(),
+            layer: std::ptr::null_mut(),
+            extent: (0, 0),
+        },
+        empty_scene,
+    );
+    assert!(bad.is_err());
 }

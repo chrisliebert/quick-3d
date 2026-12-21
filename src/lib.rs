@@ -7,7 +7,7 @@
 pub(crate) mod backend;
 
 #[cfg(target_os = "macos")]
-pub use backend::metal::MetalSurface;
+pub use backend::metal::{MetalCanvasHandle, MetalSurface};
 pub mod camera;
 pub mod common;
 pub mod dbloader;

@@ -6,9 +6,13 @@ use glam::Mat4;
 use crate::camera::Camera;
 use crate::common::{BoundingSphere, Mesh};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::renderer::{MeshRenderInfo, OverlayBatch, RenderStats, RendererError};
+use crate::renderer::{
+    MeshRenderInfo, OverlayBatch, RenderStats, RendererError, ResolvedMaterial, TextureColorSpace,
+};
 #[cfg(target_arch = "wasm32")]
-use crate::renderer_wasm::{MeshRenderInfo, OverlayBatch, RenderStats, RendererError};
+use crate::renderer_wasm::{
+    MeshRenderInfo, OverlayBatch, RenderStats, RendererError, ResolvedMaterial, TextureColorSpace,
+};
 use crate::scene::Scene;
 use crate::scenegraph::{CullBvh, SceneGraph};
 use crate::shader::Shader;
@@ -66,6 +70,7 @@ pub(crate) trait RendererBackend {
     fn clear_overlay(&mut self);
     fn set_selected_mesh_indices(&mut self, indices: Vec<usize>);
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_texture_slot(
         &mut self,
         slot_idx: usize,
@@ -73,8 +78,17 @@ pub(crate) trait RendererBackend {
         rgba: &[u8],
         width: u32,
         height: u32,
+        color_space: TextureColorSpace,
     ) -> Result<(), RendererError>;
     fn remove_texture_slot(&mut self, slot_idx: usize);
+
+    fn upsert_material_slot(
+        &mut self,
+        slot_idx: usize,
+        is_new_slot: bool,
+        material: &ResolvedMaterial,
+    ) -> Result<(), RendererError>;
+    fn remove_material_slot(&mut self, slot_idx: usize);
 
     fn upsert_mesh_slot(
         &mut self,
@@ -171,10 +185,20 @@ mod tests {
             _rgba: &[u8],
             _width: u32,
             _height: u32,
+            _color_space: TextureColorSpace,
         ) -> Result<(), RendererError> {
             Ok(())
         }
         fn remove_texture_slot(&mut self, _slot_idx: usize) {}
+        fn upsert_material_slot(
+            &mut self,
+            _slot_idx: usize,
+            _is_new_slot: bool,
+            _material: &ResolvedMaterial,
+        ) -> Result<(), RendererError> {
+            Ok(())
+        }
+        fn remove_material_slot(&mut self, _slot_idx: usize) {}
         fn upsert_mesh_slot(
             &mut self,
             _slot_idx: usize,
