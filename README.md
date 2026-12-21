@@ -4,8 +4,10 @@ Copyright (C) 2016–2026 Chris Liebert
 
 A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulkan 1.2** (`ash 0.38`) on Linux/Windows/Android and **native Apple Metal** (`objc2-metal 0.3`) on macOS, with `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
 
-![Beach Scene Overview with Vulkan Skybox](docs/screenshots/beach_overview.png)
-*Default coastal diorama rendered with Vulkan MSAA, directional Poisson PCF shadows, SIMD BVH frustum culling, and the built-in procedural atmospheric skybox.*
+| Windows — Vulkan 1.2 (`ash 0.38`) | macOS — Native Apple Metal (`objc2-metal`) |
+| :---: | :---: |
+| ![Beach Scene Overview on Windows (Vulkan 1.2)](docs/screenshots/beach_overview.png) | ![Beach Scene Overview on macOS (Apple Metal)](docs/screenshots/beach_overview_macos.png) |
+| *Vulkan 4x MSAA, directional Poisson PCF shadows, SIMD BVH culling, and procedural skybox* | *Native Apple Metal (`CAMetalLayer`), PBR textures, SIMD BVH culling, and procedural skybox* |
 
 ---
 
