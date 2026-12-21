@@ -272,3 +272,29 @@ pub fn fit_directional_shadow_matrix(
 
     clip * light_proj * light_view
 }
+
+/// Color space used when uploading RGBA8 textures to the GPU.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureColorSpace {
+    /// sRGB-encoded color data (e.g., albedo/diffuse maps).
+    #[default]
+    Srgb,
+    /// Linear non-color data (e.g., normal, roughness, metallic maps).
+    Linear,
+}
+
+/// Backend-ready PBR material parameters with resolved texture slot indices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedMaterial {
+    pub diffuse: [f32; 3],
+    pub albedo_slot: Option<usize>,
+    pub normal_slot: Option<usize>,
+    pub roughness_slot: Option<usize>,
+    pub metallic_slot: Option<usize>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub opacity: f32,
+    pub alpha_mode: AlphaMode,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+}

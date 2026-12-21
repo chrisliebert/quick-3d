@@ -8,20 +8,24 @@ authors = ["chrisliebert <liebert@pdx.edu>"]
 keywords = ["3D", "Vulkan", "ash", "graphics"]
 description = "A 3D rendering framework written in Rust."
 include = [
+	"src/backend/*.rs",
 	"src/camera.rs",
 	"src/common.rs",
 	"src/dbloader.rs",
 	"src/display.rs",
+	"src/gamepad.rs",
 	"src/input.rs",
 	"src/lib.rs",
 	"src/objloader.rs",
 	"src/renderer.rs",
+	"src/renderer_wasm.rs",
 	"src/scene.rs",
 	"src/scenegraph.rs",
 	"src/shader.rs",
 	"shaders/*.vert",
 	"shaders/*.frag",
 	"shaders/*.spv",
+	"CHANGELOG.md",
 	"Cargo.toml",
 ]
 readme = "README.md"

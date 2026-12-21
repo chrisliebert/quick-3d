@@ -372,12 +372,10 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.85)
             .clamp(0.04, 1.0);
-        let metallic_factor = m
-            .unknown_param
-            .get("Pm")
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+        let metallic_factor = resolve_metallic_factor(
+            m.unknown_param.get("Pm").map(|s| s.as_str()),
+            !metallic_texname.is_empty(),
+        );
 
         let mut mat = Material::new(m.name.clone(), m.diffuse.unwrap_or([0.8, 0.8, 0.8]), resolved_tex);
         mat.normal_texname = normal_texname;
@@ -482,4 +480,110 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
         meshes,
         images,
     })
+}
+
+/// Resolve an MTL material's metallic factor: explicit `Pm` values are honored
+/// and clamped to `[0.0, 1.0]`; when `Pm` is absent, default to `1.0` if a
+/// `map_Pm` metallic texture is bound so the texture isn't silently zeroed out,
+/// or `0.0` otherwise.
+#[inline]
+pub(crate) fn resolve_metallic_factor(pm_param: Option<&str>, has_metallic_map: bool) -> f32 {
+    let default_metallic = if has_metallic_map { 1.0 } else { 0.0 };
+    pm_param
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(default_metallic)
+        .clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_resolve_metallic_factor_defaults() {
+        assert_eq!(resolve_metallic_factor(None, false), 0.0);
+        assert_eq!(resolve_metallic_factor(None, true), 1.0);
+        assert_eq!(resolve_metallic_factor(Some("0.0"), true), 0.0);
+        assert_eq!(resolve_metallic_factor(Some("0.65"), true), 0.65);
+        assert_eq!(resolve_metallic_factor(Some("1.5"), false), 1.0);
+        assert_eq!(resolve_metallic_factor(Some("invalid"), true), 1.0);
+        assert_eq!(resolve_metallic_factor(Some("invalid"), false), 0.0);
+    }
+
+    #[test]
+    fn test_obj_loader_defaults_metallic_factor_when_map_pm_present() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("quick3d_issue29_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write a tiny valid 1x1 PNG so map_Pm resolves into scene.images.
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 200, 255]));
+        img.save(dir.join("metal.png")).unwrap();
+
+        let mtl = "\
+newmtl MappedDefault
+Kd 0.8 0.8 0.8
+map_Pm metal.png
+
+newmtl MappedExplicitZero
+Kd 0.8 0.8 0.8
+Pm 0.0
+map_Pm metal.png
+
+newmtl PlainDielectric
+Kd 0.8 0.8 0.8
+";
+        fs::write(dir.join("mat.mtl"), mtl).unwrap();
+
+        let obj = "\
+mtllib mat.mtl
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+vn 0 0 1
+usemtl MappedDefault
+f 1/1/1 2/2/1 3/3/1
+usemtl MappedExplicitZero
+f 1/1/1 2/2/1 3/3/1
+usemtl PlainDielectric
+f 1/1/1 2/2/1 3/3/1
+";
+        let obj_path = dir.join("tri.obj");
+        fs::write(&obj_path, obj).unwrap();
+
+        let scene = load_obj_scene(&obj_path).expect("load_obj_scene");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mapped_default = scene
+            .materials
+            .iter()
+            .find(|m| m.name == "MappedDefault")
+            .unwrap();
+        assert!(!mapped_default.metallic_texname.is_empty());
+        assert_eq!(mapped_default.metallic_factor, 1.0);
+
+        let mapped_zero = scene
+            .materials
+            .iter()
+            .find(|m| m.name == "MappedExplicitZero")
+            .unwrap();
+        assert!(!mapped_zero.metallic_texname.is_empty());
+        assert_eq!(mapped_zero.metallic_factor, 0.0);
+
+        let plain = scene
+            .materials
+            .iter()
+            .find(|m| m.name == "PlainDielectric")
+            .unwrap();
+        assert!(plain.metallic_texname.is_empty());
+        assert_eq!(plain.metallic_factor, 0.0);
+    }
 }

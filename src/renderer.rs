@@ -17,7 +17,8 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use crate::backend::{BackendKind, RendererBackend};
 use crate::camera::Camera;
 use crate::common::{
-    calculate_bounding_sphere, generate_pbr_vertices, AlphaMode, BoundingSphere, Mesh, VertexPbr,
+    calculate_bounding_sphere, generate_pbr_vertices, AlphaMode, BoundingSphere, Material, Mesh,
+    VertexPbr,
 };
 #[cfg(feature = "sqlite")]
 use crate::dbloader::DBLoader;
@@ -308,6 +309,26 @@ impl MeshId {
     }
 }
 
+/// Color space used when uploading RGBA8 textures to the GPU.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureColorSpace {
+    /// sRGB-encoded color data (e.g., albedo/diffuse maps).
+    #[default]
+    Srgb,
+    /// Linear non-color data (e.g., normal, roughness, metallic maps).
+    Linear,
+}
+
+impl TextureColorSpace {
+    #[inline]
+    pub(crate) fn vk_format(self) -> vk::Format {
+        match self {
+            TextureColorSpace::Srgb => vk::Format::R8G8B8A8_SRGB,
+            TextureColorSpace::Linear => vk::Format::R8G8B8A8_UNORM,
+        }
+    }
+}
+
 /// Stable generational handle referencing a GPU texture registered with `Renderer`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId {
@@ -324,6 +345,233 @@ impl TextureId {
     #[inline]
     pub fn generation(self) -> u32 {
         self.generation
+    }
+}
+
+/// Stable generational handle referencing a PBR material registered with `Renderer`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MaterialId {
+    index: u32,
+    generation: u32,
+}
+
+impl MaterialId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+/// Runtime PBR material descriptor referencing live `TextureId` handles.
+///
+/// `metallic_factor` and `roughness_factor` act as **multipliers** when their
+/// corresponding linear textures are bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialDesc {
+    pub name: String,
+    pub diffuse: [f32; 3],
+    /// Albedo/diffuse texture (`TextureColorSpace::Srgb`).
+    pub albedo_texture: Option<TextureId>,
+    /// Tangent-space normal map (`TextureColorSpace::Linear`).
+    pub normal_texture: Option<TextureId>,
+    /// Roughness map (`TextureColorSpace::Linear`, green channel).
+    pub roughness_texture: Option<TextureId>,
+    /// Metallic map (`TextureColorSpace::Linear`, blue channel).
+    pub metallic_texture: Option<TextureId>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub opacity: f32,
+    pub alpha_mode: AlphaMode,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+}
+
+impl Default for MaterialDesc {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            diffuse: [0.8, 0.8, 0.8],
+            albedo_texture: None,
+            normal_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            metallic_factor: 0.0,
+            roughness_factor: 0.85,
+            opacity: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+        }
+    }
+}
+
+/// Backend-ready PBR material parameters with resolved texture slot indices.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedMaterial {
+    pub diffuse: [f32; 3],
+    pub albedo_slot: Option<usize>,
+    pub normal_slot: Option<usize>,
+    pub roughness_slot: Option<usize>,
+    pub metallic_slot: Option<usize>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub opacity: f32,
+    pub alpha_mode: AlphaMode,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+}
+
+impl ResolvedMaterial {
+    fn to_uniforms(&self) -> MaterialUniforms {
+        let alpha_cutoff = match self.alpha_mode {
+            AlphaMode::Mask(c) => c,
+            AlphaMode::Opaque | AlphaMode::Blend => -1.0,
+        };
+        MaterialUniforms {
+            pbr_params: [
+                self.metallic_factor.clamp(0.0, 1.0),
+                self.roughness_factor.clamp(0.04, 1.0),
+                self.opacity.clamp(0.0, 1.0),
+                alpha_cutoff,
+            ],
+            uv_transform: [
+                self.uv_scale[0],
+                self.uv_scale[1],
+                self.uv_offset[0],
+                self.uv_offset[1],
+            ],
+            map_flags: [
+                if self.albedo_slot.is_some() { 1.0 } else { 0.0 },
+                if self.normal_slot.is_some() { 1.0 } else { 0.0 },
+                if self.roughness_slot.is_some() { 1.0 } else { 0.0 },
+                if self.metallic_slot.is_some() { 1.0 } else { 0.0 },
+            ],
+        }
+    }
+
+    pub(crate) fn to_material_diffuse(&self) -> [f32; 4] {
+        [
+            self.diffuse[0],
+            self.diffuse[1],
+            self.diffuse[2],
+            if self.albedo_slot.is_some() { 1.0 } else { 0.0 },
+        ]
+    }
+}
+
+/// CPU-side generational table backing runtime PBR materials and texture-removal fallback.
+#[derive(Clone, Debug)]
+struct MaterialTable {
+    slots: SlotTable,
+    records: Vec<Option<MaterialDesc>>,
+}
+
+impl MaterialTable {
+    fn from_initial(records: Vec<Option<MaterialDesc>>) -> Self {
+        let len = records.len();
+        let mut slots = SlotTable::new(len);
+        for (i, rec) in records.iter().enumerate() {
+            if rec.is_none() {
+                slots.alive[i] = false;
+                slots.free.push(i as u32);
+            }
+        }
+        Self { slots, records }
+    }
+
+    fn alloc(&mut self, desc: MaterialDesc) -> (usize, u32, bool) {
+        let (slot_idx, generation, reused) = self.slots.alloc();
+        if reused {
+            self.records[slot_idx] = Some(desc);
+        } else {
+            self.records.push(Some(desc));
+        }
+        (slot_idx, generation, reused)
+    }
+
+    fn rollback_alloc(&mut self, slot_idx: usize, generation: u32) {
+        let _ = self.slots.free_slot(slot_idx as u32, generation);
+        if let Some(rec) = self.records.get_mut(slot_idx) {
+            *rec = None;
+        }
+    }
+
+    fn validate(&self, id: MaterialId) -> Option<usize> {
+        self.slots.validate(id.index, id.generation)
+    }
+
+    fn get(&self, slot_idx: usize) -> Option<&MaterialDesc> {
+        self.records.get(slot_idx).and_then(|r| r.as_ref())
+    }
+
+    fn update(&mut self, id: MaterialId, desc: MaterialDesc) -> Option<usize> {
+        let slot_idx = self.validate(id)?;
+        self.records[slot_idx] = Some(desc);
+        Some(slot_idx)
+    }
+
+    fn remove(&mut self, id: MaterialId) -> Option<usize> {
+        let slot_idx = self.slots.free_slot(id.index, id.generation)?;
+        self.records[slot_idx] = None;
+        Some(slot_idx)
+    }
+
+    fn find_by_name(&self, name: &str) -> Option<MaterialId> {
+        for (i, rec) in self.records.iter().enumerate() {
+            if self.slots.alive.get(i).copied().unwrap_or(false) {
+                if let Some(mat) = rec {
+                    if mat.name == name {
+                        return Some(MaterialId {
+                            index: i as u32,
+                            generation: self.slots.generations[i],
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Clear any references to `removed_tid` across all live materials.
+    /// Returns `(material_slot_idx, cleared_albedo)` for every modified material.
+    fn strip_texture(&mut self, removed_tid: TextureId) -> Vec<(usize, bool)> {
+        let mut modified = Vec::new();
+        for (i, rec_opt) in self.records.iter_mut().enumerate() {
+            if !self.slots.alive.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(mat) = rec_opt.as_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            let mut cleared_albedo = false;
+            if mat.albedo_texture == Some(removed_tid) {
+                mat.albedo_texture = None;
+                changed = true;
+                cleared_albedo = true;
+            }
+            if mat.normal_texture == Some(removed_tid) {
+                mat.normal_texture = None;
+                changed = true;
+            }
+            if mat.roughness_texture == Some(removed_tid) {
+                mat.roughness_texture = None;
+                changed = true;
+            }
+            if mat.metallic_texture == Some(removed_tid) {
+                mat.metallic_texture = None;
+                changed = true;
+            }
+            if changed {
+                modified.push((i, cleared_albedo));
+            }
+        }
+        modified
     }
 }
 
@@ -416,6 +664,149 @@ struct RetiredTexture {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+}
+
+struct RetiredMaterial {
+    ubo_buffer: vk::Buffer,
+    ubo_memory: vk::DeviceMemory,
+    descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+}
+
+struct SceneGpuInit {
+    mesh_infos: Vec<MeshRenderInfo>,
+    texture_by_key: HashMap<(String, TextureColorSpace), usize>,
+    texture_names: Vec<Option<String>>,
+}
+
+fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> HashMap<&'a str, (bool, bool)> {
+    let mut usage: HashMap<&'a str, (bool, bool)> = HashMap::new();
+    let mut mark = |name: &'a str, cs: TextureColorSpace| {
+        if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
+            return;
+        }
+        let entry = usage.entry(name).or_insert((false, false));
+        match cs {
+            TextureColorSpace::Srgb => entry.0 = true,
+            TextureColorSpace::Linear => entry.1 = true,
+        }
+    };
+    for mat in materials {
+        mark(&mat.diffuse_texname, TextureColorSpace::Srgb);
+        mark(&mat.normal_texname, TextureColorSpace::Linear);
+        mark(&mat.roughness_texname, TextureColorSpace::Linear);
+        mark(&mat.metallic_texname, TextureColorSpace::Linear);
+    }
+    usage
+}
+
+fn plan_scene_texture_uploads(
+    scene: &Scene,
+    decoded_images: Vec<Option<DecodedRgba>>,
+) -> (
+    Vec<DecodedRgba>,
+    Vec<TextureColorSpace>,
+    HashMap<(String, TextureColorSpace), usize>,
+    Vec<Option<String>>,
+) {
+    let usage = collect_texture_color_spaces(&scene.materials);
+    let mut texture_inputs: Vec<DecodedRgba> = Vec::with_capacity(decoded_images.len() + 1);
+    let mut texture_color_spaces: Vec<TextureColorSpace> = Vec::with_capacity(decoded_images.len() + 1);
+    let mut texture_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
+    let mut texture_by_key: HashMap<(String, TextureColorSpace), usize> =
+        HashMap::with_capacity(decoded_images.len());
+
+    texture_inputs.push(DecodedRgba {
+        width: 1,
+        height: 1,
+        pixels: vec![255, 255, 255, 255],
+    });
+    texture_color_spaces.push(TextureColorSpace::Srgb);
+    texture_names.push(Some("__default_white__".to_string()));
+
+    for (img, decoded_opt) in scene.images.iter().zip(decoded_images) {
+        let Some(decoded) = decoded_opt else {
+            continue;
+        };
+        let (needs_srgb, needs_linear) = usage
+            .get(img.name.as_str())
+            .copied()
+            .unwrap_or((true, false));
+        // If unreferenced by any material, still upload once as Srgb.
+        let (emit_srgb, emit_linear) = if !needs_srgb && !needs_linear {
+            (true, false)
+        } else {
+            (needs_srgb, needs_linear)
+        };
+        if emit_srgb && emit_linear {
+            let srgb_idx = texture_inputs.len();
+            texture_inputs.push(decoded.clone());
+            texture_color_spaces.push(TextureColorSpace::Srgb);
+            texture_names.push(Some(img.name.clone()));
+            texture_by_key.insert((img.name.clone(), TextureColorSpace::Srgb), srgb_idx);
+
+            let lin_idx = texture_inputs.len();
+            texture_inputs.push(decoded);
+            texture_color_spaces.push(TextureColorSpace::Linear);
+            texture_names.push(Some(img.name.clone()));
+            texture_by_key.insert((img.name.clone(), TextureColorSpace::Linear), lin_idx);
+        } else if emit_linear {
+            let lin_idx = texture_inputs.len();
+            texture_inputs.push(decoded);
+            texture_color_spaces.push(TextureColorSpace::Linear);
+            texture_names.push(Some(img.name.clone()));
+            texture_by_key.insert((img.name.clone(), TextureColorSpace::Linear), lin_idx);
+        } else {
+            let srgb_idx = texture_inputs.len();
+            texture_inputs.push(decoded);
+            texture_color_spaces.push(TextureColorSpace::Srgb);
+            texture_names.push(Some(img.name.clone()));
+            texture_by_key.insert((img.name.clone(), TextureColorSpace::Srgb), srgb_idx);
+        }
+    }
+
+    (
+        texture_inputs,
+        texture_color_spaces,
+        texture_by_key,
+        texture_names,
+    )
+}
+
+fn build_initial_material_records(
+    materials: &[Material],
+    texture_by_key: &HashMap<(String, TextureColorSpace), usize>,
+    texture_slots: &SlotTable,
+) -> Vec<Option<MaterialDesc>> {
+    let lookup_id = |name: &str, cs: TextureColorSpace| -> Option<TextureId> {
+        if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
+            return None;
+        }
+        let &idx = texture_by_key.get(&(name.to_string(), cs))?;
+        let gen = *texture_slots.generations.get(idx)?;
+        Some(TextureId {
+            index: idx as u32,
+            generation: gen,
+        })
+    };
+    materials
+        .iter()
+        .map(|mat| {
+            Some(MaterialDesc {
+                name: mat.name.clone(),
+                diffuse: mat.diffuse,
+                albedo_texture: lookup_id(&mat.diffuse_texname, TextureColorSpace::Srgb),
+                normal_texture: lookup_id(&mat.normal_texname, TextureColorSpace::Linear),
+                roughness_texture: lookup_id(&mat.roughness_texname, TextureColorSpace::Linear),
+                metallic_texture: lookup_id(&mat.metallic_texname, TextureColorSpace::Linear),
+                metallic_factor: mat.metallic_factor,
+                roughness_factor: mat.roughness_factor,
+                opacity: mat.opacity,
+                alpha_mode: mat.alpha_mode,
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
+            })
+        })
+        .collect()
 }
 
 fn validate_mesh_indices(mesh: &Mesh) -> Result<(), RendererError> {
@@ -607,12 +998,13 @@ struct VulkanState {
     default_instance_buffer: vk::Buffer,
     default_instance_memory: vk::DeviceMemory,
     textures: Vec<Option<VulkanTexture>>,
-    materials: Vec<VulkanMaterial>,
+    materials: Vec<Option<VulkanMaterial>>,
     transparent_scratch: Vec<(f32, usize)>,
     custom_mesh_buffers: Vec<Option<GpuMeshBuffer>>,
     instance_buffers: Vec<Option<GpuInstanceBuffer>>,
     retired_buffers: [Vec<RetiredBuffer>; MAX_FRAMES_IN_FLIGHT],
     retired_textures: [Vec<RetiredTexture>; MAX_FRAMES_IN_FLIGHT],
+    retired_materials: [Vec<RetiredMaterial>; MAX_FRAMES_IN_FLIGHT],
 
     // Shadow resources
     shadow_depth_format: vk::Format,
@@ -676,7 +1068,7 @@ impl VulkanState {
         display: &Display,
         scene: &Scene,
         shader: &Shader,
-    ) -> Result<(Self, Vec<MeshRenderInfo>), RendererError> {
+    ) -> Result<(Self, SceneGpuInit), RendererError> {
         let renderer_guard = display
             .acquire_renderer_guard()
             .map_err(RendererError::VulkanError)?;
@@ -712,7 +1104,7 @@ impl VulkanState {
         scene: &Scene,
         shader: &Shader,
         renderer_guard: Option<DisplayRendererGuard>,
-    ) -> Result<(Self, Vec<MeshRenderInfo>), RendererError> {
+    ) -> Result<(Self, SceneGpuInit), RendererError> {
         // Validate index bounds up front so invalid meshes fail before allocating GPU resources.
         // Empty scenes (0 meshes or 0 vertices) are allowed so editors can render skybox/overlays.
         let total_verts: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
@@ -881,7 +1273,7 @@ impl VulkanState {
         }
 
         let pool_texture_cap =
-            (scene.images.len() as u32 + scene.materials.len() as u32 + 16).max(MIN_DESCRIPTOR_TEXTURES);
+            (scene.images.len() as u32 + scene.materials.len() as u32 + 64).max(MIN_DESCRIPTOR_TEXTURES);
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -1084,21 +1476,8 @@ impl VulkanState {
 
         // Decode textures in parallel and upload with a single batched GPU command buffer
         let decoded_images = decode_scene_images_parallel(&scene.images);
-        let mut texture_inputs: Vec<DecodedRgba> = Vec::with_capacity(decoded_images.len() + 1);
-        texture_inputs.push(DecodedRgba {
-            width: 1,
-            height: 1,
-            pixels: vec![255, 255, 255, 255],
-        });
-        let mut texture_by_name: HashMap<String, usize> =
-            HashMap::with_capacity(decoded_images.len());
-        for (name, decoded_opt) in scene.images.iter().zip(decoded_images) {
-            if let Some(decoded) = decoded_opt {
-                let idx = texture_inputs.len();
-                texture_inputs.push(decoded);
-                texture_by_name.insert(name.name.clone(), idx);
-            }
-        }
+        let (texture_inputs, texture_color_spaces, texture_by_key, texture_names) =
+            plan_scene_texture_uploads(scene, decoded_images);
         let identity_instance = InstanceData::from_mat4(Mat4::IDENTITY);
         let (default_instance_buffer, default_instance_memory) = upload_device_local_buffer(
             &instance,
@@ -1150,50 +1529,36 @@ impl VulkanState {
             default_material_ubo,
             &frame_ubo_buffers,
             &texture_inputs,
+            &texture_color_spaces,
         )?
         .into_iter()
         .map(Some)
         .collect();
 
         let white_view = textures[0].as_ref().unwrap().view;
-        let mut materials = Vec::with_capacity(scene.materials.len());
+        let mut materials: Vec<Option<VulkanMaterial>> = Vec::with_capacity(scene.materials.len());
         for mat in &scene.materials {
-            let lookup = |name: &str| -> Option<usize> {
+            let lookup = |name: &str, cs: TextureColorSpace| -> Option<usize> {
                 if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
                     None
                 } else {
-                    texture_by_name.get(name).copied()
+                    texture_by_key.get(&(name.to_string(), cs)).copied()
                 }
             };
-            let albedo_idx = lookup(&mat.diffuse_texname);
-            let normal_idx = lookup(&mat.normal_texname);
-            let rough_idx = lookup(&mat.roughness_texname);
-            let metal_idx = lookup(&mat.metallic_texname);
-
-            let alpha_cutoff = match mat.alpha_mode {
-                AlphaMode::Mask(c) => c,
-                AlphaMode::Opaque | AlphaMode::Blend => -1.0,
+            let resolved = ResolvedMaterial {
+                diffuse: mat.diffuse,
+                albedo_slot: lookup(&mat.diffuse_texname, TextureColorSpace::Srgb),
+                normal_slot: lookup(&mat.normal_texname, TextureColorSpace::Linear),
+                roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
+                metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
+                metallic_factor: mat.metallic_factor,
+                roughness_factor: mat.roughness_factor,
+                opacity: mat.opacity,
+                alpha_mode: mat.alpha_mode,
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
             };
-            let mat_uniforms = MaterialUniforms {
-                pbr_params: [
-                    mat.metallic_factor.clamp(0.0, 1.0),
-                    mat.roughness_factor.clamp(0.04, 1.0),
-                    mat.opacity.clamp(0.0, 1.0),
-                    alpha_cutoff,
-                ],
-                uv_transform: [
-                    mat.uv_scale[0],
-                    mat.uv_scale[1],
-                    mat.uv_offset[0],
-                    mat.uv_offset[1],
-                ],
-                map_flags: [
-                    if albedo_idx.is_some() { 1.0 } else { 0.0 },
-                    if normal_idx.is_some() { 1.0 } else { 0.0 },
-                    if rough_idx.is_some() { 1.0 } else { 0.0 },
-                    if metal_idx.is_some() { 1.0 } else { 0.0 },
-                ],
-            };
+            let mat_uniforms = resolved.to_uniforms();
             let (ubo_buffer, ubo_memory) = upload_device_local_buffer(
                 &instance,
                 physical_device,
@@ -1203,22 +1568,26 @@ impl VulkanState {
                 bytemuck::bytes_of(&mat_uniforms),
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?;
-            let albedo_view = albedo_idx
+            let albedo_view = resolved
+                .albedo_slot
                 .and_then(|i| textures.get(i))
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(white_view);
-            let normal_view = normal_idx
+            let normal_view = resolved
+                .normal_slot
                 .and_then(|i| textures.get(i))
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(default_normal_view);
-            let rough_view = rough_idx
+            let rough_view = resolved
+                .roughness_slot
                 .and_then(|i| textures.get(i))
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(white_view);
-            let metal_view = metal_idx
+            let metal_view = resolved
+                .metallic_slot
                 .and_then(|i| textures.get(i))
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
@@ -1243,11 +1612,11 @@ impl VulkanState {
                 &frame_ubo_buffers,
                 ubo_buffer,
             );
-            materials.push(VulkanMaterial {
+            materials.push(Some(VulkanMaterial {
                 ubo_buffer,
                 ubo_memory,
                 descriptor_sets,
-            });
+            }));
         }
 
         let mut mesh_infos = Vec::with_capacity(scene.meshes.len());
@@ -1268,7 +1637,10 @@ impl VulkanState {
             let tex_idx = if tex_name.is_empty() {
                 0
             } else {
-                texture_by_name.get(tex_name).copied().unwrap_or(0)
+                texture_by_key
+                    .get(&(tex_name.to_string(), TextureColorSpace::Srgb))
+                    .copied()
+                    .unwrap_or(0)
             };
             let has_custom_texture = !is_blank_name && tex_idx > 0;
             mesh_infos.push(MeshRenderInfo {
@@ -1358,6 +1730,7 @@ impl VulkanState {
                 instance_buffers,
                 retired_buffers: [Vec::new(), Vec::new()],
                 retired_textures: [Vec::new(), Vec::new()],
+                retired_materials: [Vec::new(), Vec::new()],
                 shadow_depth_format,
                 shadow_render_pass,
                 shadow_depth_image,
@@ -1410,7 +1783,11 @@ impl VulkanState {
                 active_skybox_frag_hash: hash_spirv_words(&shader.skybox_fragment_spv),
                 _renderer_guard: renderer_guard,
             },
-            mesh_infos,
+            SceneGpuInit {
+                mesh_infos,
+                texture_by_key,
+                texture_names,
+            },
         ))
     }
 
@@ -1788,6 +2165,103 @@ impl VulkanState {
                 self.device.destroy_image(tex.image, None);
                 self.device.free_memory(tex.memory, None);
             }
+            for mat in self.retired_materials[frame].drain(..) {
+                let _ = self
+                    .device
+                    .free_descriptor_sets(self.descriptor_pool, &mat.descriptor_sets);
+                self.device.destroy_buffer(mat.ubo_buffer, None);
+                self.device.free_memory(mat.ubo_memory, None);
+            }
+        }
+    }
+
+    fn create_material_gpu(&self, mat: &ResolvedMaterial) -> Result<VulkanMaterial, RendererError> {
+        let white_view = self
+            .textures
+            .first()
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .ok_or_else(|| {
+                RendererError::VulkanError("default white texture missing".to_string())
+            })?;
+        let mat_uniforms = mat.to_uniforms();
+        let (ubo_buffer, ubo_memory) = upload_device_local_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            bytemuck::bytes_of(&mat_uniforms),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let albedo_view = mat
+            .albedo_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
+        let normal_view = mat
+            .normal_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(self.default_normal_view);
+        let rough_view = mat
+            .roughness_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
+        let metal_view = mat
+            .metallic_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
+
+        let ds_layouts = [self.descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
+        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&ds_layouts);
+        let ds_vec = match unsafe { self.device.allocate_descriptor_sets(&ds_alloc) } {
+            Ok(v) => v,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_buffer(ubo_buffer, None);
+                    self.device.free_memory(ubo_memory, None);
+                }
+                return Err(err.into());
+            }
+        };
+        let descriptor_sets = [ds_vec[0], ds_vec[1]];
+        write_pbr_descriptor_sets(
+            &self.device,
+            &descriptor_sets,
+            self.shared_sampler,
+            self.shadow_depth_view,
+            self.shadow_sampler,
+            albedo_view,
+            normal_view,
+            rough_view,
+            metal_view,
+            &self.frame_ubo_buffers,
+            ubo_buffer,
+        );
+        Ok(VulkanMaterial {
+            ubo_buffer,
+            ubo_memory,
+            descriptor_sets,
+        })
+    }
+
+    fn retire_material(&mut self, slot_idx: usize) {
+        if let Some(Some(old)) = self.materials.get_mut(slot_idx).map(Option::take) {
+            let f = self.current_frame;
+            self.retired_materials[f].push(RetiredMaterial {
+                ubo_buffer: old.ubo_buffer,
+                ubo_memory: old.ubo_memory,
+                descriptor_sets: old.descriptor_sets,
+            });
         }
     }
 
@@ -1897,7 +2371,13 @@ impl VulkanState {
         })
     }
 
-    fn upload_single_texture(&self, rgba: &[u8], width: u32, height: u32) -> Result<VulkanTexture, RendererError> {
+    fn upload_single_texture(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        color_space: TextureColorSpace,
+    ) -> Result<VulkanTexture, RendererError> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -1930,6 +2410,7 @@ impl VulkanState {
                 height,
                 pixels: rgba.to_vec(),
             }],
+            &[color_space],
         )?;
         uploaded.pop().ok_or_else(|| {
             RendererError::VulkanError("failed to upload dynamic texture".to_string())
@@ -2334,6 +2815,7 @@ impl VulkanState {
                 let ds = info
                     .material_index
                     .and_then(|mi| self.materials.get(mi))
+                    .and_then(|m| m.as_ref())
                     .map(|m| m.descriptor_sets[frame])
                     .or_else(|| {
                         let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
@@ -2474,6 +2956,7 @@ impl VulkanState {
                     let ds = info
                         .material_index
                         .and_then(|mi| self.materials.get(mi))
+                        .and_then(|m| m.as_ref())
                         .map(|m| m.descriptor_sets[frame])
                         .or_else(|| {
                             let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
@@ -2647,7 +3130,7 @@ impl Drop for VulkanState {
                 self.device.destroy_buffer(buf.vertex_buffer, None);
                 self.device.free_memory(buf.vertex_memory, None);
             }
-            for mat in self.materials.drain(..) {
+            for mat in self.materials.drain(..).flatten() {
                 self.device.destroy_buffer(mat.ubo_buffer, None);
                 self.device.free_memory(mat.ubo_memory, None);
             }
@@ -2871,8 +3354,9 @@ impl RendererBackend for VulkanState {
         rgba: &[u8],
         width: u32,
         height: u32,
+        color_space: TextureColorSpace,
     ) -> Result<(), RendererError> {
-        let tex = self.upload_single_texture(rgba, width, height)?;
+        let tex = self.upload_single_texture(rgba, width, height, color_space)?;
         if reused {
             if let Some(old) = self.textures[slot_idx].replace(tex) {
                 let f = self.current_frame;
@@ -2899,6 +3383,29 @@ impl RendererBackend for VulkanState {
                 descriptor_sets: old.descriptor_sets,
             });
         }
+    }
+
+    fn upsert_material_slot(
+        &mut self,
+        slot_idx: usize,
+        is_new_slot: bool,
+        material: &ResolvedMaterial,
+    ) -> Result<(), RendererError> {
+        let gpu_mat = self.create_material_gpu(material)?;
+        if is_new_slot {
+            self.materials.push(Some(gpu_mat));
+        } else {
+            self.retire_material(slot_idx);
+            if slot_idx >= self.materials.len() {
+                self.materials.resize_with(slot_idx + 1, || None);
+            }
+            self.materials[slot_idx] = Some(gpu_mat);
+        }
+        Ok(())
+    }
+
+    fn remove_material_slot(&mut self, slot_idx: usize) {
+        self.retire_material(slot_idx);
     }
 
     fn upsert_mesh_slot(
@@ -3002,6 +3509,7 @@ pub struct Renderer {
     mesh_slots: SlotTable,
     texture_slots: SlotTable,
     texture_names: Vec<Option<String>>,
+    material_slots: MaterialTable,
     backend: RefCell<Box<dyn RendererBackend>>,
     last_stats: RefCell<RenderStats>,
 }
@@ -3022,24 +3530,49 @@ impl Renderer {
         cull_bvh: CullBvh,
     ) -> Result<Self, RendererError> {
         let decoded_images = decode_scene_images_parallel(&scene.images);
-        let mut texture_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
-        let mut texture_by_name: HashMap<String, usize> =
-            HashMap::with_capacity(decoded_images.len());
-        surface.upload_texture_slot(0, false, &[255, 255, 255, 255], 1, 1)?;
-        texture_names.push(Some("__default_white__".to_string()));
-        for (img, decoded_opt) in scene.images.iter().zip(decoded_images) {
-            if let Some(decoded) = decoded_opt {
-                let idx = texture_names.len();
-                surface.upload_texture_slot(
-                    idx,
-                    false,
-                    &decoded.pixels,
-                    decoded.width,
-                    decoded.height,
-                )?;
-                texture_by_name.insert(img.name.clone(), idx);
-                texture_names.push(Some(img.name.clone()));
-            }
+        let (texture_inputs, texture_color_spaces, texture_by_key, texture_names) =
+            plan_scene_texture_uploads(&scene, decoded_images);
+        for (idx, (decoded, &cs)) in texture_inputs
+            .iter()
+            .zip(texture_color_spaces.iter())
+            .enumerate()
+        {
+            surface.upload_texture_slot(
+                idx,
+                false,
+                &decoded.pixels,
+                decoded.width,
+                decoded.height,
+                cs,
+            )?;
+        }
+
+        let texture_slots = SlotTable::new(texture_names.len());
+        let initial_materials =
+            build_initial_material_records(&scene.materials, &texture_by_key, &texture_slots);
+        let material_slots = MaterialTable::from_initial(initial_materials);
+        for (mi, mat) in scene.materials.iter().enumerate() {
+            let lookup = |name: &str, cs: TextureColorSpace| -> Option<usize> {
+                if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
+                    None
+                } else {
+                    texture_by_key.get(&(name.to_string(), cs)).copied()
+                }
+            };
+            let resolved = ResolvedMaterial {
+                diffuse: mat.diffuse,
+                albedo_slot: lookup(&mat.diffuse_texname, TextureColorSpace::Srgb),
+                normal_slot: lookup(&mat.normal_texname, TextureColorSpace::Linear),
+                roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
+                metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
+                metallic_factor: mat.metallic_factor,
+                roughness_factor: mat.roughness_factor,
+                opacity: mat.opacity,
+                alpha_mode: mat.alpha_mode,
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
+            };
+            surface.upsert_material_slot(mi, true, &resolved)?;
         }
 
         let mut mesh_infos = Vec::with_capacity(scene.meshes.len());
@@ -3062,7 +3595,10 @@ impl Renderer {
             let tex_idx = if tex_name.is_empty() {
                 0
             } else {
-                texture_by_name.get(tex_name).copied().unwrap_or(0)
+                texture_by_key
+                    .get(&(tex_name.to_string(), TextureColorSpace::Srgb))
+                    .copied()
+                    .unwrap_or(0)
             };
             let has_custom_texture = !is_blank_name && tex_idx > 0;
             mesh_infos.push(MeshRenderInfo {
@@ -3090,7 +3626,6 @@ impl Renderer {
         surface.set_scene_bounds(scene_graph.compute_scene_bounds());
 
         let mesh_slots = SlotTable::new(mesh_infos.len());
-        let texture_slots = SlotTable::new(texture_names.len());
         let initial_stats = RenderStats {
             total_objects: mesh_slots.alive_count(),
             msaa_samples: 1,
@@ -3105,9 +3640,23 @@ impl Renderer {
             mesh_slots,
             texture_slots,
             texture_names,
+            material_slots,
             backend: RefCell::new(Box::new(surface)),
             last_stats: RefCell::new(initial_stats),
         })
+    }
+
+    /// Create a new renderer bound directly to an external macOS `MetalCanvasHandle`
+    /// (`NSView` / `CAMetalLayer` / optional `MTLDevice`).
+    #[cfg(target_os = "macos")]
+    pub fn from_metal_canvas_handle(
+        handle: crate::backend::metal::MetalCanvasHandle,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        let surface = crate::backend::metal::MetalSurface::from_canvas_handle(handle)?;
+        Self::build_with_metal_surface(surface, scene, scene_graph, cull_bvh)
     }
 
     /// Create a new renderer from a `Scene` owned by a `quick3d::display::Display`.
@@ -3142,14 +3691,17 @@ impl Renderer {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let (mut vulkan, mesh_infos) = VulkanState::new(display, &scene, &shader)?;
+            let (mut vulkan, init) = VulkanState::new(display, &scene, &shader)?;
+            let mesh_infos = init.mesh_infos;
             let mesh_slots = SlotTable::new(mesh_infos.len());
             let texture_slot_count = vulkan.textures.len();
             let texture_slots = SlotTable::new(texture_slot_count);
-            let mut texture_names = vec![None; texture_slot_count];
-            if !texture_names.is_empty() {
-                texture_names[0] = Some("__default_white__".to_string());
-            }
+            let texture_names = init.texture_names;
+            let material_slots = MaterialTable::from_initial(build_initial_material_records(
+                &scene.materials,
+                &init.texture_by_key,
+                &texture_slots,
+            ));
             vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
             let msaa_raw = vulkan.msaa_samples.as_raw();
             let initial_stats = RenderStats {
@@ -3166,6 +3718,7 @@ impl Renderer {
                 mesh_slots,
                 texture_slots,
                 texture_names,
+                material_slots,
                 backend: RefCell::new(Box::new(vulkan)),
                 last_stats: RefCell::new(initial_stats),
             })
@@ -3222,7 +3775,7 @@ impl Renderer {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let (mut vulkan, mesh_infos) = VulkanState::new_from_raw_handles(
+            let (mut vulkan, init) = VulkanState::new_from_raw_handles(
                 raw_display,
                 raw_window,
                 width,
@@ -3231,13 +3784,16 @@ impl Renderer {
                 &shader,
                 None,
             )?;
+            let mesh_infos = init.mesh_infos;
             let mesh_slots = SlotTable::new(mesh_infos.len());
             let texture_slot_count = vulkan.textures.len();
             let texture_slots = SlotTable::new(texture_slot_count);
-            let mut texture_names = vec![None; texture_slot_count];
-            if !texture_names.is_empty() {
-                texture_names[0] = Some("__default_white__".to_string());
-            }
+            let texture_names = init.texture_names;
+            let material_slots = MaterialTable::from_initial(build_initial_material_records(
+                &scene.materials,
+                &init.texture_by_key,
+                &texture_slots,
+            ));
             vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
             let msaa_raw = vulkan.msaa_samples.as_raw();
             let initial_stats = RenderStats {
@@ -3254,6 +3810,7 @@ impl Renderer {
                 mesh_slots,
                 texture_slots,
                 texture_names,
+                material_slots,
                 backend: RefCell::new(Box::new(vulkan)),
                 last_stats: RefCell::new(initial_stats),
             })
@@ -3415,7 +3972,10 @@ impl Renderer {
         None
     }
 
-    /// Upload a new RGBA8 GPU texture and return its stable `TextureId`.
+    /// Upload a new RGBA8 GPU texture using sRGB color space and return its stable `TextureId`.
+    ///
+    /// For non-color PBR maps (normal, roughness, metallic), prefer
+    /// [`Self::upload_texture_with_color_space`] with [`TextureColorSpace::Linear`].
     pub fn upload_texture(
         &mut self,
         name: impl Into<String>,
@@ -3423,11 +3983,25 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<TextureId, RendererError> {
+        self.upload_texture_with_color_space(name, rgba, width, height, TextureColorSpace::Srgb)
+    }
+
+    /// Upload a new RGBA8 GPU texture with an explicit color space (`Srgb` for albedo,
+    /// `Linear` / `R8G8B8A8_UNORM` for normal, roughness, and metallic maps) and return
+    /// its stable `TextureId`.
+    pub fn upload_texture_with_color_space(
+        &mut self,
+        name: impl Into<String>,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        color_space: TextureColorSpace,
+    ) -> Result<TextureId, RendererError> {
         let (slot_idx, generation, reused) = self.texture_slots.alloc();
         if let Err(err) = self
             .backend
             .borrow_mut()
-            .upload_texture_slot(slot_idx, reused, rgba, width, height)
+            .upload_texture_slot(slot_idx, reused, rgba, width, height, color_space)
         {
             let _ = self.texture_slots.free_slot(slot_idx as u32, generation);
             return Err(err);
@@ -3445,6 +4019,7 @@ impl Renderer {
 
     /// Remove a dynamically uploaded texture, deferring GPU destruction until safe.
     /// Slot 0 (the built-in 1x1 white fallback texture) cannot be removed.
+    /// Any live `MaterialId` referencing this texture falls back cleanly to defaults.
     pub fn remove_texture(&mut self, id: TextureId) -> Result<(), RendererError> {
         if id.index == 0 {
             return Err(RendererError::VulkanError(
@@ -3459,14 +4034,205 @@ impl Renderer {
         if let Some(n) = self.texture_names.get_mut(slot_idx) {
             *n = None;
         }
-        // Reset any live mesh still pointing at this texture back to fallback slot 0.
+        // Reset any live mesh still pointing directly at this texture back to fallback slot 0.
         for info in &mut self.mesh_infos {
             if info.texture_index == slot_idx {
                 info.texture_index = 0;
                 info.material_diffuse[3] = 0.0;
             }
         }
+        // Strip the removed texture from any live PBR materials and refresh their GPU descriptors.
+        let modified_mats = self.material_slots.strip_texture(id);
+        for (mat_idx, cleared_albedo) in modified_mats {
+            if let Some(desc) = self.material_slots.get(mat_idx).cloned() {
+                let resolved = self.resolve_material_desc(&desc)?;
+                self.backend
+                    .borrow_mut()
+                    .upsert_material_slot(mat_idx, false, &resolved)?;
+                if cleared_albedo {
+                    for info in &mut self.mesh_infos {
+                        if info.material_index == Some(mat_idx) {
+                            info.texture_index = 0;
+                            info.material_diffuse[3] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn resolve_optional_texture_slot(
+        &self,
+        texture_id: Option<TextureId>,
+    ) -> Result<Option<usize>, RendererError> {
+        match texture_id {
+            None => Ok(None),
+            Some(tid) => {
+                let idx = self
+                    .texture_slots
+                    .validate(tid.index, tid.generation)
+                    .ok_or_else(|| {
+                        RendererError::VulkanError("stale or invalid TextureId".to_string())
+                    })?;
+                Ok(Some(idx))
+            }
+        }
+    }
+
+    fn resolve_material_desc(&self, desc: &MaterialDesc) -> Result<ResolvedMaterial, RendererError> {
+        Ok(ResolvedMaterial {
+            diffuse: desc.diffuse,
+            albedo_slot: self.resolve_optional_texture_slot(desc.albedo_texture)?,
+            normal_slot: self.resolve_optional_texture_slot(desc.normal_texture)?,
+            roughness_slot: self.resolve_optional_texture_slot(desc.roughness_texture)?,
+            metallic_slot: self.resolve_optional_texture_slot(desc.metallic_texture)?,
+            metallic_factor: desc.metallic_factor,
+            roughness_factor: desc.roughness_factor,
+            opacity: desc.opacity,
+            alpha_mode: desc.alpha_mode,
+            uv_scale: desc.uv_scale,
+            uv_offset: desc.uv_offset,
+        })
+    }
+
+    /// Look up a live `MaterialId` by material name.
+    pub fn material_id_by_name(&self, name: &str) -> Option<MaterialId> {
+        self.material_slots.find_by_name(name)
+    }
+
+    /// Register a new runtime PBR material without recreating `Renderer`.
+    pub fn add_material(&mut self, desc: MaterialDesc) -> Result<MaterialId, RendererError> {
+        let resolved = self.resolve_material_desc(&desc)?;
+        let (slot_idx, generation, reused) = self.material_slots.alloc(desc);
+        if let Err(err) = self
+            .backend
+            .borrow_mut()
+            .upsert_material_slot(slot_idx, !reused, &resolved)
+        {
+            self.material_slots.rollback_alloc(slot_idx, generation);
+            return Err(err);
+        }
+        Ok(MaterialId {
+            index: slot_idx as u32,
+            generation,
+        })
+    }
+
+    /// Update an existing live PBR material in place (with deferred GPU retirement).
+    /// Also syncs cached draw state (`alpha_mode`, `texture_index`, `material_diffuse`)
+    /// for all live meshes referencing this material.
+    pub fn update_material(
+        &mut self,
+        id: MaterialId,
+        desc: MaterialDesc,
+    ) -> Result<(), RendererError> {
+        let slot_idx = self
+            .material_slots
+            .validate(id)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MaterialId".to_string()))?;
+        let resolved = self.resolve_material_desc(&desc)?;
+        self.backend
+            .borrow_mut()
+            .upsert_material_slot(slot_idx, false, &resolved)?;
+        let _ = self.material_slots.update(id, desc);
+        let tex_idx = resolved.albedo_slot.unwrap_or(0);
+        let mat_diffuse = resolved.to_material_diffuse();
+        for info in &mut self.mesh_infos {
+            if info.material_index == Some(slot_idx) {
+                info.texture_index = tex_idx;
+                info.alpha_mode = resolved.alpha_mode;
+                info.material_diffuse = mat_diffuse;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a live PBR material, deferring GPU descriptor/UBO destruction until safe.
+    /// Any live mesh referencing it reverts to its fallback diffuse state (`material_index = None`).
+    pub fn remove_material(&mut self, id: MaterialId) -> Result<(), RendererError> {
+        let slot_idx = self
+            .material_slots
+            .remove(id)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MaterialId".to_string()))?;
+        self.backend.borrow_mut().remove_material_slot(slot_idx);
+        for info in &mut self.mesh_infos {
+            if info.material_index == Some(slot_idx) {
+                info.material_index = None;
+                info.alpha_mode = AlphaMode::Opaque;
+                info.texture_index = 0;
+                info.material_diffuse[3] = 0.0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Assign (or clear with `None`) a runtime PBR material on a live mesh.
+    pub fn set_mesh_material(
+        &mut self,
+        mesh_id: MeshId,
+        material_id: Option<MaterialId>,
+    ) -> Result<(), RendererError> {
+        let mesh_slot = self
+            .mesh_slots
+            .validate(mesh_id.index, mesh_id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        match material_id {
+            None => {
+                self.mesh_infos[mesh_slot].material_index = None;
+                self.mesh_infos[mesh_slot].alpha_mode = AlphaMode::Opaque;
+                self.mesh_infos[mesh_slot].texture_index = 0;
+                self.mesh_infos[mesh_slot].material_diffuse[3] = 0.0;
+                Ok(())
+            }
+            Some(mid) => {
+                let mat_slot = self.material_slots.validate(mid).ok_or_else(|| {
+                    RendererError::VulkanError("stale or invalid MaterialId".to_string())
+                })?;
+                let desc = self
+                    .material_slots
+                    .get(mat_slot)
+                    .ok_or_else(|| {
+                        RendererError::VulkanError("stale or invalid MaterialId".to_string())
+                    })?
+                    .clone();
+                let resolved = self.resolve_material_desc(&desc)?;
+                let info = &mut self.mesh_infos[mesh_slot];
+                info.material_index = Some(mat_slot);
+                info.alpha_mode = resolved.alpha_mode;
+                info.texture_index = resolved.albedo_slot.unwrap_or(0);
+                info.material_diffuse = resolved.to_material_diffuse();
+                self.scene.meshes[mesh_slot].material_index = mat_slot;
+                Ok(())
+            }
+        }
+    }
+
+    /// Add a new mesh at runtime bound to an optional PBR `MaterialId`.
+    pub fn add_mesh_with_material(
+        &mut self,
+        mesh: Mesh,
+        material_id: Option<MaterialId>,
+    ) -> Result<MeshId, RendererError> {
+        let id = self.add_mesh(mesh, None, [0.8, 0.8, 0.8])?;
+        if let Some(mid) = material_id {
+            if let Err(err) = self.set_mesh_material(id, Some(mid)) {
+                let _ = self.remove_mesh(id);
+                return Err(err);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Replace an existing mesh's geometry/transform and bind an optional PBR `MaterialId`.
+    pub fn update_mesh_with_material(
+        &mut self,
+        id: MeshId,
+        mesh: Mesh,
+        material_id: Option<MaterialId>,
+    ) -> Result<(), RendererError> {
+        self.update_mesh(id, mesh, None, [0.8, 0.8, 0.8])?;
+        self.set_mesh_material(id, material_id)
     }
 
     fn resolve_texture_slot(&self, texture_id: Option<TextureId>) -> Result<(usize, bool), RendererError> {
@@ -5296,6 +6062,7 @@ fn upload_cubemap_rgba(
     })
 }
 
+#[derive(Clone)]
 struct DecodedRgba {
     width: u32,
     height: u32,
@@ -5560,14 +6327,23 @@ fn upload_rgba_textures_batch(
     default_material_ubo: vk::Buffer,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     inputs: &[DecodedRgba],
+    color_spaces: &[TextureColorSpace],
 ) -> Result<Vec<VulkanTexture>, RendererError> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
+    debug_assert_eq!(inputs.len(), color_spaces.len());
 
-    let format = vk::Format::R8G8B8A8_SRGB;
-    let fmt_props = unsafe { instance.get_physical_device_format_properties(physical_device, format) };
-    let supports_linear_blit = fmt_props
+    let srgb_props = unsafe {
+        instance.get_physical_device_format_properties(physical_device, vk::Format::R8G8B8A8_SRGB)
+    };
+    let srgb_linear_blit = srgb_props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+    let unorm_props = unsafe {
+        instance.get_physical_device_format_properties(physical_device, vk::Format::R8G8B8A8_UNORM)
+    };
+    let unorm_linear_blit = unorm_props
         .optimal_tiling_features
         .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
 
@@ -5575,6 +6351,7 @@ fn upload_rgba_textures_batch(
         width: u32,
         height: u32,
         mip_levels: u32,
+        format: vk::Format,
         staging_buf: vk::Buffer,
         staging_mem: vk::DeviceMemory,
         image: vk::Image,
@@ -5582,7 +6359,12 @@ fn upload_rgba_textures_batch(
     }
 
     let mut pending = Vec::with_capacity(inputs.len());
-    for tex in inputs {
+    for (tex, &cs) in inputs.iter().zip(color_spaces.iter()) {
+        let format = cs.vk_format();
+        let supports_linear_blit = match cs {
+            TextureColorSpace::Srgb => srgb_linear_blit,
+            TextureColorSpace::Linear => unorm_linear_blit,
+        };
         let image_size = tex.pixels.len() as vk::DeviceSize;
         let (staging_buf, staging_mem) = create_buffer(
             instance,
@@ -5642,6 +6424,7 @@ fn upload_rgba_textures_batch(
             width: tex.width,
             height: tex.height,
             mip_levels,
+            format,
             staging_buf,
             staging_mem,
             image,
@@ -5675,7 +6458,7 @@ fn upload_rgba_textures_batch(
         let view_info = vk::ImageViewCreateInfo::default()
             .image(p.image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
+            .format(p.format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -6170,6 +6953,216 @@ mod tests {
         let t = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
         let inst = InstanceData::from_mat4(t);
         assert_eq!(inst.model[3], [1.0, 2.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn test_texture_color_space_formats_and_scene_planning() {
+        assert_eq!(
+            TextureColorSpace::Srgb.vk_format(),
+            vk::Format::R8G8B8A8_SRGB
+        );
+        assert_eq!(
+            TextureColorSpace::Linear.vk_format(),
+            vk::Format::R8G8B8A8_UNORM
+        );
+
+        let mut mat = Material::new("pbr", [1.0, 1.0, 1.0], "albedo.png");
+        mat.normal_texname = "normal.png".to_string();
+        mat.roughness_texname = "rough.png".to_string();
+        mat.metallic_texname = "metal.png".to_string();
+
+        // Dual-use texture referenced as both albedo (sRGB) and roughness (Linear).
+        let mut mat_dual = Material::new("dual", [1.0, 1.0, 1.0], "shared.png");
+        mat_dual.roughness_texname = "shared.png".to_string();
+
+        let mk_img = |name: &str| crate::common::ImageBlob {
+            name: name.to_string(),
+            image: Vec::new(),
+        };
+        let scene = Scene {
+            materials: vec![mat, mat_dual],
+            meshes: Vec::new(),
+            images: vec![
+                mk_img("albedo.png"),
+                mk_img("normal.png"),
+                mk_img("rough.png"),
+                mk_img("metal.png"),
+                mk_img("shared.png"),
+                mk_img("unused.png"),
+            ],
+        };
+        let decoded = vec![
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![200, 100, 50, 255],
+            }),
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![128, 128, 255, 255],
+            }),
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 128, 0, 255],
+            }),
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 255, 255],
+            }),
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![128, 128, 128, 255],
+            }),
+            Some(DecodedRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![10, 20, 30, 255],
+            }),
+        ];
+
+        let (inputs, color_spaces, by_key, names) = plan_scene_texture_uploads(&scene, decoded);
+        // slot 0 = white fallback, then albedo(1), normal(2), rough(3), metal(4), shared sRGB(5), shared Linear(6), unused sRGB(7)
+        assert_eq!(inputs.len(), 8);
+        assert_eq!(color_spaces.len(), 8);
+        assert_eq!(names.len(), 8);
+        assert_eq!(color_spaces[0], TextureColorSpace::Srgb);
+        assert_eq!(
+            color_spaces[by_key[&("albedo.png".to_string(), TextureColorSpace::Srgb)]],
+            TextureColorSpace::Srgb
+        );
+        assert_eq!(
+            color_spaces[by_key[&("normal.png".to_string(), TextureColorSpace::Linear)]],
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            color_spaces[by_key[&("rough.png".to_string(), TextureColorSpace::Linear)]],
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            color_spaces[by_key[&("metal.png".to_string(), TextureColorSpace::Linear)]],
+            TextureColorSpace::Linear
+        );
+        let shared_srgb = by_key[&("shared.png".to_string(), TextureColorSpace::Srgb)];
+        let shared_lin = by_key[&("shared.png".to_string(), TextureColorSpace::Linear)];
+        assert_ne!(shared_srgb, shared_lin);
+        assert_eq!(color_spaces[shared_srgb], TextureColorSpace::Srgb);
+        assert_eq!(color_spaces[shared_lin], TextureColorSpace::Linear);
+        assert_eq!(
+            color_spaces[by_key[&("unused.png".to_string(), TextureColorSpace::Srgb)]],
+            TextureColorSpace::Srgb
+        );
+
+        // Verify neutral normal map (128, 128, 255) decodes linearly to ~ (0, 0, 1).
+        let nx = (128.0f32 / 255.0) * 2.0 - 1.0;
+        let ny = (128.0f32 / 255.0) * 2.0 - 1.0;
+        let nz = (255.0f32 / 255.0) * 2.0 - 1.0;
+        assert!(nx.abs() < 0.01 && ny.abs() < 0.01 && (nz - 1.0).abs() < 0.01);
+        // Contrast with sRGB-decoded value (~0.214 -> ~ -0.57 skew).
+        let srgb_mid = ((0.50196f32 + 0.055) / 1.055).powf(2.4);
+        assert!((srgb_mid * 2.0 - 1.0).abs() > 0.5);
+    }
+
+    #[test]
+    fn test_material_table_lifecycle_and_texture_fallback() {
+        let tid_albedo = TextureId {
+            index: 1,
+            generation: 0,
+        };
+        let tid_normal = TextureId {
+            index: 2,
+            generation: 0,
+        };
+        let tid_rough = TextureId {
+            index: 3,
+            generation: 0,
+        };
+        let tid_metal = TextureId {
+            index: 4,
+            generation: 0,
+        };
+
+        let mut table = MaterialTable::from_initial(Vec::new());
+        let desc = MaterialDesc {
+            name: "hero".to_string(),
+            diffuse: [0.9, 0.2, 0.1],
+            albedo_texture: Some(tid_albedo),
+            normal_texture: Some(tid_normal),
+            roughness_texture: Some(tid_rough),
+            metallic_texture: Some(tid_metal),
+            metallic_factor: 1.0,
+            roughness_factor: 0.4,
+            opacity: 0.8,
+            alpha_mode: AlphaMode::Mask(0.5),
+            uv_scale: [2.0, 3.0],
+            uv_offset: [0.1, 0.2],
+        };
+        let (idx, gen, reused) = table.alloc(desc.clone());
+        assert_eq!((idx, gen, reused), (0, 0, false));
+        let mid = MaterialId {
+            index: idx as u32,
+            generation: gen,
+        };
+        assert_eq!(table.find_by_name("hero"), Some(mid));
+        assert_eq!(table.validate(mid), Some(0));
+
+        // Update in place.
+        let mut updated = desc.clone();
+        updated.metallic_factor = 0.75;
+        updated.alpha_mode = AlphaMode::Blend;
+        assert_eq!(table.update(mid, updated.clone()), Some(0));
+        assert_eq!(table.get(0).unwrap().metallic_factor, 0.75);
+        assert_eq!(table.get(0).unwrap().alpha_mode, AlphaMode::Blend);
+
+        // Removing albedo marks cleared_albedo = true and leaves other maps intact.
+        let touched = table.strip_texture(tid_albedo);
+        assert_eq!(touched, vec![(0, true)]);
+        let after_albedo = table.get(0).unwrap();
+        assert_eq!(after_albedo.albedo_texture, None);
+        assert_eq!(after_albedo.normal_texture, Some(tid_normal));
+
+        // Removing non-albedo map marks cleared_albedo = false.
+        let touched_n = table.strip_texture(tid_normal);
+        assert_eq!(touched_n, vec![(0, false)]);
+        assert_eq!(table.get(0).unwrap().normal_texture, None);
+        assert_eq!(table.get(0).unwrap().metallic_texture, Some(tid_metal));
+
+        // Remove and verify stale handle rejection + slot reuse with bumped generation.
+        assert_eq!(table.remove(mid), Some(0));
+        assert_eq!(table.validate(mid), None);
+        assert_eq!(table.update(mid, desc.clone()), None);
+        assert_eq!(table.remove(mid), None);
+        assert_eq!(table.find_by_name("hero"), None);
+
+        let (idx2, gen2, reused2) = table.alloc(MaterialDesc {
+            name: "replacement".to_string(),
+            ..Default::default()
+        });
+        assert_eq!((idx2, gen2, reused2), (0, 1, true));
+        assert_eq!(table.validate(mid), None);
+
+        // Verify ResolvedMaterial::to_uniforms packs PBR factors, UV transform, and flags.
+        let resolved = ResolvedMaterial {
+            diffuse: [0.5, 0.6, 0.7],
+            albedo_slot: None,
+            normal_slot: Some(2),
+            roughness_slot: Some(3),
+            metallic_slot: Some(4),
+            metallic_factor: 1.0,
+            roughness_factor: 0.35,
+            opacity: 0.9,
+            alpha_mode: AlphaMode::Mask(0.45),
+            uv_scale: [2.0, 4.0],
+            uv_offset: [0.25, -0.5],
+        };
+        let u = resolved.to_uniforms();
+        assert_eq!(u.pbr_params, [1.0, 0.35, 0.9, 0.45]);
+        assert_eq!(u.uv_transform, [2.0, 4.0, 0.25, -0.5]);
+        assert_eq!(u.map_flags, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(resolved.to_material_diffuse(), [0.5, 0.6, 0.7, 0.0]);
     }
 }
 
