@@ -56,6 +56,19 @@ ADD_DEFINITIONS(${SQLite3_DEFINITIONS})
 TARGET_LINK_LIBRARIES(scenebuilder tinyobjloader ${SQLite3_LIBRARIES})
 TARGET_LINK_LIBRARIES(obj2db scenebuilder)
 
+OPTION(QUICK3D_GAMEPAD "Build optional libgamepad static library" OFF)
+IF(QUICK3D_GAMEPAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libgamepad/gamepad.c")
+	ADD_DEFINITIONS(-DGAMEPAD_STATIC_LIB)
+	ADD_LIBRARY(gamepad STATIC
+		libgamepad/gamepad.c
+		libgamepad/gamepad.h
+	)
+	IF(UNIX)
+		TARGET_LINK_LIBRARIES(gamepad c m udev)
+	ENDIF(UNIX)
+	INSTALL(TARGETS gamepad DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})
+ENDIF(QUICK3D_GAMEPAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libgamepad/gamepad.c")
+
 INSTALL(TARGETS obj2db tinyobjloader scenebuilder DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Install stdc++.lib on MSVC

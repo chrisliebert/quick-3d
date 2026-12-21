@@ -13,6 +13,8 @@ pub mod common;
 pub mod dbloader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+#[cfg(feature = "gamepad")]
+pub mod gamepad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod input;
 pub mod objloader;
