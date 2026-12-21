@@ -226,6 +226,31 @@ fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]
     normals
 }
 
+fn parse_group_usemtl_map(obj_path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(contents) = fs::read_to_string(obj_path) else {
+        return map;
+    };
+    let mut current_group = String::new();
+    let mut current_usemtl = String::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("o ").or_else(|| line.strip_prefix("g ")) {
+            current_group = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("usemtl ") {
+            current_usemtl = rest.trim().to_string();
+            if !current_group.is_empty() && !current_usemtl.is_empty() {
+                map.entry(current_group.clone())
+                    .or_insert_with(|| current_usemtl.clone());
+            }
+        } else if line.starts_with("f ") && !current_group.is_empty() && !current_usemtl.is_empty() {
+            map.entry(current_group.clone())
+                .or_insert_with(|| current_usemtl.clone());
+        }
+    }
+    map
+}
+
 /// Load a Wavefront `.obj` + `.mtl` file into a `Scene`, using `sdlgl3-wavefront`'s
 /// BaseColor derivation and heuristic material texture resolution.
 pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneError> {
@@ -368,6 +393,12 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
     let default_mat_index = materials.len();
     materials.push(Material::new("__default__", [0.85, 0.80, 0.65], ""));
 
+    let group_usemtl = if models.iter().any(|model| model.mesh.material_id.is_none()) {
+        parse_group_usemtl_map(&model_path)
+    } else {
+        HashMap::new()
+    };
+
     let mut meshes = Vec::with_capacity(models.len());
     for mut model in models {
         let m = &mut model.mesh;
@@ -412,6 +443,20 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
         let material_index = m
             .material_id
             .filter(|&id| id < materials.len())
+            .or_else(|| {
+                let usemtl_ref = group_usemtl.get(&model.name)?;
+                let norm = normalize_tex_ref(usemtl_ref);
+                if let Some(existing) = materials.iter().position(|mat| {
+                    mat.name == *usemtl_ref
+                        || (!mat.diffuse_texname.is_empty() && mat.diffuse_texname == norm)
+                }) {
+                    return Some(existing);
+                }
+                let tex_key = load_tex_blob(usemtl_ref)?;
+                let idx = materials.len();
+                materials.push(Material::new(usemtl_ref.clone(), [0.8, 0.8, 0.8], tex_key));
+                Some(idx)
+            })
             .unwrap_or(default_mat_index);
 
         meshes.push(Mesh {

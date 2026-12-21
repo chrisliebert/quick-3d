@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- Copyright(C) 2016-2026 Chris Liebert; MIT License, see ../../LICENSE -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>quick-3d WASM example</title>
+  <style>
+    body { margin: 0; background: #14161c; color: #cfd3dd; font-family: sans-serif;
+           display: flex; flex-direction: column; align-items: center; }
+    h1 { font-size: 1.1rem; font-weight: normal; margin: 1rem 0 0.5rem; }
+    canvas { width: 640px; height: 480px; border: 1px solid #333; margin: 0.5rem 0 1rem; }
+    #status { font-family: monospace; font-size: 0.85rem; color: #8b93a5; }
+  </style>
+</head>
+<body>
+  <h1>quick-3d &mdash; wasm32-unknown-unknown export</h1>
+  <canvas id="scene"></canvas>
+  <div id="status">loading wasm&hellip;</div>
+  <script type="module">
+    import init from "./pkg/quick3d_wasm_example.js";
+    const status = document.getElementById("status");
+    init().then(() => {
+      try {
+        start("scene");
+        status.textContent = window.describeScene();
+      } catch (e) {
+        status.textContent = "error: " + e;
+      }
+    }).catch((e) => { status.textContent = "failed to load wasm: " + e; });
+  </script>
+</body>
+</html>

@@ -1,0 +1,79 @@
+name: WASM (wasm32-unknown-unknown)
+
+# Tracks backlog row B-040 (WASM export target for quick-3d).
+#
+# Builds the quick-3d library and the wasm_triangle example to
+# wasm32-unknown-unknown. Backlog row B-043 landed: the ash/ash-window/winit
+# Vulkan stack is gated behind the `native-gpu` feature (default on native
+# targets), so wasm32 builds use `--no-default-features` and the `wasm-export`
+# feature. The ash wasm-bindgen shim (B-045) is no longer needed because
+# ash is excluded from the wasm32 dependency graph entirely.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/wasm.yml"
+      - "examples-wasm/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  pull_request:
+    paths:
+      - ".github/workflows/wasm.yml"
+      - "examples-wasm/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  wasm-build:
+    name: Build wasm32-unknown-unknown example
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (stable + wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version "^0.2" --locked
+
+      - name: Build quick-3d lib to wasm32-unknown-unknown (no native GPU stack)
+        run: cargo check --lib --target wasm32-unknown-unknown --no-default-features
+
+      - name: Build wasm_triangle example to wasm32-unknown-unknown
+        run: cargo build --example wasm_triangle --release --target wasm32-unknown-unknown --features wasm-export --no-default-features
+
+      - name: Run wasm-bindgen (web output)
+        if: success()
+        run: |
+          mkdir -p examples-wasm/web/pkg
+          wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_triangle.wasm --target web --out-dir examples-wasm/web/pkg
+
+      - name: Upload example page
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quick3d-wasm-example
+          path: examples-wasm/web

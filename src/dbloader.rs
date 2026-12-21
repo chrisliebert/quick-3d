@@ -270,6 +270,7 @@ impl DBLoader {
 }
 
 #[cfg(feature = "sqlite")]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn free_db_loader(ptr: *mut DBLoader) {
     if !ptr.is_null() {
@@ -279,12 +280,14 @@ pub extern "C" fn free_db_loader(ptr: *mut DBLoader) {
 }
 
 #[cfg(not(feature = "sqlite"))]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn free_db_loader(_ptr: *mut libc::c_void) {
     panic!("The SQLite feature is not enabled");
 }
 
 #[cfg(feature = "sqlite")]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DBLoader> {
     assert!(!filename_cstr.is_null(), "filename pointer must not be null");
@@ -295,6 +298,7 @@ pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DB
 }
 
 #[cfg(not(feature = "sqlite"))]
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> Box<libc::c_void> {
     panic!("The SQLite feature is not enabled");

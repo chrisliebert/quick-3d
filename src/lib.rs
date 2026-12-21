@@ -5,28 +5,47 @@
 #![allow(dead_code)]
 
 pub(crate) mod backend;
+
+#[cfg(target_os = "macos")]
+pub use backend::metal::MetalSurface;
 pub mod camera;
 pub mod common;
 pub mod dbloader;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod display;
 #[cfg(feature = "gamepad")]
 pub mod gamepad;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod input;
 pub mod objloader;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod renderer;
+#[cfg(target_arch = "wasm32")]
+pub mod renderer_wasm;
 pub mod scene;
 pub mod scenegraph;
 pub mod shader;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::CStr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use display::Display;
+#[cfg(not(target_arch = "wasm32"))]
 use scene::{Scene, SceneError};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
     assert!(!ptr.is_null(), "{} pointer must not be null", label);
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn cstr_to_string(_ptr: *const std::os::raw::c_char, label: &str) -> String {
+    let _ = label;
+    panic!("quick-3d C-string FFI is unavailable on wasm32 targets")
 }
 
 #[cfg(feature = "sqlite")]
@@ -37,7 +56,7 @@ extern "C" {
     fn wavefrontToSQLite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char);
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[no_mangle]
 pub extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
@@ -48,7 +67,7 @@ pub extern "C" fn obj2sqlite(
     unsafe { wavefrontToSQLite(wavefront_file, database_file) };
 }
 
-#[cfg(not(feature = "sqlite"))]
+#[cfg(not(any(feature = "sqlite", target_arch = "wasm32")))]
 #[no_mangle]
 pub extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
@@ -62,6 +81,7 @@ pub extern "C" fn obj2sqlite(
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
     // Legacy .bin/.bin.gz streams only encode vertex arrays without index buffers,
     // so expand indexed OBJ meshes into triangle lists before saving.
@@ -89,6 +109,7 @@ fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn convert_obj_file<F>(
     wavefront_file: *const libc::c_char,
     out_file: *const libc::c_char,
@@ -108,6 +129,7 @@ fn convert_obj_file<F>(
 }
 
 /// `extern void obj2bin(const char* wavefront, const char* filename);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
     convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
@@ -116,6 +138,7 @@ pub extern "C" fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const l
 }
 
 /// `extern void obj2compressed(const char* wavefront, const char* filename);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn obj2compressed(
     wavefront_file: *const libc::c_char,
@@ -129,6 +152,7 @@ pub extern "C" fn obj2compressed(
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn create_display(
     screen_width: i32,
@@ -146,6 +170,7 @@ pub extern "C" fn create_display(
     Box::new(display)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn create_hidden_display(
     screen_width: i32,
@@ -163,6 +188,7 @@ pub extern "C" fn create_hidden_display(
     Box::new(display)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn free_display(ptr: *mut Display) {
     if !ptr.is_null() {
@@ -171,6 +197,7 @@ pub extern "C" fn free_display(ptr: *mut Display) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn thread_sleep(ms: i32) {
     if ms > 0 {
@@ -178,11 +205,13 @@ pub extern "C" fn thread_sleep(ms: i32) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn thread_yield() {
     std::thread::yield_now();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn window_hide(display: *const Display) {
     if let Some(d) = unsafe { display.as_ref() } {
@@ -190,6 +219,7 @@ pub extern "C" fn window_hide(display: *const Display) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn window_show(display: *const Display) {
     if let Some(d) = unsafe { display.as_ref() } {
@@ -307,9 +337,9 @@ mod tests {
 
         let mut scratch = crate::scenegraph::CullScratch::default();
         let mut visible_into = Vec::new();
-        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        bvh.collect_visible_into(&graph, &frustum, &mut scratch, &mut visible_into);
         assert_eq!(visible, visible_into);
-        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible_into);
+        bvh.collect_visible_into(&graph, &frustum, &mut scratch, &mut visible_into);
         assert_eq!(visible, visible_into);
     }
 

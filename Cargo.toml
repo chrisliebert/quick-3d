@@ -34,8 +34,14 @@ cmake = "0.1"
 genbind = { git = "https://github.com/chrisliebert/rust-genbind", tag = "v0.2.2" }
 
 [features]
-# no features by default
-default = []
+# Native windowing + Vulkan rendering stack. `default` enables it on native
+# targets; wasm32 builds must pass `--no-default-features` (ash 0.38 + winit
+# do not compile for wasm32; see B-043/B-045).
+default = ["native-gpu"]
+native-gpu = ["dep:ash", "ash-loaded", "dep:ash-window", "dep:winit", "dep:raw-window-handle"]
+ash-loaded = ["ash?/loaded"]
+# WASM export bindings (B-044): opt-in so native default builds stay unchanged.
+wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook"]
 
 # obj2sqlite/scenebuilder uses stdc++ and sqlite
 sqlite = ["rusqlite"]
@@ -51,16 +57,34 @@ crate-type = ["dylib", "staticlib", "rlib"]
 [[example]]
 name = "example"
 path = "examples/basic.rs"
+required-features = ["native-gpu"]
+
+# WASM export example (B-044): builds with `cargo build --lib --target
+# wasm32-unknown-unknown --no-default-features` plus the wasm feature set.
+[[example]]
+name = "wasm_triangle"
+path = "examples-wasm/src/lib.rs"
+crate-type = ["cdylib"]
+required-features = ["wasm-export"]
 
 [[bench]]
 name = "core_bench"
 harness = false
 
 [dependencies]
-ash = "0.38"
-ash-window = "0.13"
-winit = "0.30"
-raw-window-handle = "0.6"
+# WASM export bindings (B-044), enabled by the `wasm-export` feature.
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["console", "Document", "Element", "HtmlCanvasElement", "Window", "WebGl2RenderingContext", "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation"] }
+console_error_panic_hook = { version = "0.1", optional = true }
+
+# Native Vulkan/windowing stack: ash 0.38 + default `loaded` feature pull
+# libloading, which fails to compile for wasm32 (B-043/B-045); gated by
+# the `native-gpu` feature (default on native targets).
+ash = { version = "0.38", optional = true }
+ash-window = { version = "0.13", optional = true }
+winit = { version = "0.30", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 glam = { version = "0.25", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }
@@ -70,6 +94,29 @@ serde = { version = "1.0", features = ["derive"] }
 frustum_query = { version = "0.1.4", features = ["simd"] }
 tobj = "4.0"
 rusqlite = { version = "0.43", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Native Metal bindings (GH #23 / B-034): macOS host targets only.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError"] }
+objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer", "objc2-metal"] }
+objc2-metal = { version = "0.3", features = [
+	"MTLDevice",
+	"MTLCommandQueue",
+	"MTLCommandBuffer",
+	"MTLCommandEncoder",
+	"MTLBlitCommandEncoder",
+	"MTLRenderCommandEncoder",
+	"MTLRenderPass",
+	"MTLTexture",
+	"MTLBuffer",
+	"MTLDepthStencil",
+	"MTLLibrary",
+	"MTLPixelFormat",
+	"MTLTypes",
+] }
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+raw-window-metal = "1.1"
 
 [profile.dev.package."*"]
 opt-level = 2

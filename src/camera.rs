@@ -162,6 +162,7 @@ impl Camera {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn map_camera<F>(camera: *mut Camera, op: F) -> Box<Camera>
 where
     F: FnOnce(&Camera) -> Camera,
@@ -172,6 +173,7 @@ where
 }
 
 /// `extern Camera camera_look_at(float screen_width, float screen_height, float px, float py, float pz, float tx, float ty, float tz);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_look_at(
     screen_width: libc::c_float,
@@ -192,6 +194,7 @@ pub extern "C" fn camera_look_at(
 }
 
 /// `extern Camera camera_set_aspect(Camera camera, float screen_width, float screen_height);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_set_aspect(
     camera: *mut Camera,
@@ -202,42 +205,49 @@ pub extern "C" fn camera_set_aspect(
 }
 
 /// `extern Camera camera_aim(Camera camera, double x, double y);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_aim(camera: *mut Camera, x: libc::c_double, y: libc::c_double) -> Box<Camera> {
     map_camera(camera, |c| c.aim(x, y))
 }
 
 /// `extern Camera camera_move_forward(Camera camera, float amount);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_move_forward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
     map_camera(camera, |c| c.move_forward(amount))
 }
 
 /// `extern Camera camera_move_backward(Camera camera, float amount);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_move_backward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
     map_camera(camera, |c| c.move_backward(amount))
 }
 
 /// `extern Camera camera_move_left(Camera camera, float amount);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_move_left(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
     map_camera(camera, |c| c.move_left(amount))
 }
 
 /// `extern Camera camera_move_right(Camera camera, float amount);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_move_right(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
     map_camera(camera, |c| c.move_right(amount))
 }
 
 /// `extern Camera create_camera(float screen_width, float screen_height);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn create_camera(screen_width: f32, screen_height: f32) -> Box<Camera> {
     Box::new(Camera::new(screen_width, screen_height))
 }
 
 /// `extern void free_camera(Camera memory);`
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn free_camera(ptr: *mut Camera) {
     if !ptr.is_null() {

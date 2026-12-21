@@ -55,3 +55,23 @@ jobs:
 
       - name: Run headless tests
         run: cargo test
+
+  build-and-test-macos:
+    name: Build & Test (macOS, Metal)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (stable, Edition 2021)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check library and examples
+        run: cargo check --examples
+
+      - name: Run headless tests (Metal backend)
+        run: cargo test
