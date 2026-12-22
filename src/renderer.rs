@@ -6785,6 +6785,566 @@ pub extern "C" fn renderer_is_skybox_enabled(renderer: *const Renderer) -> bool 
     unsafe { renderer.as_ref() }.is_some_and(Renderer::is_skybox_enabled)
 }
 
+#[inline]
+fn opt_texture_id(index: libc::c_int, generation: libc::c_int) -> Option<TextureId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(TextureId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn opt_material_id(index: libc::c_int, generation: libc::c_int) -> Option<MaterialId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(MaterialId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn opt_mesh_id(index: libc::c_int, generation: libc::c_int) -> Option<MeshId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(MeshId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn decode_alpha_mode(alpha_mode: libc::c_int, alpha_cutoff: libc::c_float) -> AlphaMode {
+    match alpha_mode {
+        1 => AlphaMode::Mask(alpha_cutoff),
+        2 => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_material_desc_from_ffi(
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+) -> MaterialDesc {
+    let name_str = if name.is_null() {
+        String::new()
+    } else {
+        crate::cstr_to_string(name, "name")
+    };
+    MaterialDesc {
+        name: name_str,
+        diffuse: [diffuse_r, diffuse_g, diffuse_b],
+        albedo_texture: opt_texture_id(albedo_idx, albedo_gen),
+        normal_texture: opt_texture_id(normal_idx, normal_gen),
+        roughness_texture: opt_texture_id(rough_idx, rough_gen),
+        metallic_texture: opt_texture_id(metal_idx, metal_gen),
+        metallic_factor,
+        roughness_factor,
+        opacity,
+        alpha_mode: decode_alpha_mode(alpha_mode, alpha_cutoff),
+        uv_scale: [uv_scale_x, uv_scale_y],
+        uv_offset: [uv_offset_x, uv_offset_y],
+    }
+}
+
+/// Upload an RGBA8 GPU texture (`linear = false` for sRGB albedo, `linear = true` for
+/// linear normal/roughness/metallic maps). Returns the texture slot index (`>= 0`) and
+/// writes its generation to `out_generation` if non-null, or returns `-1` on error.
+#[no_mangle]
+pub extern "C" fn renderer_upload_texture(
+    renderer: *mut Renderer,
+    name: *const libc::c_char,
+    rgba: *const libc::c_void,
+    width: libc::c_int,
+    height: libc::c_int,
+    linear: bool,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return -1;
+    };
+    if rgba.is_null() || width <= 0 || height <= 0 {
+        return -1;
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return -1;
+    };
+    let name_str = if name.is_null() {
+        String::new()
+    } else {
+        crate::cstr_to_string(name, "name")
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), byte_len) };
+    let color_space = if linear {
+        TextureColorSpace::Linear
+    } else {
+        TextureColorSpace::Srgb
+    };
+    match renderer.upload_texture_with_color_space(
+        name_str,
+        pixels,
+        width as u32,
+        height as u32,
+        color_space,
+    ) {
+        Ok(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Remove a dynamically uploaded texture by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_texture(
+    renderer: *mut Renderer,
+    index: libc::c_int,
+    generation: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(id) = opt_texture_id(index, generation) else {
+        return false;
+    };
+    renderer.remove_texture(id).is_ok()
+}
+
+/// Register a runtime PBR material. `alpha_mode`: `0 = Opaque`, `1 = Mask`, `2 = Blend`.
+/// Texture indices `< 0` mean no texture bound for that slot.
+/// Returns the material slot index (`>= 0`) and writes its generation to `out_generation`, or `-1` on error.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn renderer_add_material(
+    renderer: *mut Renderer,
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return -1;
+    };
+    let desc = build_material_desc_from_ffi(
+        name,
+        diffuse_r,
+        diffuse_g,
+        diffuse_b,
+        metallic_factor,
+        roughness_factor,
+        opacity,
+        alpha_mode,
+        alpha_cutoff,
+        uv_scale_x,
+        uv_scale_y,
+        uv_offset_x,
+        uv_offset_y,
+        albedo_idx,
+        albedo_gen,
+        normal_idx,
+        normal_gen,
+        rough_idx,
+        rough_gen,
+        metal_idx,
+        metal_gen,
+    );
+    match renderer.add_material(desc) {
+        Ok(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Update an existing live PBR material in place. Returns `true` on success.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn renderer_update_material(
+    renderer: *mut Renderer,
+    id_index: libc::c_int,
+    id_generation: libc::c_int,
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(id) = opt_material_id(id_index, id_generation) else {
+        return false;
+    };
+    let desc = build_material_desc_from_ffi(
+        name,
+        diffuse_r,
+        diffuse_g,
+        diffuse_b,
+        metallic_factor,
+        roughness_factor,
+        opacity,
+        alpha_mode,
+        alpha_cutoff,
+        uv_scale_x,
+        uv_scale_y,
+        uv_offset_x,
+        uv_offset_y,
+        albedo_idx,
+        albedo_gen,
+        normal_idx,
+        normal_gen,
+        rough_idx,
+        rough_gen,
+        metal_idx,
+        metal_gen,
+    );
+    renderer.update_material(id, desc).is_ok()
+}
+
+/// Remove a live PBR material by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_material(
+    renderer: *mut Renderer,
+    index: libc::c_int,
+    generation: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(id) = opt_material_id(index, generation) else {
+        return false;
+    };
+    renderer.remove_material(id).is_ok()
+}
+
+/// Look up a live PBR material by name. Returns its slot index (`>= 0`) and writes
+/// its generation to `out_generation` if non-null, or returns `-1` if not found.
+#[no_mangle]
+pub extern "C" fn renderer_material_id_by_name(
+    renderer: *const Renderer,
+    name: *const libc::c_char,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+        return -1;
+    };
+    if name.is_null() {
+        return -1;
+    }
+    let name_str = crate::cstr_to_string(name, "name");
+    match renderer.material_id_by_name(&name_str) {
+        Some(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Assign a runtime PBR material to a live mesh. Pass `mat_index < 0` to clear.
+#[no_mangle]
+pub extern "C" fn renderer_set_mesh_material(
+    renderer: *mut Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    mat_index: libc::c_int,
+    mat_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    let mat_id = opt_material_id(mat_index, mat_gen);
+    renderer.set_mesh_material(mesh_id, mat_id).is_ok()
+}
+
+/// Look up a live mesh by name. Returns its slot index (`>= 0`) and writes its
+/// generation to `out_generation` if non-null, or returns `-1` if not found.
+#[no_mangle]
+pub extern "C" fn renderer_mesh_id_by_name(
+    renderer: *const Renderer,
+    name: *const libc::c_char,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+        return -1;
+    };
+    if name.is_null() {
+        return -1;
+    }
+    let name_str = crate::cstr_to_string(name, "name");
+    match renderer.mesh_id_by_name(&name_str) {
+        Some(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Update a live mesh's transform from 16 column-major floats. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_set_mesh_transform(
+    renderer: *mut Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    matrix_col_major: *const libc::c_float,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    if matrix_col_major.is_null() {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(matrix_col_major, 16) };
+    let mat = Mat4::from_cols_slice(slice);
+    renderer.set_mesh_transform(mesh_id, mat).is_ok()
+}
+
+/// Remove a live mesh by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_mesh(
+    renderer: *mut Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    renderer.remove_mesh(mesh_id).is_ok()
+}
+
+/// Set hardware instancing transforms (`instance_count` × 16 column-major floats).
+/// Passing `instance_count == 0` clears custom instances. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_set_mesh_instances(
+    renderer: *mut Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    matrices_col_major: *const libc::c_float,
+    instance_count: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    if instance_count < 0 {
+        return false;
+    }
+    if instance_count == 0 {
+        return renderer.clear_mesh_instances(mesh_id).is_ok();
+    }
+    if matrices_col_major.is_null() {
+        return false;
+    }
+    let Some(total_floats) = (instance_count as usize).checked_mul(16) else {
+        return false;
+    };
+    let raw = unsafe { std::slice::from_raw_parts(matrices_col_major, total_floats) };
+    let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+    renderer.set_mesh_instances(mesh_id, &transforms).is_ok()
+}
+
+/// Clear custom hardware instances from a live mesh. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_clear_mesh_instances(
+    renderer: *mut Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    renderer.clear_mesh_instances(mesh_id).is_ok()
+}
+
+/// Return the active instance count for a live mesh (`1` if non-instanced, `-1` if stale).
+#[no_mangle]
+pub extern "C" fn renderer_mesh_instance_count(
+    renderer: *const Renderer,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+        return -1;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return -1;
+    };
+    renderer
+        .mesh_instance_count(mesh_id)
+        .map(|c| c as libc::c_int)
+        .unwrap_or(-1)
+}
+
+/// Clear any active editor overlay batch.
+#[no_mangle]
+pub extern "C" fn renderer_clear_overlay(renderer: *const Renderer) {
+    if let Some(renderer) = unsafe { renderer.as_ref() } {
+        renderer.clear_overlay();
+    }
+}
+
+/// Cast a picking ray through normalized device coordinates `(ndc_x, ndc_y)` in `[-1, 1]`.
+/// Returns the hit mesh slot index (`>= 0`) and writes generation/distance to the optional
+/// out pointers, or returns `-1` on miss.
+#[no_mangle]
+pub extern "C" fn renderer_pick_ray(
+    renderer: *const Renderer,
+    camera: *const Camera,
+    ndc_x: libc::c_float,
+    ndc_y: libc::c_float,
+    out_mesh_gen: *mut libc::c_int,
+    out_distance: *mut libc::c_float,
+) -> libc::c_int {
+    let (Some(renderer), Some(camera)) = (unsafe { renderer.as_ref() }, unsafe { camera.as_ref() })
+    else {
+        return -1;
+    };
+    match renderer.pick_ray(camera, ndc_x, ndc_y) {
+        Some((mesh_id, hit)) => {
+            if !out_mesh_gen.is_null() {
+                unsafe { *out_mesh_gen = mesh_id.generation() as libc::c_int };
+            }
+            if !out_distance.is_null() {
+                unsafe { *out_distance = hit.distance };
+            }
+            mesh_id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Resize the renderer swapchain/surface to `(width, height)`. Returns `true` if resized.
+#[no_mangle]
+pub extern "C" fn renderer_resize(
+    renderer: *const Renderer,
+    width: libc::c_int,
+    height: libc::c_int,
+) -> bool {
+    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+        return false;
+    };
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    renderer
+        .resize(width as u32, height as u32)
+        .unwrap_or(false)
+}
+
+/// Render a frame using an explicit pixel extent `(width, height)`. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_render_with_extent(
+    renderer: *const Renderer,
+    shader: *const Shader,
+    camera: *const Camera,
+    width: libc::c_int,
+    height: libc::c_int,
+) -> bool {
+    let (Some(renderer), Some(shader), Some(camera)) = (
+        unsafe { renderer.as_ref() },
+        unsafe { shader.as_ref() },
+        unsafe { camera.as_ref() },
+    ) else {
+        return false;
+    };
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    renderer
+        .render_with_extent(shader, camera, width as u32, height as u32)
+        .is_ok()
+}
+
 #[no_mangle]
 pub extern "C" fn free_renderer(ptr: *mut Renderer) {
     if !ptr.is_null() {

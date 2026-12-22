@@ -40,6 +40,23 @@ EXPECTED_EXPORTS = (
     "create_renderer_from_db_loader",
     "renderer_set_skybox_enabled",
     "renderer_is_skybox_enabled",
+    "renderer_upload_texture",
+    "renderer_remove_texture",
+    "renderer_add_material",
+    "renderer_update_material",
+    "renderer_remove_material",
+    "renderer_material_id_by_name",
+    "renderer_set_mesh_material",
+    "renderer_mesh_id_by_name",
+    "renderer_set_mesh_transform",
+    "renderer_remove_mesh",
+    "renderer_set_mesh_instances",
+    "renderer_clear_mesh_instances",
+    "renderer_mesh_instance_count",
+    "renderer_clear_overlay",
+    "renderer_pick_ray",
+    "renderer_resize",
+    "renderer_render_with_extent",
     "render",
     "free_renderer",
     "shader_default",
@@ -251,6 +268,46 @@ def verify_hidden_display_vulkan(scene_path: Path) -> None:
         q3d.renderer_set_skybox_enabled(renderer, False)
         assert q3d.renderer_is_skybox_enabled(renderer) is False
         q3d.renderer_set_skybox_enabled(renderer, True)
+
+        # Exercise new v0.2.0+ C ABI: linear/sRGB textures, runtime PBR materials,
+        # mesh lookup, instancing, ray picking, overlay clear, and render_with_extent.
+        albedo = q3d.renderer_upload_texture(renderer, "py_albedo", b"\xff\x80\x40\xff", 1, 1, linear=False)
+        normal = q3d.renderer_upload_texture(renderer, "py_normal", b"\x80\x80\xff\xff", 1, 1, linear=True)
+        assert albedo is not None and normal is not None
+        mat = q3d.renderer_add_material(
+            renderer,
+            "py_pbr",
+            diffuse=(0.9, 0.5, 0.2),
+            metallic_factor=1.0,
+            roughness_factor=0.35,
+            opacity=1.0,
+            alpha_mode=0,
+            albedo_tex=albedo,
+            normal_tex=normal,
+        )
+        assert mat is not None
+        assert q3d.renderer_material_id_by_name(renderer, "py_pbr") == mat
+        assert q3d.renderer_update_material(
+            renderer, mat, "py_pbr", diffuse=(0.5, 0.8, 0.9), metallic_factor=0.5, roughness_factor=0.5,
+            albedo_tex=albedo, normal_tex=normal,
+        )
+        mesh = q3d.renderer_mesh_id_by_name(renderer, "Torus")
+        if mesh is not None:
+            assert q3d.renderer_set_mesh_material(renderer, mesh, mat)
+            assert q3d.renderer_mesh_instance_count(renderer, mesh[0], mesh[1]) == 1
+            ident = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0]
+            assert q3d.renderer_set_mesh_instances(renderer, mesh, ident + ident)
+            assert q3d.renderer_mesh_instance_count(renderer, mesh[0], mesh[1]) == 2
+            assert q3d.renderer_clear_mesh_instances(renderer, mesh[0], mesh[1])
+            assert q3d.renderer_mesh_instance_count(renderer, mesh[0], mesh[1]) == 1
+        q3d.renderer_clear_overlay(renderer)
+        _ = q3d.renderer_pick_ray(renderer, camera, 0.0, 0.0)
+        assert q3d.renderer_render_with_extent(renderer, shader, camera, width, height)
+        assert q3d.renderer_remove_material(renderer, mat[0], mat[1])
+        assert not q3d.renderer_remove_material(renderer, mat[0], mat[1])
+        assert q3d.renderer_remove_texture(renderer, normal[0], normal[1])
+        assert q3d.renderer_remove_texture(renderer, albedo[0], albedo[1])
+
         q3d.render(renderer, shader, camera, display)
         q3d.render(renderer, custom_shader, camera, display)
         q3d.free_renderer(renderer)

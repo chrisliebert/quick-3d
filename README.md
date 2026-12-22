@@ -30,7 +30,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
 | **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, PNG/JPEG/TGA/BMP decoding (`dbloader`), duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
-| **Language Bindings (`ffi/`)** | Modernized (C, Python, Lua, Java) · Legacy (C#) | 52-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), and [`ffi/Java`](ffi/Java) bindings; [`ffi/CSharp`](ffi/CSharp) remains legacy ([FFI guide](docs/ffi.md)). |
+| **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET) | 69-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java), and [`ffi/DotNet`](ffi/DotNet/README.md) bindings ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
 | **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus `wasm32-unknown-unknown` builds. |
 | **Apple Metal Backend** | Active (Lit + Skybox + Alpha) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new`, `from_window_handle`, and `from_raw_handles` on macOS): `CAMetalLayer`, triple-buffered command/uniform rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, runtime MSL shaders, and `CullBvh`/`RenderStats`; shadows, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
@@ -38,13 +38,13 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 
 ## Language Bindings (`ffi/`)
 
-`quick-3d` exposes 52 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples):
+`quick-3d` exposes 69 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples):
 
 - **C11 ([`ffi/C`](ffi/C)):** CMake (`>= 3.16`) static or shared linking; verify with `cargo test --manifest-path ffi/C/Cargo.toml`.
 - **Python 3 ([`ffi/Python`](ffi/Python)):** SWIG wrapper with automatic `ctypes` fallback; verify with `python -B ffi/Python/test.py --headless` or `cargo test --manifest-path ffi/Python/Cargo.toml`.
 - **Lua / LuaJIT ([`ffi/Lua`](ffi/Lua/README.md)):** LuaJIT `ffi.cdef` or SWIG module; verify with `cargo test --manifest-path ffi/Lua/Cargo.toml`.
-- **Java 11 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI; verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
-- **C# ([`ffi/CSharp`](ffi/CSharp)):** Historical 2016 SWIG scaffolding (legacy; not updated to `quick3d.h` v0.2.0).
+- **Java 25 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI; verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
+- **.NET 11 / C# ([`ffi/DotNet`](ffi/DotNet/README.md)):** Zero-SWIG source-generated `[LibraryImport]` P/Invoke + `IDisposable` wrappers; verify with `dotnet run --project ffi/DotNet/Quick3D.Tests`.
 
 ---
 

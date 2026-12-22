@@ -9,3 +9,5 @@ __pycache__/
 .gradle/
 *.class
 target-wasm/
+ffi/DotNet/**/bin/
+ffi/DotNet/**/obj/

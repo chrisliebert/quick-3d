@@ -67,6 +67,23 @@ _FUNCTION_NAMES = (
     "create_renderer_from_db_loader",
     "renderer_set_skybox_enabled",
     "renderer_is_skybox_enabled",
+    "renderer_upload_texture",
+    "renderer_remove_texture",
+    "renderer_add_material",
+    "renderer_update_material",
+    "renderer_remove_material",
+    "renderer_material_id_by_name",
+    "renderer_set_mesh_material",
+    "renderer_mesh_id_by_name",
+    "renderer_set_mesh_transform",
+    "renderer_remove_mesh",
+    "renderer_set_mesh_instances",
+    "renderer_clear_mesh_instances",
+    "renderer_mesh_instance_count",
+    "renderer_clear_overlay",
+    "renderer_pick_ray",
+    "renderer_resize",
+    "renderer_render_with_extent",
     "render",
     "free_renderer",
     # Shader
@@ -278,6 +295,48 @@ if not _try_load_swig_backend():
     _c_create_renderer_from_db_loader = _bind("create_renderer_from_db_loader", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
     _c_renderer_set_skybox_enabled = _bind("renderer_set_skybox_enabled", [ctypes.c_void_p, ctypes.c_bool], None)
     _c_renderer_is_skybox_enabled = _bind("renderer_is_skybox_enabled", [ctypes.c_void_p], ctypes.c_bool)
+    _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_add_material = _bind(
+        "renderer_add_material",
+        [
+            ctypes.c_void_p, ctypes.c_char_p,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+        ],
+        ctypes.c_int,
+    )
+    _c_renderer_update_material = _bind(
+        "renderer_update_material",
+        [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ],
+        ctypes.c_bool,
+    )
+    _c_renderer_remove_material = _bind("renderer_remove_material", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_material_id_by_name = _bind("renderer_material_id_by_name", [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_set_mesh_material = _bind("renderer_set_mesh_material", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_mesh_id_by_name = _bind("renderer_mesh_id_by_name", [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_set_mesh_transform = _bind("renderer_set_mesh_transform", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)], ctypes.c_bool)
+    _c_renderer_remove_mesh = _bind("renderer_remove_mesh", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_mesh_instances = _bind("renderer_set_mesh_instances", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_bool)
+    _c_renderer_clear_mesh_instances = _bind("renderer_clear_mesh_instances", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_mesh_instance_count = _bind("renderer_mesh_instance_count", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+    _c_renderer_clear_overlay = _bind("renderer_clear_overlay", [ctypes.c_void_p], None)
+    _c_renderer_pick_ray = _bind("renderer_pick_ray", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)], ctypes.c_int)
+    _c_renderer_resize = _bind("renderer_resize", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_render_with_extent = _bind("renderer_render_with_extent", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_render = _bind("render", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], None)
     _c_free_renderer = _bind("free_renderer", [ctypes.c_void_p], None)
 
@@ -430,6 +489,208 @@ if not _try_load_swig_backend():
 
     def renderer_is_skybox_enabled(renderer: int) -> bool:
         return bool(_c_renderer_is_skybox_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_upload_texture(
+        renderer: int,
+        name: Union[str, bytes],
+        rgba: Union[bytes, bytearray, memoryview],
+        width: int,
+        height: int,
+        linear: bool = False,
+    ) -> Optional[tuple[int, int]]:
+        raw = bytes(rgba)
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        out_gen = ctypes.c_int(0)
+        idx = _c_renderer_upload_texture(
+            _require_handle(renderer, "renderer"),
+            _cstr(name),
+            ctypes.cast(buf, ctypes.c_void_p),
+            int(width),
+            int(height),
+            bool(linear),
+            ctypes.byref(out_gen),
+        )
+        return None if idx < 0 else (int(idx), int(out_gen.value))
+
+    def renderer_remove_texture(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_remove_texture(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_add_material(
+        renderer: int,
+        name: Union[str, bytes],
+        diffuse: tuple[float, float, float] = (0.8, 0.8, 0.8),
+        metallic_factor: float = 0.0,
+        roughness_factor: float = 0.85,
+        opacity: float = 1.0,
+        alpha_mode: int = 0,
+        alpha_cutoff: float = 0.5,
+        uv_scale: tuple[float, float] = (1.0, 1.0),
+        uv_offset: tuple[float, float] = (0.0, 0.0),
+        albedo_tex: Optional[tuple[int, int]] = None,
+        normal_tex: Optional[tuple[int, int]] = None,
+        roughness_tex: Optional[tuple[int, int]] = None,
+        metallic_tex: Optional[tuple[int, int]] = None,
+    ) -> Optional[tuple[int, int]]:
+        a_i, a_g = albedo_tex if albedo_tex is not None else (-1, -1)
+        n_i, n_g = normal_tex if normal_tex is not None else (-1, -1)
+        r_i, r_g = roughness_tex if roughness_tex is not None else (-1, -1)
+        m_i, m_g = metallic_tex if metallic_tex is not None else (-1, -1)
+        out_gen = ctypes.c_int(0)
+        idx = _c_renderer_add_material(
+            _require_handle(renderer, "renderer"),
+            _cstr(name),
+            float(diffuse[0]), float(diffuse[1]), float(diffuse[2]),
+            float(metallic_factor), float(roughness_factor), float(opacity),
+            int(alpha_mode), float(alpha_cutoff),
+            float(uv_scale[0]), float(uv_scale[1]),
+            float(uv_offset[0]), float(uv_offset[1]),
+            int(a_i), int(a_g), int(n_i), int(n_g),
+            int(r_i), int(r_g), int(m_i), int(m_g),
+            ctypes.byref(out_gen),
+        )
+        return None if idx < 0 else (int(idx), int(out_gen.value))
+
+    def renderer_update_material(
+        renderer: int,
+        material_id: tuple[int, int],
+        name: Union[str, bytes],
+        diffuse: tuple[float, float, float] = (0.8, 0.8, 0.8),
+        metallic_factor: float = 0.0,
+        roughness_factor: float = 0.85,
+        opacity: float = 1.0,
+        alpha_mode: int = 0,
+        alpha_cutoff: float = 0.5,
+        uv_scale: tuple[float, float] = (1.0, 1.0),
+        uv_offset: tuple[float, float] = (0.0, 0.0),
+        albedo_tex: Optional[tuple[int, int]] = None,
+        normal_tex: Optional[tuple[int, int]] = None,
+        roughness_tex: Optional[tuple[int, int]] = None,
+        metallic_tex: Optional[tuple[int, int]] = None,
+    ) -> bool:
+        a_i, a_g = albedo_tex if albedo_tex is not None else (-1, -1)
+        n_i, n_g = normal_tex if normal_tex is not None else (-1, -1)
+        r_i, r_g = roughness_tex if roughness_tex is not None else (-1, -1)
+        m_i, m_g = metallic_tex if metallic_tex is not None else (-1, -1)
+        return bool(_c_renderer_update_material(
+            _require_handle(renderer, "renderer"),
+            int(material_id[0]), int(material_id[1]),
+            _cstr(name),
+            float(diffuse[0]), float(diffuse[1]), float(diffuse[2]),
+            float(metallic_factor), float(roughness_factor), float(opacity),
+            int(alpha_mode), float(alpha_cutoff),
+            float(uv_scale[0]), float(uv_scale[1]),
+            float(uv_offset[0]), float(uv_offset[1]),
+            int(a_i), int(a_g), int(n_i), int(n_g),
+            int(r_i), int(r_g), int(m_i), int(m_g),
+        ))
+
+    def renderer_remove_material(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_remove_material(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_material_id_by_name(renderer: int, name: Union[str, bytes]) -> Optional[tuple[int, int]]:
+        out_gen = ctypes.c_int(0)
+        idx = _c_renderer_material_id_by_name(_require_handle(renderer, "renderer"), _cstr(name), ctypes.byref(out_gen))
+        return None if idx < 0 else (int(idx), int(out_gen.value))
+
+    def renderer_set_mesh_material(
+        renderer: int,
+        mesh_id: tuple[int, int],
+        material_id: Optional[tuple[int, int]],
+    ) -> bool:
+        mat_i, mat_g = material_id if material_id is not None else (-1, -1)
+        return bool(_c_renderer_set_mesh_material(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            int(mat_i), int(mat_g),
+        ))
+
+    def renderer_mesh_id_by_name(renderer: int, name: Union[str, bytes]) -> Optional[tuple[int, int]]:
+        out_gen = ctypes.c_int(0)
+        idx = _c_renderer_mesh_id_by_name(_require_handle(renderer, "renderer"), _cstr(name), ctypes.byref(out_gen))
+        return None if idx < 0 else (int(idx), int(out_gen.value))
+
+    def renderer_set_mesh_transform(
+        renderer: int,
+        mesh_id: tuple[int, int],
+        matrix_col_major: list[float] | tuple[float, ...],
+    ) -> bool:
+        if len(matrix_col_major) != 16:
+            raise ValueError("matrix_col_major must contain exactly 16 floats")
+        arr = (ctypes.c_float * 16)(*(float(x) for x in matrix_col_major))
+        return bool(_c_renderer_set_mesh_transform(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            arr,
+        ))
+
+    def renderer_remove_mesh(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_remove_mesh(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_set_mesh_instances(
+        renderer: int,
+        mesh_id: tuple[int, int],
+        matrices_col_major: list[float] | tuple[float, ...],
+    ) -> bool:
+        count = len(matrices_col_major) // 16
+        if len(matrices_col_major) % 16 != 0:
+            raise ValueError("matrices_col_major length must be a multiple of 16")
+        if count == 0:
+            return bool(_c_renderer_set_mesh_instances(
+                _require_handle(renderer, "renderer"),
+                int(mesh_id[0]), int(mesh_id[1]),
+                None, 0,
+            ))
+        arr = (ctypes.c_float * len(matrices_col_major))(*(float(x) for x in matrices_col_major))
+        return bool(_c_renderer_set_mesh_instances(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            arr, count,
+        ))
+
+    def renderer_clear_mesh_instances(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_clear_mesh_instances(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_mesh_instance_count(renderer: int, index: int, generation: int) -> int:
+        return int(_c_renderer_mesh_instance_count(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_clear_overlay(renderer: int) -> None:
+        _c_renderer_clear_overlay(_require_handle(renderer, "renderer"))
+
+    def renderer_pick_ray(
+        renderer: int,
+        camera: int,
+        ndc_x: float,
+        ndc_y: float,
+    ) -> Optional[tuple[int, int, float]]:
+        out_gen = ctypes.c_int(0)
+        out_dist = ctypes.c_float(0.0)
+        idx = _c_renderer_pick_ray(
+            _require_handle(renderer, "renderer"),
+            _require_handle(camera, "camera"),
+            float(ndc_x),
+            float(ndc_y),
+            ctypes.byref(out_gen),
+            ctypes.byref(out_dist),
+        )
+        return None if idx < 0 else (int(idx), int(out_gen.value), float(out_dist.value))
+
+    def renderer_resize(renderer: int, width: int, height: int) -> bool:
+        return bool(_c_renderer_resize(_require_handle(renderer, "renderer"), int(width), int(height)))
+
+    def renderer_render_with_extent(
+        renderer: int,
+        shader: int,
+        camera: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        return bool(_c_renderer_render_with_extent(
+            _require_handle(renderer, "renderer"),
+            _require_handle(shader, "shader"),
+            _require_handle(camera, "camera"),
+            int(width),
+            int(height),
+        ))
 
     def render(renderer: int, shader: int, camera: int, display: int) -> None:
         _c_render(

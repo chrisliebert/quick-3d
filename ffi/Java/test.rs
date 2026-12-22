@@ -63,6 +63,8 @@ mod tests {
             (_, "Display*") | ("Display", _) => String::from("SWIGTYPE_p_Display"),
             (_, "ConsoleInput*") | ("ConsoleInput", _) => String::from("SWIGTYPE_p_ConsoleInput"),
             (_, "EventBuffer*") | ("EventBuffer", _) => String::from("SWIGTYPE_p_EventBuffer"),
+            (_, "int*") => String::from("SWIGTYPE_p_int"),
+            (_, "float*") => String::from("SWIGTYPE_p_float"),
             (_, "void*") => String::from("SWIGTYPE_p_void"),
             _ => panic!("Unsupported C ABI type in quick3d.h for Java SWIG mapping: {}", norm),
         }
@@ -267,6 +269,8 @@ mod tests {
             "SWIGTYPE_p_Display",
             "SWIGTYPE_p_ConsoleInput",
             "SWIGTYPE_p_EventBuffer",
+            "SWIGTYPE_p_int",
+            "SWIGTYPE_p_float",
         ] {
             let swig_type_path = stub_dir.join(format!("{}.java", swig_class));
             fs::write(
@@ -390,8 +394,8 @@ mod tests {
         let decls = parse_c_declarations(&header_src);
         assert_eq!(
             decls.len(),
-            52,
-            "Expected 52 C ABI declarations in quick3d.h, found {}",
+            69,
+            "Expected 69 C ABI declarations in quick3d.h, found {}",
             decls.len()
         );
         let keycodes = parse_keycode_variants(&header_src);
