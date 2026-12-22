@@ -56,7 +56,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 * **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs))
 * **Linux / Windows / Android (Vulkan 1.2):** Vulkan 1.2 capable GPU or software ICD for running examples
 * **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
-* **CMake + C/C++ compiler + SQLite3** *(optional — only required when enabling `--features sqlite`)*
+* **SQLite3 library** *(optional — only required when enabling `--features sqlite` for `rusqlite`)*
 
 ### Building and Running Tests
 
@@ -141,8 +141,6 @@ All example models, textures, shaders, and bundled third-party data in this repo
 | `ffi/Lua/textures/debug.png`, `ffi/Lua/textures/DEFAULT_BLANK_TEXTURE.png` | `128×128` grayscale checkerboard debug texture and `8×8` white placeholder texture | Created by Chris Liebert for `quick-3d` (`test.bin.gz` / `ffi/Lua` example assets). |
 | `shaders.db` | Legacy SQLite GLSL shader table (`110`–`450`, `300 es`) | Authored by Chris Liebert (`Copyright (C) 2016 Chris Liebert` in `shaders.db` `info` table). |
 | `shaders/skybox.vert`, `shaders/skybox.frag` | Procedural daytime atmospheric skybox & cloud shader | Authored for `quick-3d` using continuous domain-warped wave FBM and 2-tap directional sun cloud shading (no lattice cells or external textures required). |
-| `dependencies/tinyobjloader/` | Bundled C++ Wavefront OBJ parser (used by `--features sqlite` / FFI C++ helpers) | Syoyo Fujita and contributors — MIT License (`dependencies/tinyobjloader/tiny_obj_loader.h`). |
-| `dependencies/obj2sqlite/glm/` | Bundled C++ OpenGL Mathematics headers (used by `--features sqlite` / `obj2sqlite`) | G-Truc Creation ([glm.g-truc.net](https://glm.g-truc.net/)) — MIT License (`dependencies/obj2sqlite/glm/glm.hpp`). |
 
 ### Beach Demo Data (gitignored — not in the repo)
 

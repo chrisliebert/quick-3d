@@ -13,6 +13,7 @@ include = [
 	"src/common.rs",
 	"src/dbloader.rs",
 	"src/display.rs",
+	"src/formats.rs",
 	"src/gamepad.rs",
 	"src/input.rs",
 	"src/lib.rs",
@@ -34,7 +35,6 @@ license-file = "LICENSE"
 build = "build.rs"
 
 [build-dependencies]
-cmake = "0.1"
 genbind = { git = "https://github.com/chrisliebert/rust-genbind", tag = "v0.2.2" }
 
 [features]
@@ -47,11 +47,52 @@ ash-loaded = ["ash?/loaded"]
 # WASM export bindings (B-044): opt-in so native default builds stay unchanged.
 wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook"]
 
-# obj2sqlite/scenebuilder uses stdc++ and sqlite
+# SQLite scene/shader loader and pure-Rust obj2sqlite export
 sqlite = ["rusqlite"]
 
 # Optional libgamepad C FFI bindings (see dependencies/libgamepad)
 gamepad = []
+
+# Optional pure-Rust 3D model / scene format loaders (permissive licenses)
+format-gltf = ["dep:gltf"]
+format-fbx = ["dep:fbxcel"]
+format-dae = ["dep:dae-parser"]
+format-usd = ["dep:openusd"]
+format-stl = ["dep:stl_io"]
+format-ply = ["dep:ply-rs-bw"]
+format-blend = ["dep:blend"]
+format-3mf = ["dep:threemf"]
+
+# Optional pure-Rust texture / container format loaders (permissive licenses)
+format-ktx2 = ["dep:ktx2"]
+image-webp = ["image/webp"]
+image-hdr = ["image/hdr"]
+image-tiff = ["image/tiff"]
+image-exr = ["image/exr"]
+image-dds = ["image/dds"]
+image-qoi = ["image/qoi"]
+
+# Convenience feature bundles
+all-model-formats = [
+	"format-gltf",
+	"format-fbx",
+	"format-dae",
+	"format-usd",
+	"format-stl",
+	"format-ply",
+	"format-blend",
+	"format-3mf",
+]
+all-image-formats = [
+	"format-ktx2",
+	"image-webp",
+	"image-hdr",
+	"image-tiff",
+	"image-exr",
+	"image-dds",
+	"image-qoi",
+]
+all-formats = ["all-model-formats", "all-image-formats"]
 
 [lib]
 name = "quick3d"
@@ -98,6 +139,17 @@ serde = { version = "1.0", features = ["derive"] }
 frustum_query = { version = "0.1.4", features = ["simd"] }
 tobj = "4.0"
 rusqlite = { version = "0.43", optional = true }
+
+# Optional pure-Rust 3D model / scene formats
+gltf = { version = "1.4", optional = true }
+fbxcel = { version = "0.9", optional = true }
+dae-parser = { version = "0.11", optional = true }
+openusd = { version = "0.6", optional = true }
+stl_io = { version = "0.11", optional = true }
+ply-rs-bw = { version = "4.0", optional = true }
+blend = { version = "0.9", optional = true }
+threemf = { version = "0.8", optional = true }
+ktx2 = { version = "0.5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native Metal bindings (GH #23 / B-034): macOS host targets only.

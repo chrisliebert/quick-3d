@@ -1,0 +1,22 @@
+# cargo-deny license policy for quick-3d
+# Usage: cargo deny check licenses
+#
+# Blocks GPL, LGPL, AGPL, and other unapproved licenses by default:
+# anything not listed in `allow` is rejected.
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+ignore = true

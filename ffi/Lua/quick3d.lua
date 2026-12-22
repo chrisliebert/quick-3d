@@ -234,31 +234,18 @@ function quick3d_read_console_buffer(console)
   return raw
 end
 
--- Load LUA code from a string
+-- Compile a Lua source string into a callable function across Lua 5.1-5.4+.
+-- Returns nil, err on syntax errors so eval() can retry as an expression.
 function load_string(command)
-  -- Load code in a way that supports multiple versions of LUA
-  -- See http://stackoverflow.com/questions/9268954/lua-pass-context-into-loadstring
-  
-  if (setenv or setfenv) and loadstring then
-    -- Lua 5.1/5.2
-    local context = {}
-    setmetatable(context, { __index = _G })
-    context.string = string
-    context.table = table
-    local f = loadstring(command)
-    if f == nil then return nil end
-    -- The enviroment must be set in order to access the scripts global variables
-    if setenv then
-      setenv(f, context)
-    elseif setfenv then
-      setfenv(1, context)
-    end
-    return f
-  else
-    -- Lua >= 5.3
-    local f = load(command, "function() " ..command .. " end", "t", _ENV)
-    return f
+  if loadstring and setfenv then
+    -- Lua 5.1 / LuaJIT
+    local chunk, err = loadstring(command)
+    if chunk == nil then return nil, err end
+    setfenv(chunk, _G)
+    return chunk
   end
+  -- Lua 5.2+
+  return load(command, "=(eval)", "t", _ENV)
 end
 
 -- Ensure stdout is captured in all threads

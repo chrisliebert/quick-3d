@@ -13,6 +13,7 @@ pub mod common;
 pub mod dbloader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+pub mod formats;
 #[cfg(feature = "gamepad")]
 pub mod gamepad;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,23 +49,16 @@ pub(crate) fn cstr_to_string(_ptr: *const std::os::raw::c_char, label: &str) -> 
     panic!("quick-3d C-string FFI is unavailable on wasm32 targets")
 }
 
-#[cfg(feature = "sqlite")]
-#[link(name = "tinyobjloader", kind = "static")]
-#[link(name = "scenebuilder", kind = "static")]
-#[link(name = "stdc++")]
-extern "C" {
-    fn wavefrontToSQLite(wavefront_file: *const libc::c_char, database_file: *const libc::c_char);
-}
-
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[no_mangle]
 pub extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
     database_file: *const libc::c_char,
 ) {
-    assert!(!wavefront_file.is_null(), "wavefront_file pointer must not be null");
-    assert!(!database_file.is_null(), "database_file pointer must not be null");
-    unsafe { wavefrontToSQLite(wavefront_file, database_file) };
+    let filename1 = cstr_to_string(wavefront_file, "wavefront_file");
+    let filename2 = cstr_to_string(database_file, "database_file");
+    dbloader::obj_to_sqlite(&filename1, &filename2)
+        .unwrap_or_else(|e| panic!("Unable to convert {} to {}: {:?}", filename1, filename2, e));
 }
 
 #[cfg(not(any(feature = "sqlite", target_arch = "wasm32")))]

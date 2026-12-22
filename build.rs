@@ -66,12 +66,5 @@ fn generate_quick3d_header() {
 }
 
 fn main() {
-    #[cfg(feature = "sqlite")]
-    {
-        let dst = cmake::Config::new("dependencies").build();
-        println!("cargo:rustc-link-search=dependencies");
-        println!("cargo:rustc-link-search=native={}", dst.display());
-    }
-
     generate_quick3d_header();
 }
