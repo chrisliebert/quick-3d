@@ -12,7 +12,6 @@ defects, computes inter-frame motion metrics, and produces a structured report.
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import json
 import os
 import re
@@ -22,161 +21,279 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
+if sys.platform == "win32":
+    from ctypes import wintypes
 
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_LBUTTONDOWN = 0x0201
-WM_LBUTTONUP = 0x0202
-WM_MOUSEMOVE = 0x0200
-VK_ESCAPE = 0x1B
-VK_W = 0x57
-VK_A = 0x41
-VK_S = 0x53
-VK_D = 0x44
-VK_I = 0x49
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
 
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ('biSize', wintypes.DWORD),
-        ('biWidth', wintypes.LONG),
-        ('biHeight', wintypes.LONG),
-        ('biPlanes', wintypes.WORD),
-        ('biBitCount', wintypes.WORD),
-        ('biCompression', wintypes.DWORD),
-        ('biSizeImage', wintypes.DWORD),
-        ('biXPelsPerMeter', wintypes.LONG),
-        ('biYPelsPerMeter', wintypes.LONG),
-        ('biClrUsed', wintypes.DWORD),
-        ('biClrImportant', wintypes.DWORD)
-    ]
+    WM_KEYDOWN = 0x0100
+    WM_KEYUP = 0x0101
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+    WM_MOUSEMOVE = 0x0200
+    VK_ESCAPE = 0x1B
+    VK_W = 0x57
+    VK_A = 0x41
+    VK_S = 0x53
+    VK_D = 0x44
+    VK_I = 0x49
 
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ('biSize', wintypes.DWORD),
+            ('biWidth', wintypes.LONG),
+            ('biHeight', wintypes.LONG),
+            ('biPlanes', wintypes.WORD),
+            ('biBitCount', wintypes.WORD),
+            ('biCompression', wintypes.DWORD),
+            ('biSizeImage', wintypes.DWORD),
+            ('biXPelsPerMeter', wintypes.LONG),
+            ('biYPelsPerMeter', wintypes.LONG),
+            ('biClrUsed', wintypes.DWORD),
+            ('biClrImportant', wintypes.DWORD)
+        ]
 
-def find_app_window(pid: int, timeout: float = 20.0) -> wintypes.HWND:
-    """Find the quick-3d example window ('Rust Window') for the given pid."""
-    start = time.time()
-    found_hwnd = None
+    def find_app_window(pid: int, timeout: float = 20.0):
+        """Find the quick-3d example window ('Rust Window') for the given pid."""
+        start = time.time()
+        found_hwnd = None
 
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
-    def enum_cb(hwnd, lparam):
-        nonlocal found_hwnd
-        p = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-        if p.value == pid:
-            length = user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value.lower()
-            if 'rust window' in title or 'quick3d' in title or 'quick-3d' in title:
-                found_hwnd = hwnd
-                return False
-        return True
+        def enum_cb(hwnd, lparam):
+            nonlocal found_hwnd
+            p = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+            if p.value == pid:
+                length = user32.GetWindowTextLengthW(hwnd)
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.lower()
+                if 'rust window' in title or 'quick3d' in title or 'quick-3d' in title:
+                    found_hwnd = hwnd
+                    return False
+            return True
 
-    cb = WNDENUMPROC(enum_cb)
-    while time.time() - start < timeout:
-        user32.EnumWindows(cb, 0)
-        if found_hwnd and user32.IsWindowVisible(found_hwnd):
-            return found_hwnd
+        cb = WNDENUMPROC(enum_cb)
+        while time.time() - start < timeout:
+            user32.EnumWindows(cb, 0)
+            if found_hwnd and user32.IsWindowVisible(found_hwnd):
+                return found_hwnd
+            time.sleep(0.3)
+        return None
+
+    def focus_and_get_size(hwnd):
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
         time.sleep(0.3)
-    return None
+        rect = wintypes.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rect))
+        return rect.right - rect.left, rect.bottom - rect.top
 
+    def ensure_focused(hwnd):
+        pass
 
-def capture_window(hwnd: wintypes.HWND, output_path: Path) -> bool:
-    rect = wintypes.RECT()
-    user32.GetClientRect(hwnd, ctypes.byref(rect))
-    w = rect.right - rect.left
-    h = rect.bottom - rect.top
-    if w <= 0 or h <= 0:
-        return False
+    def capture_window(hwnd, output_path: Path) -> bool:
+        rect = wintypes.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rect))
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 0 or h <= 0:
+            return False
 
-    hdc_window = user32.GetDC(hwnd)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
-    hbm = gdi32.CreateCompatibleBitmap(hdc_window, w, h)
-    gdi32.SelectObject(hdc_mem, hbm)
+        hdc_window = user32.GetDC(hwnd)
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
+        hbm = gdi32.CreateCompatibleBitmap(hdc_window, w, h)
+        gdi32.SelectObject(hdc_mem, hbm)
 
-    # PrintWindow with PW_RENDERFULLCONTENT (2) to capture hardware-rendered GL content
-    user32.PrintWindow(hwnd, hdc_mem, 2)
+        # PrintWindow with PW_RENDERFULLCONTENT (2) to capture hardware-rendered GL content
+        user32.PrintWindow(hwnd, hdc_mem, 2)
 
-    bi = BITMAPINFOHEADER()
-    bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bi.biWidth = w
-    bi.biHeight = -h  # top-down
-    bi.biPlanes = 1
-    bi.biBitCount = 32
-    bi.biCompression = 0
+        bi = BITMAPINFOHEADER()
+        bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bi.biWidth = w
+        bi.biHeight = -h  # top-down
+        bi.biPlanes = 1
+        bi.biBitCount = 32
+        bi.biCompression = 0
 
-    buf_size = w * h * 4
-    buf = (ctypes.c_char * buf_size)()
-    gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf, ctypes.byref(bi), 0)
+        buf_size = w * h * 4
+        buf = (ctypes.c_char * buf_size)()
+        gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf, ctypes.byref(bi), 0)
 
-    gdi32.DeleteObject(hbm)
-    gdi32.DeleteDC(hdc_mem)
-    user32.ReleaseDC(hwnd, hdc_window)
+        gdi32.DeleteObject(hbm)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(hwnd, hdc_window)
 
-    try:
-        import numpy as np
-        from PIL import Image
-        arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 4))
-        rgb = arr[:, :, [2, 1, 0]]  # BGRA -> RGB
-        Image.fromarray(rgb).save(output_path)
-        return True
-    except Exception as e:
-        print(f"capture_window: failed to encode frame: {e}")
-        return False
+        try:
+            import numpy as np
+            from PIL import Image
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 4))
+            rgb = arr[:, :, [2, 1, 0]]  # BGRA -> RGB
+            Image.fromarray(rgb).save(output_path)
+            return True
+        except Exception as e:
+            print(f"capture_window: failed to encode frame: {e}")
+            return False
 
+    def _key_lparam(scancode: int, extended: bool, is_up: bool) -> int:
+        extended_flag = (1 << 24) if extended else 0
+        if is_up:
+            return 1 | (scancode << 16) | extended_flag | (1 << 30) | (1 << 31)
+        return 1 | (scancode << 16) | extended_flag
 
-def _key_lparam(scancode: int, extended: bool, is_up: bool) -> int:
-    extended_flag = (1 << 24) if extended else 0
-    if is_up:
-        return 1 | (scancode << 16) | extended_flag | (1 << 30) | (1 << 31)
-    return 1 | (scancode << 16) | extended_flag
+    def send_key_down(hwnd, vk_code: int):
+        scancode = user32.MapVirtualKeyW(vk_code, 0)
+        user32.PostMessageW(hwnd, WM_KEYDOWN, vk_code, _key_lparam(scancode, False, False))
 
+    def send_key_up(hwnd, vk_code: int):
+        scancode = user32.MapVirtualKeyW(vk_code, 0)
+        user32.PostMessageW(hwnd, WM_KEYUP, vk_code, _key_lparam(scancode, False, True))
 
-def send_key_down(hwnd: wintypes.HWND, vk_code: int):
-    scancode = user32.MapVirtualKeyW(vk_code, 0)
-    user32.PostMessageW(hwnd, WM_KEYDOWN, vk_code, _key_lparam(scancode, False, False))
+    def send_key(hwnd, vk_code: int, hold: float = 0.05):
+        send_key_down(hwnd, vk_code)
+        time.sleep(hold)
+        send_key_up(hwnd, vk_code)
 
+    def send_mouse_down(hwnd, x: int, y: int):
+        lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 0x0001, lparam)
 
-def send_key_up(hwnd: wintypes.HWND, vk_code: int):
-    scancode = user32.MapVirtualKeyW(vk_code, 0)
-    user32.PostMessageW(hwnd, WM_KEYUP, vk_code, _key_lparam(scancode, False, True))
+    def send_mouse_up(hwnd, x: int, y: int):
+        lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
 
+    def send_mouse_move(hwnd, x: int, y: int):
+        lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0x0001, lparam)
 
-def send_key(hwnd: wintypes.HWND, vk_code: int, hold: float = 0.05):
-    send_key_down(hwnd, vk_code)
-    time.sleep(hold)
-    send_key_up(hwnd, vk_code)
+    def mouse_drag_aim(hwnd, start_x: int, start_y: int,
+                       dx: int, dy: int, steps: int = 8):
+        """Simulate a left-button mouse drag to drive Camera::aim."""
+        send_mouse_down(hwnd, start_x, start_y)
+        time.sleep(0.02)
+        for i in range(1, steps + 1):
+            nx = start_x + int(dx * i / steps)
+            ny = start_y + int(dy * i / steps)
+            send_mouse_move(hwnd, nx, ny)
+            time.sleep(0.015)
+        send_mouse_up(hwnd, start_x + dx, start_y + dy)
+        time.sleep(0.05)
 
+elif sys.platform == "darwin":
+    import AppKit
+    import Quartz
 
-def send_mouse_down(hwnd: wintypes.HWND, x: int, y: int):
-    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-    user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 0x0001, lparam)
+    VK_ESCAPE = 0x35
+    VK_W = 0x0D
+    VK_A = 0x00
+    VK_S = 0x01
+    VK_D = 0x02
+    VK_I = 0x22
 
+    def find_app_window(pid: int, timeout: float = 20.0):
+        """Find the quick-3d example window on macOS for the given pid."""
+        start = time.time()
+        while time.time() - start < timeout:
+            wins = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly,
+                Quartz.kCGNullWindowID,
+            ) or []
+            for w in wins:
+                if w.get("kCGWindowOwnerPID") != pid:
+                    continue
+                if w.get("kCGWindowLayer", 0) != 0:
+                    continue
+                bounds = w.get("kCGWindowBounds", {})
+                if bounds.get("Width", 0) > 100 and bounds.get("Height", 0) > 100:
+                    return {
+                        "pid": pid,
+                        "wid": int(w["kCGWindowNumber"]),
+                        "x": float(bounds.get("X", 0)),
+                        "y": float(bounds.get("Y", 0)),
+                        "w": int(bounds.get("Width", 1280)),
+                        "h": int(bounds.get("Height", 720)),
+                    }
+            time.sleep(0.3)
+        return None
 
-def send_mouse_up(hwnd: wintypes.HWND, x: int, y: int):
-    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-    user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
+    def _refresh_mac_bounds(win):
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionIncludingWindow,
+            win["wid"],
+        ) or []
+        for w in wins:
+            if int(w.get("kCGWindowNumber", -1)) == win["wid"]:
+                bounds = w.get("kCGWindowBounds", {})
+                win["x"] = float(bounds.get("X", win["x"]))
+                win["y"] = float(bounds.get("Y", win["y"]))
+                win["w"] = int(bounds.get("Width", win["w"]))
+                win["h"] = int(bounds.get("Height", win["h"]))
+                break
 
+    def focus_and_get_size(win):
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
+        if app is not None:
+            app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+        time.sleep(0.4)
+        _refresh_mac_bounds(win)
+        return win["w"], win["h"]
 
-def send_mouse_move(hwnd: wintypes.HWND, x: int, y: int):
-    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-    user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0x0001, lparam)
+    def ensure_focused(win):
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
+        if app is not None and not app.isActive():
+            app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            time.sleep(0.05)
 
+    def capture_window(win, output_path: Path) -> bool:
+        res = subprocess.run(
+            ["screencapture", "-x", "-o", "-l", str(win["wid"]), str(output_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return res.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0
 
-def mouse_drag_aim(hwnd: wintypes.HWND, start_x: int, start_y: int,
-                   dx: int, dy: int, steps: int = 8):
-    """Simulate a left-button mouse drag to drive Camera::aim."""
-    send_mouse_down(hwnd, start_x, start_y)
-    time.sleep(0.02)
-    for i in range(1, steps + 1):
-        nx = start_x + int(dx * i / steps)
-        ny = start_y + int(dy * i / steps)
-        send_mouse_move(hwnd, nx, ny)
-        time.sleep(0.015)
-    send_mouse_up(hwnd, start_x + dx, start_y + dy)
-    time.sleep(0.05)
+    def send_key_down(win, vk_code: int):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, vk_code, True)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def send_key_up(win, vk_code: int):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, vk_code, False)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def send_key(win, vk_code: int, hold: float = 0.05):
+        send_key_down(win, vk_code)
+        time.sleep(hold)
+        send_key_up(win, vk_code)
+
+    def mouse_drag_aim(win, start_x: int, start_y: int,
+                       dx: int, dy: int, steps: int = 8):
+        """Simulate a left-button mouse drag to drive Camera::aim on macOS."""
+        _refresh_mac_bounds(win)
+        sx = win["x"] + start_x
+        sy = win["y"] + max(40, start_y)
+        down = Quartz.CGEventCreateMouseEvent(
+            None, Quartz.kCGEventLeftMouseDown, (sx, sy), Quartz.kCGMouseButtonLeft
+        )
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        time.sleep(0.02)
+        for i in range(1, steps + 1):
+            nx = sx + dx * i / steps
+            ny = sy + dy * i / steps
+            drag = Quartz.CGEventCreateMouseEvent(
+                None, Quartz.kCGEventLeftMouseDragged, (nx, ny), Quartz.kCGMouseButtonLeft
+            )
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
+            time.sleep(0.015)
+        up = Quartz.CGEventCreateMouseEvent(
+            None, Quartz.kCGEventLeftMouseUp, (sx + dx, sy + dy), Quartz.kCGMouseButtonLeft
+        )
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        time.sleep(0.05)
+
+else:
+    raise SystemExit(f"Unsupported platform for interactive_visual_test.py: {sys.platform}")
 
 
 def build_project(project_root: Path, features_sqlite: bool) -> bool:
@@ -197,18 +314,24 @@ def build_project(project_root: Path, features_sqlite: bool) -> bool:
 
 
 def find_example_exe(project_root: Path) -> Path:
+    suffix = ".exe" if sys.platform == "win32" else ""
     candidates = [
-        project_root / "target" / "debug" / "examples" / "example.exe",
-        project_root / "target" / "release" / "examples" / "example.exe",
+        project_root / "target" / "debug" / "examples" / f"example{suffix}",
+        project_root / "target" / "release" / "examples" / f"example{suffix}",
     ]
     for c in candidates:
-        if c.exists():
+        if c.is_file():
             return c
     # newer cargo may hash the name for examples with the same base name
     examples_dir = project_root / "target" / "debug" / "examples"
     if examples_dir.exists():
         for f in examples_dir.iterdir():
-            if f.name.startswith("example") and f.name.endswith(".exe"):
+            if not f.is_file() or f.name.endswith(".d"):
+                continue
+            if sys.platform == "win32":
+                if f.name.startswith("example") and f.name.endswith(".exe"):
+                    return f
+            elif f.name.startswith("example") and os.access(f, os.X_OK):
                 return f
     return None
 
@@ -254,7 +377,7 @@ def main():
 
     exe_path = find_example_exe(project_root)
     if exe_path is None:
-        print("Error: example.exe not found. Run 'cargo build --examples' first.")
+        print("Error: example binary not found. Run 'cargo build --examples' first.")
         sys.exit(1)
 
     scene_arg = args.scene_file
@@ -277,15 +400,8 @@ def main():
             stdout_file.close()
             sys.exit(1)
 
-        print(f"Found quick-3d window (HWND: {hwnd}). Running {args.duration}s trajectory test...")
-        user32.SetForegroundWindow(hwnd)
-        user32.SetFocus(hwnd)
-        time.sleep(0.3)
-
-        rect = wintypes.RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rect))
-        win_w = rect.right - rect.left
-        win_h = rect.bottom - rect.top
+        print(f"Found quick-3d window ({hwnd}). Running {args.duration}s trajectory test...")
+        win_w, win_h = focus_and_get_size(hwnd)
         center_x = max(200, win_w // 2)
         center_y = max(150, win_h // 2)
 
@@ -311,6 +427,7 @@ def main():
             # Phase 5 (27.0-35.0s): hold I to drive Torus vertical, then S to pull back
             if elapsed - last_nav >= 0.45:
                 last_nav = elapsed
+                ensure_focused(hwnd)
                 if 5.0 <= elapsed < 12.0:
                     # Hold W forward for a brief beat per tick (release resets speed)
                     send_key_down(hwnd, VK_W)
