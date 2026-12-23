@@ -4,7 +4,7 @@
 name = "quick3d"
 version = "0.2.0"
 edition = "2021"
-authors = ["chrisliebert <liebert@pdx.edu>"]
+authors = ["chrisliebert <cbert745@gmail.com>"]
 keywords = ["3D", "Vulkan", "ash", "graphics"]
 description = "A 3D rendering framework written in Rust."
 include = [
@@ -93,6 +93,8 @@ all-image-formats = [
 	"image-qoi",
 ]
 all-formats = ["all-model-formats", "all-image-formats"]
+# Explicit opt-in for integration tests that require downloaded internet fixtures.
+asset-format-e2e = []
 
 [lib]
 name = "quick3d"
@@ -103,6 +105,11 @@ crate-type = ["dylib", "staticlib", "rlib"]
 name = "example"
 path = "examples/basic.rs"
 required-features = ["native-gpu"]
+
+[[test]]
+name = "asset_formats_e2e"
+path = "tests/asset_formats_e2e.rs"
+required-features = ["asset-format-e2e"]
 
 # WASM export example (B-044): builds with `cargo build --lib --target
 # wasm32-unknown-unknown --no-default-features` plus the wasm feature set.

@@ -10,6 +10,7 @@ Usage:
     python scripts/setup_format_test_assets.py
     python scripts/setup_format_test_assets.py --only gltf glb ktx2
     python scripts/setup_format_test_assets.py --verify
+    python scripts/test_format_assets.py
 """
 
 from __future__ import annotations
@@ -36,6 +37,20 @@ class FormatAsset:
 
 
 ASSETS: tuple[FormatAsset, ...] = (
+    FormatAsset(
+        key="obj",
+        filename="cube.obj",
+        feature="built-in (tobj)",
+        url="https://raw.githubusercontent.com/tinyobjloader/tinyobjloader/release/models/cube.obj",
+        source="tinyobjloader models (MIT)",
+    ),
+    FormatAsset(
+        key="mtl",
+        filename="cube.mtl",
+        feature="built-in (tobj)",
+        url="https://raw.githubusercontent.com/tinyobjloader/tinyobjloader/release/models/cube.mtl",
+        source="tinyobjloader models (MIT)",
+    ),
     FormatAsset(
         key="gltf",
         filename="Triangle.gltf",
@@ -148,6 +163,34 @@ ASSETS: tuple[FormatAsset, ...] = (
         url="https://raw.githubusercontent.com/image-rs/image/main/tests/images/qoi/basic-test.qoi",
         source="image-rs/image test images (MIT OR Apache-2.0)",
     ),
+    FormatAsset(
+        key="png",
+        filename="acid2.png",
+        feature="built-in (image/png)",
+        url="https://raw.githubusercontent.com/image-rs/image/main/tests/images/png/transparency/acid2.png",
+        source="image-rs/image test images (MIT OR Apache-2.0)",
+    ),
+    FormatAsset(
+        key="jpeg",
+        filename="test.jpg",
+        feature="built-in (image/jpeg)",
+        url="https://raw.githubusercontent.com/image-rs/image/main/tests/images/jpg/progressive/test.jpg",
+        source="image-rs/image test images (MIT OR Apache-2.0)",
+    ),
+    FormatAsset(
+        key="tga",
+        filename="b5-attrib.tga",
+        feature="built-in (image/tga)",
+        url="https://raw.githubusercontent.com/image-rs/image/main/tests/images/tga/testsuite/b5-attrib.tga",
+        source="image-rs/image test images (MIT OR Apache-2.0)",
+    ),
+    FormatAsset(
+        key="bmp",
+        filename="Info_R8_G8_B8.bmp",
+        feature="built-in (image/bmp)",
+        url="https://raw.githubusercontent.com/image-rs/image/main/tests/images/bmp/images/Info_R8_G8_B8.bmp",
+        source="image-rs/image test images (MIT OR Apache-2.0)",
+    ),
 )
 
 
@@ -174,6 +217,10 @@ def download_asset(asset: FormatAsset, dest: Path, force: bool) -> bool:
         return False
     except urllib.error.URLError as exc:
         print(f"FAIL {asset.key:<6} {exc.reason}: {asset.url}", file=sys.stderr)
+        return False
+
+    if not data:
+        print(f"FAIL {asset.key:<6} empty download: {asset.url}", file=sys.stderr)
         return False
 
     tmp = target.with_suffix(target.suffix + ".part")

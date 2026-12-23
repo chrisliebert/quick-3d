@@ -10,7 +10,7 @@
 //! | `format-gltf` | `gltf` | `MIT OR Apache-2.0` | glTF 2.0 (`.gltf`, `.glb`) |
 //! | `format-fbx` | `fbxcel` | `MIT OR Apache-2.0` | Binary FBX 7.4+ (`.fbx`) |
 //! | `format-dae` | `dae-parser` | `MIT OR Apache-2.0` | COLLADA 1.4.1 (`.dae`) |
-//! | `format-usd` | `openusd` | `MIT` | OpenUSD (`.usda`, `.usdc`, `.usdz`) |
+//! | `format-usd` | `openusd` | `MIT` | USDA text (`.usda`) |
 //! | `format-stl` | `stl_io` | `MIT` | STL ASCII/binary (`.stl`) |
 //! | `format-ply` | `ply-rs-bw` | `MIT` | PLY ASCII/binary (`.ply`) |
 //! | `format-blend` | `blend` | `MIT` | Blender (`.blend`, uncompressed) |
