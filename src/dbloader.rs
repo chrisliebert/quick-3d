@@ -23,13 +23,19 @@ use crate::scene::Scene;
 
 /// Detect an [`image::ImageFormat`] from a texture name or file path extension
 /// (case-insensitive, supporting both `/` and `\` separators).
+///
+/// Returns `None` when the name has no recognized extension. The decoder can
+/// then try content-based format detection.
 pub fn detect_image_format(name_or_path: &str) -> Option<ImageFormat> {
     let file_name = name_or_path.rsplit(['/', '\\']).next()?;
     let ext = Path::new(file_name).extension()?;
     ImageFormat::from_extension(ext)
 }
 
-fn decode_with_png_sanitize(bytes: &[u8], format: Option<ImageFormat>) -> ImageResult<DynamicImage> {
+fn decode_with_png_sanitize(
+    bytes: &[u8],
+    format: Option<ImageFormat>,
+) -> ImageResult<DynamicImage> {
     let try_decode = |buf: &[u8]| match format {
         Some(fmt) => image::load_from_memory_with_format(buf, fmt),
         None => image::load_from_memory(buf),
@@ -44,8 +50,13 @@ fn decode_with_png_sanitize(bytes: &[u8], format: Option<ImageFormat>) -> ImageR
     })
 }
 
-/// Decode raw texture bytes using the file extension from `name_or_path` when recognized,
-/// falling back to header/magic-byte detection when the extension is absent, unknown, or mismatched.
+/// Decode raw texture bytes into an [`image::DynamicImage`].
+///
+/// Uses a recognized extension first, then retries content-based detection if
+/// the extension is absent, unknown, or mismatched. Supply a filename
+/// extension for formats such as TGA that do not have reliably detectable
+/// magic bytes. PNG decoding retries after stripping duplicate `iCCP` chunks
+/// when the initial decode fails.
 pub fn decode_image_bytes(name_or_path: &str, bytes: &[u8]) -> ImageResult<DynamicImage> {
     if let Some(fmt) = detect_image_format(name_or_path) {
         match decode_with_png_sanitize(bytes, Some(fmt)) {
@@ -61,12 +72,18 @@ pub fn decode_image_bytes(name_or_path: &str, bytes: &[u8]) -> ImageResult<Dynam
     decode_with_png_sanitize(bytes, None)
 }
 
-/// Decode an [`ImageBlob`] using its `name` extension, falling back to content sniffing.
+/// Decode an [`ImageBlob`] using its `name` extension, falling back to content
+/// sniffing.
+///
+/// This returns decoded CPU pixels; it does not perform a GPU upload.
 pub fn decode_image_blob(blob: &ImageBlob) -> ImageResult<DynamicImage> {
     decode_image_bytes(&blob.name, &blob.image)
 }
 
-/// SQLite database loader for scenes and shaders.
+/// Optional SQLite database reader for Quick3D scenes and legacy shader tables.
+///
+/// Available scene/shader methods require the crate's `sqlite` feature. This
+/// is Quick3D's schema, not a general-purpose 3D asset database reader.
 pub struct DBLoader {
     #[allow(dead_code)]
     filename: String,
@@ -93,6 +110,10 @@ pub struct SceneNodeTableRow {
 
 #[cfg(feature = "sqlite")]
 impl DBLoader {
+    /// Create a reader for an existing Quick3D SQLite database file.
+    ///
+    /// Requires the `sqlite` feature. This checks that the path exists; schema
+    /// errors are reported by the subsequent load operation.
     pub fn new(filename: &str) -> Result<DBLoader, DBLoaderError> {
         if !Path::new(filename).exists() {
             return Err(DBLoaderError::IoError(Error::new(
@@ -105,6 +126,10 @@ impl DBLoader {
         })
     }
 
+    /// Load a scene from Quick3D's legacy SQLite scene tables.
+    ///
+    /// The schema stores unindexed mesh vertices and a limited material
+    /// subset; it does not restore mesh transforms or modern PBR fields.
     pub fn load_scene(&self) -> Result<Scene, DBLoaderError> {
         let conn = Connection::open(Path::new(&self.filename)).map_err(DBLoaderError::DBError)?;
 
@@ -166,16 +191,19 @@ impl DBLoader {
         let scene_node_iter = scene_node_stmt
             .query_map(params![], |row| {
                 let material_id: i32 = row.get(1)?;
-                Ok((material_id, SceneNodeTableRow {
-                    name: row.get(0)?,
-                    material_index: material_id.saturating_sub(1) as usize,
-                    start_position: row.get(2)?,
-                    end_position: row.get(3)?,
-                    radius: row.get(4)?,
-                    center_x: row.get(5)?,
-                    center_y: row.get(6)?,
-                    center_z: row.get(7)?,
-                }))
+                Ok((
+                    material_id,
+                    SceneNodeTableRow {
+                        name: row.get(0)?,
+                        material_index: material_id.saturating_sub(1) as usize,
+                        start_position: row.get(2)?,
+                        end_position: row.get(3)?,
+                        radius: row.get(4)?,
+                        center_x: row.get(5)?,
+                        center_y: row.get(6)?,
+                        center_z: row.get(7)?,
+                    },
+                ))
             })
             .map_err(DBLoaderError::DBError)?;
 
@@ -235,6 +263,10 @@ impl DBLoader {
         })
     }
 
+    /// Load vertex and fragment shader text for a name and GLSL version.
+    ///
+    /// Reads the legacy `shader` and `shader_version` tables; this is unrelated
+    /// to model/texture import.
     pub fn load_shader_sources(
         &self,
         name: &str,
@@ -269,38 +301,294 @@ impl DBLoader {
     }
 }
 
+/// Save a [`Scene`] into the SQLite database format consumed by [`DBLoader::load_scene`].
+///
+/// The legacy schema is lossy for current scenes: indexed meshes are expanded
+/// into vertices, mesh transforms are not saved, and modern PBR/alpha material
+/// fields are not represented.
+#[cfg(feature = "sqlite")]
+pub fn save_scene_to_sqlite(scene: &Scene, db_path: &Path) -> Result<(), DBLoaderError> {
+    if scene.meshes.is_empty() {
+        return Err(DBLoaderError::InvalidData(
+            "Cannot save empty scene with no meshes to SQLite".to_string(),
+        ));
+    }
+
+    let mut conn = Connection::open(db_path).map_err(DBLoaderError::DBError)?;
+    let tx = conn.transaction().map_err(DBLoaderError::DBError)?;
+
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS vertex;
+         DROP TABLE IF EXISTS scene_node;
+         DROP TABLE IF EXISTS material;
+         DROP TABLE IF EXISTS texture;
+         CREATE TABLE vertex(
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             px REAL NOT NULL,
+             py REAL NOT NULL,
+             pz REAL NOT NULL,
+             nx REAL NOT NULL,
+             ny REAL NOT NULL,
+             nz REAL NOT NULL,
+             tu REAL NOT NULL,
+             tv REAL NOT NULL
+         );
+         CREATE TABLE scene_node(
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             name TEXT,
+             material_id INTEGER,
+             start_position INTEGER NOT NULL,
+             end_position INTEGER NOT NULL,
+             radius REAL NOT NULL,
+             center_x REAL NOT NULL,
+             center_y REAL NOT NULL,
+             center_z REAL NOT NULL
+         );
+         CREATE TABLE material(
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             name TEXT,
+             normal_texname TEXT,
+             dissolve REAL,
+             diffuse_r REAL,
+             diffuse_g REAL,
+             diffuse_b REAL,
+             transmittance_r REAL,
+             transmittance_g REAL,
+             transmittance_b REAL,
+             emission_r REAL,
+             emission_g REAL,
+             emission_b REAL,
+             shininess REAL,
+             specular_texname TEXT,
+             specular_r REAL,
+             specular_g REAL,
+             specular_b REAL,
+             diffuse_texname TEXT,
+             ambient_r REAL,
+             ambient_g REAL,
+             ambient_b REAL,
+             ior REAL,
+             ambient_texname TEXT,
+             illum INTEGER
+         );
+         CREATE TABLE texture(
+             name TEXT PRIMARY KEY NOT NULL,
+             image BLOB NOT NULL
+         );",
+    )
+    .map_err(DBLoaderError::DBError)?;
+
+    {
+        let mut mat_stmt = tx
+            .prepare(
+                "INSERT INTO material(
+                     name, normal_texname, dissolve,
+                     diffuse_r, diffuse_g, diffuse_b,
+                     transmittance_r, transmittance_g, transmittance_b,
+                     emission_r, emission_g, emission_b,
+                     shininess, specular_texname,
+                     specular_r, specular_g, specular_b,
+                     diffuse_texname,
+                     ambient_r, ambient_g, ambient_b,
+                     ior, ambient_texname, illum
+                 ) VALUES (
+                     ?1, ?2, ?3,
+                     ?4, ?5, ?6,
+                     0.0, 0.0, 0.0,
+                     0.0, 0.0, 0.0,
+                     ?7, '',
+                     0.0, 0.0, 0.0,
+                     ?8,
+                     0.0, 0.0, 0.0,
+                     1.0, '', 0
+                 )",
+            )
+            .map_err(DBLoaderError::DBError)?;
+
+        for mat in &scene.materials {
+            let shininess = ((1.0 - mat.roughness_factor.clamp(0.0, 1.0)) * 128.0) as f64;
+            mat_stmt
+                .execute(params![
+                    mat.name,
+                    mat.normal_texname,
+                    mat.opacity as f64,
+                    mat.diffuse[0] as f64,
+                    mat.diffuse[1] as f64,
+                    mat.diffuse[2] as f64,
+                    shininess,
+                    mat.diffuse_texname,
+                ])
+                .map_err(DBLoaderError::DBError)?;
+        }
+    }
+
+    {
+        let mut vert_stmt = tx
+            .prepare(
+                "INSERT INTO vertex(px, py, pz, nx, ny, nz, tu, tv) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(DBLoaderError::DBError)?;
+        let mut node_stmt = tx
+            .prepare(
+                "INSERT INTO scene_node(\
+                     name, material_id, start_position, end_position, \
+                     radius, center_x, center_y, center_z\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(DBLoaderError::DBError)?;
+
+        let mut cursor: usize = 0;
+        for mesh in &scene.meshes {
+            if mesh.material_index >= scene.materials.len() {
+                return Err(DBLoaderError::InvalidData(format!(
+                    "Mesh '{}' references out-of-bounds material index {} (materials: {})",
+                    mesh.name,
+                    mesh.material_index,
+                    scene.materials.len()
+                )));
+            }
+
+            let start_pos = i32::try_from(cursor).map_err(|_| {
+                DBLoaderError::InvalidData("Vertex count exceeds i32 maximum".to_string())
+            })?;
+
+            let mut mesh_vert_count: usize = 0;
+            if mesh.indices.is_empty() {
+                for v in &mesh.vertices {
+                    vert_stmt
+                        .execute(params![
+                            v.position[0] as f64,
+                            v.position[1] as f64,
+                            v.position[2] as f64,
+                            v.normal[0] as f64,
+                            v.normal[1] as f64,
+                            v.normal[2] as f64,
+                            v.texcoord[0] as f64,
+                            v.texcoord[1] as f64,
+                        ])
+                        .map_err(DBLoaderError::DBError)?;
+                    mesh_vert_count += 1;
+                }
+            } else {
+                for &idx in &mesh.indices {
+                    let v = mesh.vertices.get(idx as usize).ok_or_else(|| {
+                        DBLoaderError::InvalidData(format!(
+                            "Mesh '{}' index {} out of bounds (vertices: {})",
+                            mesh.name,
+                            idx,
+                            mesh.vertices.len()
+                        ))
+                    })?;
+                    vert_stmt
+                        .execute(params![
+                            v.position[0] as f64,
+                            v.position[1] as f64,
+                            v.position[2] as f64,
+                            v.normal[0] as f64,
+                            v.normal[1] as f64,
+                            v.normal[2] as f64,
+                            v.texcoord[0] as f64,
+                            v.texcoord[1] as f64,
+                        ])
+                        .map_err(DBLoaderError::DBError)?;
+                    mesh_vert_count += 1;
+                }
+            }
+
+            cursor = cursor
+                .checked_add(mesh_vert_count)
+                .ok_or_else(|| DBLoaderError::InvalidData("Vertex count overflow".to_string()))?;
+            let end_pos = i32::try_from(cursor).map_err(|_| {
+                DBLoaderError::InvalidData("Vertex count exceeds i32 maximum".to_string())
+            })?;
+            let material_id = i32::try_from(mesh.material_index + 1).map_err(|_| {
+                DBLoaderError::InvalidData("Material id exceeds i32 maximum".to_string())
+            })?;
+
+            node_stmt
+                .execute(params![
+                    mesh.name,
+                    material_id,
+                    start_pos,
+                    end_pos,
+                    mesh.radius as f64,
+                    mesh.center[0] as f64,
+                    mesh.center[1] as f64,
+                    mesh.center[2] as f64,
+                ])
+                .map_err(DBLoaderError::DBError)?;
+        }
+
+        if cursor == 0 {
+            return Err(DBLoaderError::InvalidData(
+                "Cannot save scene with no vertices to SQLite".to_string(),
+            ));
+        }
+    }
+
+    {
+        let mut tex_stmt = tx
+            .prepare("INSERT OR REPLACE INTO texture(name, image) VALUES (?1, ?2)")
+            .map_err(DBLoaderError::DBError)?;
+        for blob in &scene.images {
+            tex_stmt
+                .execute(params![blob.name, blob.image])
+                .map_err(DBLoaderError::DBError)?;
+        }
+    }
+
+    tx.commit().map_err(DBLoaderError::DBError)?;
+    Ok(())
+}
+
+/// Convert a Wavefront `.obj` file into Quick3D's SQLite scene database.
+///
+/// The OBJ is parsed with `tobj`; SQLite access is provided by `rusqlite`.
+/// The output follows the legacy schema limitations documented by
+/// [`save_scene_to_sqlite`].
+#[cfg(feature = "sqlite")]
+pub fn obj_to_sqlite(wavefront_path: &str, database_path: &str) -> Result<(), DBLoaderError> {
+    let scene = Scene::from_obj_file(wavefront_path).map_err(|e| {
+        DBLoaderError::InvalidData(format!("Failed to load OBJ '{}': {}", wavefront_path, e))
+    })?;
+    save_scene_to_sqlite(&scene, Path::new(database_path))
+}
+
 #[cfg(feature = "sqlite")]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_db_loader(ptr: *mut DBLoader) {
-    if !ptr.is_null() {
-        let box_ptr: Box<DBLoader> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_db_loader(handle: u64) {
+    crate::ffi_handles::remove::<DBLoader>(handle, crate::ffi_handles::DB_LOADER);
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_db_loader(_ptr: *mut libc::c_void) {
-    panic!("The SQLite feature is not enabled");
-}
+pub extern "C" fn free_db_loader(_handle: u64) {}
 
 #[cfg(feature = "sqlite")]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DBLoader> {
-    assert!(!filename_cstr.is_null(), "filename pointer must not be null");
+/// # Safety
+/// `filename_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> u64 {
+    assert!(
+        !filename_cstr.is_null(),
+        "filename pointer must not be null"
+    );
     let filename = unsafe { CStr::from_ptr(filename_cstr).to_string_lossy().into_owned() };
     let dbloader = DBLoader::new(&filename).expect("Unable to create database loader");
     println!("Loaded {}", &filename);
-    Box::new(dbloader)
+    crate::ffi_handles::insert(crate::ffi_handles::DB_LOADER, dbloader)
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> Box<libc::c_void> {
+/// # Safety
+/// `filename_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> u64 {
     panic!("The SQLite feature is not enabled");
 }
 
@@ -335,13 +623,19 @@ mod tests {
         assert_eq!(detect_image_format("albedo.png"), Some(ImageFormat::Png));
         assert_eq!(detect_image_format("TEXTURE.PNG"), Some(ImageFormat::Png));
         assert_eq!(detect_image_format("wood.jpg"), Some(ImageFormat::Jpeg));
-        assert_eq!(detect_image_format("DIR/SUB/PHOTO.JPG"), Some(ImageFormat::Jpeg));
+        assert_eq!(
+            detect_image_format("DIR/SUB/PHOTO.JPG"),
+            Some(ImageFormat::Jpeg)
+        );
         assert_eq!(
             detect_image_format("textures\\chair\\Wood.JPEG"),
             Some(ImageFormat::Jpeg)
         );
         assert_eq!(detect_image_format("decal.tga"), Some(ImageFormat::Tga));
-        assert_eq!(detect_image_format("models\\Mask.TGA"), Some(ImageFormat::Tga));
+        assert_eq!(
+            detect_image_format("models\\Mask.TGA"),
+            Some(ImageFormat::Tga)
+        );
         assert_eq!(detect_image_format("ui.bmp"), Some(ImageFormat::Bmp));
         assert_eq!(detect_image_format("Hud.BmP"), Some(ImageFormat::Bmp));
 
@@ -442,7 +736,8 @@ mod tests {
         let iccp_chunk = build_png_chunk(b"iCCP", iccp_payload);
         let bad_second_iccp = build_png_chunk(b"iCCP", b"bad");
 
-        let mut dup_png = Vec::with_capacity(png_bytes.len() + iccp_chunk.len() + bad_second_iccp.len());
+        let mut dup_png =
+            Vec::with_capacity(png_bytes.len() + iccp_chunk.len() + bad_second_iccp.len());
         dup_png.extend_from_slice(&png_bytes[..33]);
         dup_png.extend_from_slice(&iccp_chunk);
         dup_png.extend_from_slice(&bad_second_iccp);
@@ -455,5 +750,63 @@ mod tests {
         let decoded = decode_image_bytes("textures/dup_iccp.PNG", &dup_png)
             .expect("decode_image_bytes should decode PNG with duplicate iCCP chunks");
         assert_eq!(decoded.to_rgba8().as_raw(), expected_rgba.as_raw());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn test_save_and_load_scene_sqlite_roundtrip() {
+        let (_rgba, png_bytes) = encode_test_rgba(ImageFormat::Png);
+        let scene = Scene {
+            materials: vec![Material::new("mat'0", [0.25, 0.5, 0.75], "albedo.png")],
+            meshes: vec![Mesh {
+                name: "tri'mesh".to_string(),
+                vertices: vec![
+                    Vertex8f32 {
+                        position: [0.0, 0.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        texcoord: [0.0, 0.0],
+                    },
+                    Vertex8f32 {
+                        position: [1.0, 0.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        texcoord: [1.0, 0.0],
+                    },
+                    Vertex8f32 {
+                        position: [0.0, 1.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        texcoord: [0.0, 1.0],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                material_index: 0,
+                radius: 1.0,
+                center: [0.25, 0.25, 0.0],
+                matrix: RefCell::new(Mat4::IDENTITY),
+            }],
+            images: vec![ImageBlob {
+                name: "albedo.png".to_string(),
+                image: png_bytes.clone(),
+            }],
+        };
+
+        let db_path =
+            std::env::temp_dir().join(format!("quick3d_roundtrip_{}.db", std::process::id()));
+        save_scene_to_sqlite(&scene, &db_path).expect("save_scene_to_sqlite should succeed");
+        let loaded = DBLoader::new(db_path.to_str().unwrap())
+            .expect("DBLoader::new should open written DB")
+            .load_scene()
+            .expect("DBLoader::load_scene should read written DB");
+        let _ = std::fs::remove_file(&db_path);
+
+        assert_eq!(loaded.materials.len(), 1);
+        assert_eq!(loaded.materials[0].name, "mat'0");
+        assert_eq!(loaded.materials[0].diffuse, [0.25, 0.5, 0.75]);
+        assert_eq!(loaded.materials[0].diffuse_texname, "albedo.png");
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_eq!(loaded.meshes[0].name, "tri'mesh");
+        assert_eq!(loaded.meshes[0].vertices.len(), 3);
+        assert_eq!(loaded.meshes[0].material_index, 0);
+        assert_eq!(loaded.images.len(), 1);
+        assert_eq!(loaded.images[0].image, png_bytes);
     }
 }

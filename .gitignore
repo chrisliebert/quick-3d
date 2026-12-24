@@ -11,3 +11,4 @@ __pycache__/
 target-wasm/
 ffi/DotNet/**/bin/
 ffi/DotNet/**/obj/
+.claude/settings.json

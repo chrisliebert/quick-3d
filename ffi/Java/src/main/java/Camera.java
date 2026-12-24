@@ -2,10 +2,10 @@
 
 public class Camera extends Quick3DNativeWrapper {
 
-	private SWIGTYPE_p_Camera data = null;
+	private long data;
 
-	private Camera(SWIGTYPE_p_Camera ptr) {
-		if (ptr == null) {
+	private Camera(long ptr) {
+		if (ptr == 0) {
 			throw new IllegalStateException("Failed to create quick3d Camera");
 		}
 		this.data = ptr;
@@ -30,24 +30,27 @@ public class Camera extends Quick3DNativeWrapper {
 		);
 	}
 
-	private SWIGTYPE_p_Camera requireOpen() {
-		return requireOpen(data);
+	private long requireOpen() {
+		if (data == 0) {
+			throw new IllegalStateException("Camera has already been disposed");
+		}
+		return data;
 	}
 
-	public SWIGTYPE_p_Camera getPointer() {
+	public long getPointer() {
 		return data;
 	}
 
 	@Override
 	public boolean isDisposed() {
-		return data == null;
+		return data == 0;
 	}
 
 	@Override
 	public void dispose() {
-		if (data != null) {
+		if (data != 0) {
 			quick3dwrapper.free_camera(data);
-			data = null;
+			data = 0;
 		}
 	}
 

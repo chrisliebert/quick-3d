@@ -8,21 +8,21 @@ import java.nio.file.Paths;
 public class Shader extends Quick3DNativeWrapper {
 
 	private final Display display;
-	private SWIGTYPE_p_Shader data = null;
+	private long data;
 	private final String vertexFilename;
 	private final String fragmentFilename;
 	private String vertexSource;
 	private String fragmentSource;
 
 	private Shader(
-		SWIGTYPE_p_Shader ptr,
+		long ptr,
 		Display display,
 		String vertexFilename,
 		String fragmentFilename,
 		String vertexSource,
 		String fragmentSource
 	) {
-		if (ptr == null) {
+		if (ptr == 0) {
 			throw new IllegalStateException("Failed to create quick3d Shader");
 		}
 		this.data = ptr;
@@ -45,8 +45,8 @@ public class Shader extends Quick3DNativeWrapper {
 		this.fragmentFilename = fragmentFilename;
 		this.vertexSource = loadSourceFile(vertexFilename);
 		this.fragmentSource = loadSourceFile(fragmentFilename);
-		this.data = quick3dwrapper.get_shader_from_source(vertexSource, fragmentSource, display.getVoidPointer());
-		if (this.data == null) {
+		this.data = quick3dwrapper.get_shader_from_source(vertexSource, fragmentSource, display.getPointer());
+		if (this.data == 0) {
 			throw new IllegalStateException("Failed to compile Shader from source");
 		}
 	}
@@ -55,7 +55,7 @@ public class Shader extends Quick3DNativeWrapper {
 		if (display == null || display.isDisposed()) {
 			throw new IllegalArgumentException("Display must be open");
 		}
-		SWIGTYPE_p_Shader ptr = quick3dwrapper.shader_default(display.getVoidPointer());
+		long ptr = quick3dwrapper.shader_default(display.getPointer());
 		return new Shader(ptr, display, null, null, null, null);
 	}
 
@@ -66,22 +66,22 @@ public class Shader extends Quick3DNativeWrapper {
 		if (display == null || display.isDisposed()) {
 			throw new IllegalArgumentException("Display must be open");
 		}
-		SWIGTYPE_p_Shader ptr = quick3dwrapper.get_shader_from_source(
+		long ptr = quick3dwrapper.get_shader_from_source(
 			vertexSource,
 			fragmentSource,
-			display.getVoidPointer()
+			display.getPointer()
 		);
 		return new Shader(ptr, display, null, null, vertexSource, fragmentSource);
 	}
 
-	public static Shader fromDbLoader(String name, SWIGTYPE_p_DBLoader dbLoader, Display display) {
-		if (name == null || dbLoader == null) {
-			throw new IllegalArgumentException("Shader name and DBLoader must not be null");
+	public static Shader fromDbLoader(String name, long dbLoader, Display display) {
+		if (name == null || dbLoader == 0) {
+			throw new IllegalArgumentException("Shader name must not be null and DBLoader handle must be nonzero");
 		}
 		if (display == null || display.isDisposed()) {
 			throw new IllegalArgumentException("Display must be open");
 		}
-		SWIGTYPE_p_Shader ptr = quick3dwrapper.get_shader_from_dbloader(name, dbLoader, display.getVoidPointer());
+		long ptr = quick3dwrapper.get_shader_from_dbloader(name, dbLoader, display.getPointer());
 		return new Shader(ptr, display, null, null, null, null);
 	}
 
@@ -89,7 +89,7 @@ public class Shader extends Quick3DNativeWrapper {
 		if (vertexSource == null || fragmentSource == null || display == null || display.isDisposed()) {
 			return false;
 		}
-		return quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getVoidPointer());
+		return quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getPointer());
 	}
 
 	private static String loadSourceFile(String filename) throws IOException {
@@ -97,20 +97,20 @@ public class Shader extends Quick3DNativeWrapper {
 		return new String(bytes, StandardCharsets.UTF_8);
 	}
 
-	public SWIGTYPE_p_Shader getPointer() {
+	public long getPointer() {
 		return data;
 	}
 
 	@Override
 	public boolean isDisposed() {
-		return data == null;
+		return data == 0;
 	}
 
 	@Override
 	public void dispose() {
-		if (data != null) {
+		if (data != 0) {
 			quick3dwrapper.free_shader(data);
-			data = null;
+			data = 0;
 		}
 	}
 
@@ -125,14 +125,14 @@ public class Shader extends Quick3DNativeWrapper {
 		String nextFragment = loadSourceFile(fragmentFilename);
 		vertexSource = nextVertex;
 		fragmentSource = nextFragment;
-		if (quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getVoidPointer())) {
-			SWIGTYPE_p_Shader next = quick3dwrapper.get_shader_from_source(
+		if (quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getPointer())) {
+			long next = quick3dwrapper.get_shader_from_source(
 				vertexSource,
 				fragmentSource,
-				display.getVoidPointer()
+				display.getPointer()
 			);
-			if (next != null) {
-				if (data != null) {
+			if (next != 0) {
+				if (data != 0) {
 					quick3dwrapper.free_shader(data);
 				}
 				data = next;
@@ -142,11 +142,11 @@ public class Shader extends Quick3DNativeWrapper {
 
 	public boolean isValid() {
 		if (vertexSource == null || fragmentSource == null) {
-			return data != null;
+			return data != 0;
 		}
 		if (display.isDisposed()) {
 			return false;
 		}
-		return quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getVoidPointer());
+		return quick3dwrapper.shader_source_is_valid(vertexSource, fragmentSource, display.getPointer());
 	}
 }

@@ -187,7 +187,7 @@ fn obj_cache_path(resolved: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("scene.obj");
     let norm = resolved.to_string_lossy().replace('\\', "/");
-    if norm == "models/scene.obj" || norm.ends_with("/models/scene.obj") || norm == "scene.obj" {
+    if norm == "models/scene.obj" || norm == "scene.obj" {
         return PathBuf::from("cache").join(format!("{}.q3d2.bin", file_name));
     }
     let canonical_hint = fs::canonicalize(resolved)
@@ -225,6 +225,10 @@ fn collect_referenced_mtl_paths(obj_path: &Path) -> Vec<PathBuf> {
 impl Scene {
     /// Decode a `Scene` from the legacy big-endian binary stream format
     /// (wire-compatible with `test.bin.gz`).
+    ///
+    /// This compatibility format contains unindexed vertices and only the
+    /// material name, diffuse color, and diffuse texture name. It cannot
+    /// restore newer PBR/alpha material fields or mesh indices.
     pub fn decode_from_reader<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
         let num_materials = check_len(read_u64_be(r)?, MAX_SCENE_ITEMS, "material count")?;
         let mut materials = Vec::with_capacity(num_materials);
@@ -262,10 +266,8 @@ impl Scene {
                 *item = read_f32_be(r)?;
             }
             let matrix = Mat4::from_cols_array(&[
-                m[0], m[4], m[8], m[12],
-                m[1], m[5], m[9], m[13],
-                m[2], m[6], m[10], m[14],
-                m[3], m[7], m[11], m[15],
+                m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], m[3],
+                m[7], m[11], m[15],
             ]);
             meshes.push(Mesh {
                 name,
@@ -295,6 +297,8 @@ impl Scene {
 
     /// Encode a `Scene` into the legacy big-endian binary stream format
     /// (wire-compatible with `test.bin.gz`).
+    ///
+    /// This format omits mesh indices and modern PBR/alpha material fields.
     pub fn encode_to_writer<W: Write>(&self, w: &mut W) -> Result<(), SceneError> {
         write_u64_be(w, self.materials.len() as u64)?;
         for mat in &self.materials {
@@ -317,10 +321,8 @@ impl Scene {
             write_f32_seq(w, &mesh.center)?;
             let cols = mesh.matrix.borrow().to_cols_array();
             let row_major = [
-                cols[0], cols[4], cols[8], cols[12],
-                cols[1], cols[5], cols[9], cols[13],
-                cols[2], cols[6], cols[10], cols[14],
-                cols[3], cols[7], cols[11], cols[15],
+                cols[0], cols[4], cols[8], cols[12], cols[1], cols[5], cols[9], cols[13], cols[2],
+                cols[6], cols[10], cols[14], cols[3], cols[7], cols[11], cols[15],
             ];
             for val in row_major {
                 write_f32_be(w, val)?;
@@ -338,6 +340,9 @@ impl Scene {
     }
 
     /// Write fast native Q3D2 binary cache (supports indexed meshes + bulk slice I/O).
+    ///
+    /// The material record currently stores only name, diffuse color, and
+    /// diffuse texture name; newer PBR/alpha fields are not serialized.
     pub fn write_q3d2<W: Write>(&self, w: &mut W) -> Result<(), SceneError> {
         w.write_all(Q3D2_MAGIC)?;
         write_u32_le(w, to_u32_len(self.materials.len(), "material count")?)?;
@@ -490,7 +495,13 @@ impl Scene {
     }
 
     /// Load a Wavefront `.obj` file, automatically reading/writing a fast `Q3D2` binary cache
-    /// under `cache/` when both the `.obj` and any referenced `.mtl` files are unchanged.
+    /// under `cache/` when the `.obj` and referenced `.mtl` modification times
+    /// indicate the cache is fresh.
+    ///
+    /// The cache check does not track referenced image texture changes.
+    /// Cache read/write failures are best-effort: a stale/unreadable cache
+    /// triggers an OBJ reparse, and inability to write the cache does not fail
+    /// the scene load.
     pub fn from_obj_file(filename: impl AsRef<Path>) -> Result<Scene, SceneError> {
         let requested = filename.as_ref();
         let resolved = resolve_model_path(requested).unwrap_or_else(|| requested.to_path_buf());
@@ -501,14 +512,15 @@ impl Scene {
         {
             match (obj_meta.modified(), cache_meta.modified()) {
                 (Ok(obj_t), Ok(cache_t)) => {
-                    let mtls_fresh = collect_referenced_mtl_paths(&resolved)
-                        .into_iter()
-                        .all(|mtl| {
-                            fs::metadata(&mtl)
-                                .and_then(|m| m.modified())
-                                .map(|mtl_t| cache_t >= mtl_t)
-                                .unwrap_or(true)
-                        });
+                    let mtls_fresh =
+                        collect_referenced_mtl_paths(&resolved)
+                            .into_iter()
+                            .all(|mtl| {
+                                fs::metadata(&mtl)
+                                    .and_then(|m| m.modified())
+                                    .map(|mtl_t| cache_t >= mtl_t)
+                                    .unwrap_or(true)
+                            });
                     cache_t >= obj_t && mtls_fresh
                 }
                 _ => cache_path.is_file(),
@@ -617,19 +629,19 @@ mod tests {
     fn test_scene_q3d2_and_file_roundtrip() {
         let indexed = sample_indexed_scene();
         let mut q3d2_buf = Vec::new();
-        indexed.write_q3d2(&mut q3d2_buf).expect("write_q3d2 failed");
+        indexed
+            .write_q3d2(&mut q3d2_buf)
+            .expect("write_q3d2 failed");
         assert!(q3d2_buf.starts_with(Q3D2_MAGIC));
 
-        let decoded_q3d2 =
-            Scene::read_q3d2_body(&mut Cursor::new(&q3d2_buf[Q3D2_MAGIC.len()..]))
-                .expect("read_q3d2_body failed");
+        let decoded_q3d2 = Scene::read_q3d2_body(&mut Cursor::new(&q3d2_buf[Q3D2_MAGIC.len()..]))
+            .expect("read_q3d2_body failed");
         assert_eq!(indexed, decoded_q3d2);
 
         let q3d2_file = temp_test_path("q3d2.bin");
         fs::write(&q3d2_file.0, &q3d2_buf).expect("failed to write temp q3d2 file");
-        let from_q3d2_file =
-            Scene::from_binary_file(q3d2_file.0.to_string_lossy().into_owned())
-                .expect("from_binary_file failed on q3d2");
+        let from_q3d2_file = Scene::from_binary_file(q3d2_file.0.to_string_lossy().into_owned())
+            .expect("from_binary_file failed on q3d2");
         assert_eq!(indexed, from_q3d2_file);
 
         let legacy_scene = Scene::from_compressed_binary_file("test.bin.gz".to_string())
@@ -678,6 +690,10 @@ mod tests {
         let a = obj_cache_path(Path::new("dir_a/cube.obj"));
         let b = obj_cache_path(Path::new("dir_b/cube.obj"));
         assert_ne!(a, b);
+        let scene_a = obj_cache_path(Path::new("dir_a/models/scene.obj"));
+        let scene_b = obj_cache_path(Path::new("dir_b/models/scene.obj"));
+        assert_ne!(scene_a, scene_b);
+        assert_ne!(scene_a, PathBuf::from("cache").join("scene.obj.q3d2.bin"));
 
         let guard = temp_test_path("mtl_probe.obj");
         fs::write(&guard.0, "mtllib custom.mtl\nv 0 0 0\n").unwrap();

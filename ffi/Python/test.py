@@ -76,6 +76,8 @@ EXPECTED_EXPORTS = (
     "mouse_released_right",
     "mouse_moved",
     "free_mouse",
+    "mouse_x",
+    "mouse_y",
     "free_events",
     "create_console_reader",
     "console_is_closed",
@@ -147,6 +149,16 @@ def verify_headless() -> None:
     look_cam = q3d.camera_look_at(800.0, 600.0, 7.2, 4.6, 11.2, 1.0, 1.2, 1.4)
     assert look_cam
     q3d.free_camera(look_cam)
+
+    stale_camera = q3d.create_camera(320.0, 240.0)
+    q3d.free_camera(stale_camera)
+    replacement_camera = q3d.create_camera(320.0, 240.0)
+    try:
+        assert replacement_camera != stale_camera
+        assert q3d.camera_aim(stale_camera, 1.0, 1.0) == 0
+        assert q3d.camera_aim(replacement_camera, 1.0, 1.0) == replacement_camera
+    finally:
+        q3d.free_camera(replacement_camera)
 
     repo_root = _SCRIPT_DIR.parents[1]
     tracked_obj = repo_root / "ffi" / "Lua" / "models" / "test.obj"

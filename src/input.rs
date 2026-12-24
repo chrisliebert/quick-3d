@@ -14,54 +14,306 @@ pub struct EventBuffer(Vec<WindowEvent>);
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KeyCode {
-    KEY1, KEY2, KEY3, KEY4, KEY5, KEY6, KEY7, KEY8, KEY9, KEY0,
-    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    KEY1,
+    KEY2,
+    KEY3,
+    KEY4,
+    KEY5,
+    KEY6,
+    KEY7,
+    KEY8,
+    KEY9,
+    KEY0,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
     ESCAPE,
-    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15,
-    SNAPSHOT, SCROLL, PAUSE, INSERT, HOME, DELETE, END, PAGEDOWN, PAGEUP,
-    LEFT, UP, RIGHT, DOWN, BACK, RETURN, SPACE, NUMLOCK,
-    NUMPAD0, NUMPAD1, NUMPAD2, NUMPAD3, NUMPAD4, NUMPAD5, NUMPAD6, NUMPAD7, NUMPAD8, NUMPAD9,
-    ABNTC1, ABNTC2, ADD, APOSTROPHE, APPS, AT, AX, BACKSLASH, CALCULATOR, CAPITAL, COLON, COMMA,
-    CONVERT, DECIMAL, DIVIDE, EQUALS, GRAVE, KANA, KANJI, LALT, LBRACKET, LCONTROL, LMENU, LSHIFT, LWIN,
-    MAIL, MEDIASELECT, MEDIASTOP, MINUS, MULTIPLY, MUTE, MYCOMPUTER, NAVIGATEFORWARD, NAVIGATEBACKWARD, NEXTTRACK,
-    NOCONVERT, NUMPADCOMMA, NUMPADENTER, NUMPADEQUALS, OEM102, PERIOD, PLAYPAUSE, POWER, PREVTRACK, RALT, RBRACKET,
-    RCONTROL, RMENU, RSHIFT, RWIN, SEMICOLON, SLASH, SLEEP, STOP, SUBTRACT, SYSRQ, TAB, UNDERLINE, UNLABELED,
-    VOLUMEDOWN, VOLUMEUP, WAKE, WEBBACK, WEBFAVORITES, WEBFORWARD, WEBHOME, WEBREFRESH, WEBSEARCH, WEBSTOP, YEN,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    SNAPSHOT,
+    SCROLL,
+    PAUSE,
+    INSERT,
+    HOME,
+    DELETE,
+    END,
+    PAGEDOWN,
+    PAGEUP,
+    LEFT,
+    UP,
+    RIGHT,
+    DOWN,
+    BACK,
+    RETURN,
+    SPACE,
+    NUMLOCK,
+    NUMPAD0,
+    NUMPAD1,
+    NUMPAD2,
+    NUMPAD3,
+    NUMPAD4,
+    NUMPAD5,
+    NUMPAD6,
+    NUMPAD7,
+    NUMPAD8,
+    NUMPAD9,
+    ABNTC1,
+    ABNTC2,
+    ADD,
+    APOSTROPHE,
+    APPS,
+    AT,
+    AX,
+    BACKSLASH,
+    CALCULATOR,
+    CAPITAL,
+    COLON,
+    COMMA,
+    CONVERT,
+    DECIMAL,
+    DIVIDE,
+    EQUALS,
+    GRAVE,
+    KANA,
+    KANJI,
+    LALT,
+    LBRACKET,
+    LCONTROL,
+    LMENU,
+    LSHIFT,
+    LWIN,
+    MAIL,
+    MEDIASELECT,
+    MEDIASTOP,
+    MINUS,
+    MULTIPLY,
+    MUTE,
+    MYCOMPUTER,
+    NAVIGATEFORWARD,
+    NAVIGATEBACKWARD,
+    NEXTTRACK,
+    NOCONVERT,
+    NUMPADCOMMA,
+    NUMPADENTER,
+    NUMPADEQUALS,
+    OEM102,
+    PERIOD,
+    PLAYPAUSE,
+    POWER,
+    PREVTRACK,
+    RALT,
+    RBRACKET,
+    RCONTROL,
+    RMENU,
+    RSHIFT,
+    RWIN,
+    SEMICOLON,
+    SLASH,
+    SLEEP,
+    STOP,
+    SUBTRACT,
+    SYSRQ,
+    TAB,
+    UNDERLINE,
+    UNLABELED,
+    VOLUMEDOWN,
+    VOLUMEUP,
+    WAKE,
+    WEBBACK,
+    WEBFAVORITES,
+    WEBFORWARD,
+    WEBHOME,
+    WEBREFRESH,
+    WEBSEARCH,
+    WEBSTOP,
+    YEN,
 }
 
 const ALL_KEY_CODES: [KeyCode; 149] = [
-    KeyCode::KEY1, KeyCode::KEY2, KeyCode::KEY3, KeyCode::KEY4, KeyCode::KEY5,
-    KeyCode::KEY6, KeyCode::KEY7, KeyCode::KEY8, KeyCode::KEY9, KeyCode::KEY0,
-    KeyCode::A, KeyCode::B, KeyCode::C, KeyCode::D, KeyCode::E, KeyCode::F, KeyCode::G,
-    KeyCode::H, KeyCode::I, KeyCode::J, KeyCode::K, KeyCode::L, KeyCode::M, KeyCode::N,
-    KeyCode::O, KeyCode::P, KeyCode::Q, KeyCode::R, KeyCode::S, KeyCode::T, KeyCode::U,
-    KeyCode::V, KeyCode::W, KeyCode::X, KeyCode::Y, KeyCode::Z,
+    KeyCode::KEY1,
+    KeyCode::KEY2,
+    KeyCode::KEY3,
+    KeyCode::KEY4,
+    KeyCode::KEY5,
+    KeyCode::KEY6,
+    KeyCode::KEY7,
+    KeyCode::KEY8,
+    KeyCode::KEY9,
+    KeyCode::KEY0,
+    KeyCode::A,
+    KeyCode::B,
+    KeyCode::C,
+    KeyCode::D,
+    KeyCode::E,
+    KeyCode::F,
+    KeyCode::G,
+    KeyCode::H,
+    KeyCode::I,
+    KeyCode::J,
+    KeyCode::K,
+    KeyCode::L,
+    KeyCode::M,
+    KeyCode::N,
+    KeyCode::O,
+    KeyCode::P,
+    KeyCode::Q,
+    KeyCode::R,
+    KeyCode::S,
+    KeyCode::T,
+    KeyCode::U,
+    KeyCode::V,
+    KeyCode::W,
+    KeyCode::X,
+    KeyCode::Y,
+    KeyCode::Z,
     KeyCode::ESCAPE,
-    KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
-    KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
-    KeyCode::F13, KeyCode::F14, KeyCode::F15,
-    KeyCode::SNAPSHOT, KeyCode::SCROLL, KeyCode::PAUSE, KeyCode::INSERT, KeyCode::HOME,
-    KeyCode::DELETE, KeyCode::END, KeyCode::PAGEDOWN, KeyCode::PAGEUP,
-    KeyCode::LEFT, KeyCode::UP, KeyCode::RIGHT, KeyCode::DOWN, KeyCode::BACK,
-    KeyCode::RETURN, KeyCode::SPACE, KeyCode::NUMLOCK,
-    KeyCode::NUMPAD0, KeyCode::NUMPAD1, KeyCode::NUMPAD2, KeyCode::NUMPAD3,
-    KeyCode::NUMPAD4, KeyCode::NUMPAD5, KeyCode::NUMPAD6, KeyCode::NUMPAD7,
-    KeyCode::NUMPAD8, KeyCode::NUMPAD9,
-    KeyCode::ABNTC1, KeyCode::ABNTC2, KeyCode::ADD, KeyCode::APOSTROPHE, KeyCode::APPS,
-    KeyCode::AT, KeyCode::AX, KeyCode::BACKSLASH, KeyCode::CALCULATOR, KeyCode::CAPITAL,
-    KeyCode::COLON, KeyCode::COMMA, KeyCode::CONVERT, KeyCode::DECIMAL, KeyCode::DIVIDE,
-    KeyCode::EQUALS, KeyCode::GRAVE, KeyCode::KANA, KeyCode::KANJI, KeyCode::LALT,
-    KeyCode::LBRACKET, KeyCode::LCONTROL, KeyCode::LMENU, KeyCode::LSHIFT, KeyCode::LWIN,
-    KeyCode::MAIL, KeyCode::MEDIASELECT, KeyCode::MEDIASTOP, KeyCode::MINUS, KeyCode::MULTIPLY,
-    KeyCode::MUTE, KeyCode::MYCOMPUTER, KeyCode::NAVIGATEFORWARD, KeyCode::NAVIGATEBACKWARD,
-    KeyCode::NEXTTRACK, KeyCode::NOCONVERT, KeyCode::NUMPADCOMMA, KeyCode::NUMPADENTER,
-    KeyCode::NUMPADEQUALS, KeyCode::OEM102, KeyCode::PERIOD, KeyCode::PLAYPAUSE,
-    KeyCode::POWER, KeyCode::PREVTRACK, KeyCode::RALT, KeyCode::RBRACKET, KeyCode::RCONTROL,
-    KeyCode::RMENU, KeyCode::RSHIFT, KeyCode::RWIN, KeyCode::SEMICOLON, KeyCode::SLASH,
-    KeyCode::SLEEP, KeyCode::STOP, KeyCode::SUBTRACT, KeyCode::SYSRQ, KeyCode::TAB,
-    KeyCode::UNDERLINE, KeyCode::UNLABELED, KeyCode::VOLUMEDOWN, KeyCode::VOLUMEUP,
-    KeyCode::WAKE, KeyCode::WEBBACK, KeyCode::WEBFAVORITES, KeyCode::WEBFORWARD,
-    KeyCode::WEBHOME, KeyCode::WEBREFRESH, KeyCode::WEBSEARCH, KeyCode::WEBSTOP,
+    KeyCode::F1,
+    KeyCode::F2,
+    KeyCode::F3,
+    KeyCode::F4,
+    KeyCode::F5,
+    KeyCode::F6,
+    KeyCode::F7,
+    KeyCode::F8,
+    KeyCode::F9,
+    KeyCode::F10,
+    KeyCode::F11,
+    KeyCode::F12,
+    KeyCode::F13,
+    KeyCode::F14,
+    KeyCode::F15,
+    KeyCode::SNAPSHOT,
+    KeyCode::SCROLL,
+    KeyCode::PAUSE,
+    KeyCode::INSERT,
+    KeyCode::HOME,
+    KeyCode::DELETE,
+    KeyCode::END,
+    KeyCode::PAGEDOWN,
+    KeyCode::PAGEUP,
+    KeyCode::LEFT,
+    KeyCode::UP,
+    KeyCode::RIGHT,
+    KeyCode::DOWN,
+    KeyCode::BACK,
+    KeyCode::RETURN,
+    KeyCode::SPACE,
+    KeyCode::NUMLOCK,
+    KeyCode::NUMPAD0,
+    KeyCode::NUMPAD1,
+    KeyCode::NUMPAD2,
+    KeyCode::NUMPAD3,
+    KeyCode::NUMPAD4,
+    KeyCode::NUMPAD5,
+    KeyCode::NUMPAD6,
+    KeyCode::NUMPAD7,
+    KeyCode::NUMPAD8,
+    KeyCode::NUMPAD9,
+    KeyCode::ABNTC1,
+    KeyCode::ABNTC2,
+    KeyCode::ADD,
+    KeyCode::APOSTROPHE,
+    KeyCode::APPS,
+    KeyCode::AT,
+    KeyCode::AX,
+    KeyCode::BACKSLASH,
+    KeyCode::CALCULATOR,
+    KeyCode::CAPITAL,
+    KeyCode::COLON,
+    KeyCode::COMMA,
+    KeyCode::CONVERT,
+    KeyCode::DECIMAL,
+    KeyCode::DIVIDE,
+    KeyCode::EQUALS,
+    KeyCode::GRAVE,
+    KeyCode::KANA,
+    KeyCode::KANJI,
+    KeyCode::LALT,
+    KeyCode::LBRACKET,
+    KeyCode::LCONTROL,
+    KeyCode::LMENU,
+    KeyCode::LSHIFT,
+    KeyCode::LWIN,
+    KeyCode::MAIL,
+    KeyCode::MEDIASELECT,
+    KeyCode::MEDIASTOP,
+    KeyCode::MINUS,
+    KeyCode::MULTIPLY,
+    KeyCode::MUTE,
+    KeyCode::MYCOMPUTER,
+    KeyCode::NAVIGATEFORWARD,
+    KeyCode::NAVIGATEBACKWARD,
+    KeyCode::NEXTTRACK,
+    KeyCode::NOCONVERT,
+    KeyCode::NUMPADCOMMA,
+    KeyCode::NUMPADENTER,
+    KeyCode::NUMPADEQUALS,
+    KeyCode::OEM102,
+    KeyCode::PERIOD,
+    KeyCode::PLAYPAUSE,
+    KeyCode::POWER,
+    KeyCode::PREVTRACK,
+    KeyCode::RALT,
+    KeyCode::RBRACKET,
+    KeyCode::RCONTROL,
+    KeyCode::RMENU,
+    KeyCode::RSHIFT,
+    KeyCode::RWIN,
+    KeyCode::SEMICOLON,
+    KeyCode::SLASH,
+    KeyCode::SLEEP,
+    KeyCode::STOP,
+    KeyCode::SUBTRACT,
+    KeyCode::SYSRQ,
+    KeyCode::TAB,
+    KeyCode::UNDERLINE,
+    KeyCode::UNLABELED,
+    KeyCode::VOLUMEDOWN,
+    KeyCode::VOLUMEUP,
+    KeyCode::WAKE,
+    KeyCode::WEBBACK,
+    KeyCode::WEBFAVORITES,
+    KeyCode::WEBFORWARD,
+    KeyCode::WEBHOME,
+    KeyCode::WEBREFRESH,
+    KeyCode::WEBSEARCH,
+    KeyCode::WEBSTOP,
     KeyCode::YEN,
 ];
 
@@ -330,91 +582,133 @@ impl EventBuffer {
 }
 
 #[no_mangle]
-pub extern "C" fn display_closed(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::closed)
+pub extern "C" fn display_closed(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::closed,
+    )
+    .unwrap_or(true)
 }
 
 #[no_mangle]
-pub extern "C" fn get_events(display: *mut Display) -> Box<EventBuffer> {
-    assert!(!display.is_null(), "display pointer must not be null");
-    let display = unsafe { &mut *display };
-    Box::new(EventBuffer::new(display))
+pub extern "C" fn get_events(display: u64) -> u64 {
+    crate::ffi_handles::with_mut(display, crate::ffi_handles::DISPLAY, |display| {
+        EventBuffer::new(display)
+    })
+    .map(|events| crate::ffi_handles::insert(crate::ffi_handles::EVENT_BUFFER, events))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
-pub extern "C" fn events_empty(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_none_or(EventBuffer::empty)
+pub extern "C" fn events_empty(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::empty,
+    )
+    .unwrap_or(true)
 }
 
 #[no_mangle]
-pub extern "C" fn free_events(ptr: *mut EventBuffer) {
-    if !ptr.is_null() {
-        let box_ptr: Box<EventBuffer> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_events(handle: u64) {
+    crate::ffi_handles::remove::<EventBuffer>(handle, crate::ffi_handles::EVENT_BUFFER);
 }
 
 #[no_mangle]
-pub extern "C" fn free_mouse(ptr: *mut Mouse) {
-    if !ptr.is_null() {
-        let box_ptr: Box<Mouse> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_mouse(handle: u64) {
+    crate::ffi_handles::remove::<Mouse>(handle, crate::ffi_handles::MOUSE);
 }
 
 #[no_mangle]
-pub extern "C" fn print_events(ptr: *const EventBuffer) {
-    if let Some(buf) = unsafe { ptr.as_ref() } {
+pub extern "C" fn mouse_x(handle: u64) -> libc::c_int {
+    crate::ffi_handles::with::<Mouse, _>(handle, crate::ffi_handles::MOUSE, |mouse| mouse.x)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mouse_y(handle: u64) -> libc::c_int {
+    crate::ffi_handles::with::<Mouse, _>(handle, crate::ffi_handles::MOUSE, |mouse| mouse.y)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn print_events(handle: u64) {
+    crate::ffi_handles::with::<EventBuffer, _>(handle, crate::ffi_handles::EVENT_BUFFER, |buf| {
         println!("{:?}", buf);
-    }
+    });
 }
 
 #[no_mangle]
-pub extern "C" fn key_pressed(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
-    let Some(buf) = (unsafe { buffer.as_ref() }) else {
-        return false;
+pub extern "C" fn key_pressed(buffer: u64, keycode: libc::c_int) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(buffer, crate::ffi_handles::EVENT_BUFFER, |buf| {
+        KeyCode::from_raw(keycode)
+            .and_then(|kc| kc.get_enum())
+            .is_some_and(|k| buf.pressed(k))
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn key_released(buffer: u64, keycode: libc::c_int) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(buffer, crate::ffi_handles::EVENT_BUFFER, |buf| {
+        KeyCode::from_raw(keycode)
+            .and_then(|kc| kc.get_enum())
+            .is_some_and(|k| buf.released(k))
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn mouse_moved(buffer: u64) -> u64 {
+    let Some(pos) = crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::mouse_moved,
+    ) else {
+        return 0;
     };
-    KeyCode::from_raw(keycode)
-        .and_then(|kc| kc.get_enum())
-        .is_some_and(|k| buf.pressed(k))
+    crate::ffi_handles::insert(crate::ffi_handles::MOUSE, pos)
 }
 
 #[no_mangle]
-pub extern "C" fn key_released(buffer: *const EventBuffer, keycode: libc::c_int) -> bool {
-    let Some(buf) = (unsafe { buffer.as_ref() }) else {
-        return false;
-    };
-    KeyCode::from_raw(keycode)
-        .and_then(|kc| kc.get_enum())
-        .is_some_and(|k| buf.released(k))
+pub extern "C" fn mouse_pressed_left(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::mouse_pressed_left,
+    )
+    .unwrap_or(false)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_moved(buffer: *const EventBuffer) -> Box<Mouse> {
-    let pos = unsafe { buffer.as_ref() }
-        .map(EventBuffer::mouse_moved)
-        .unwrap_or(Mouse { x: 0, y: 0 });
-    Box::new(pos)
+pub extern "C" fn mouse_pressed_right(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::mouse_pressed_right,
+    )
+    .unwrap_or(false)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_pressed_left(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_left)
+pub extern "C" fn mouse_released_left(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::mouse_released_left,
+    )
+    .unwrap_or(false)
 }
 
 #[no_mangle]
-pub extern "C" fn mouse_pressed_right(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_pressed_right)
-}
-
-#[no_mangle]
-pub extern "C" fn mouse_released_left(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_left)
-}
-
-#[no_mangle]
-pub extern "C" fn mouse_released_right(buffer: *const EventBuffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(EventBuffer::mouse_released_right)
+pub extern "C" fn mouse_released_right(buffer: u64) -> bool {
+    crate::ffi_handles::with::<EventBuffer, _>(
+        buffer,
+        crate::ffi_handles::EVENT_BUFFER,
+        EventBuffer::mouse_released_right,
+    )
+    .unwrap_or(false)
 }
 
 pub struct ConsoleInput {
@@ -424,7 +718,7 @@ pub struct ConsoleInput {
 }
 
 #[no_mangle]
-pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
+pub extern "C" fn create_console_reader() -> u64 {
     use std::thread;
     let buffer_arc: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let buffer_arc_copy = buffer_arc.clone();
@@ -463,43 +757,57 @@ pub extern "C" fn create_console_reader() -> Box<ConsoleInput> {
     });
 
     std::thread::yield_now();
-    Box::new(ConsoleInput {
-        thread_handle: child,
-        buffer: buffer_arc_copy,
-        finished: finished_arc_copy,
-    })
+    crate::ffi_handles::insert(
+        crate::ffi_handles::CONSOLE_INPUT,
+        ConsoleInput {
+            thread_handle: child,
+            buffer: buffer_arc_copy,
+            finished: finished_arc_copy,
+        },
+    )
 }
 
 #[no_mangle]
-pub extern "C" fn console_is_closed(console: *const ConsoleInput) -> bool {
-    let Some(console) = (unsafe { console.as_ref() }) else {
-        return true;
-    };
-    *console
-        .finished
-        .lock()
-        .expect("Unable to acquire console input lock")
+pub extern "C" fn console_is_closed(handle: u64) -> bool {
+    crate::ffi_handles::with::<ConsoleInput, _>(
+        handle,
+        crate::ffi_handles::CONSOLE_INPUT,
+        |console| {
+            *console
+                .finished
+                .lock()
+                .expect("Unable to acquire console input lock")
+        },
+    )
+    .unwrap_or(true)
 }
 
 #[no_mangle]
-pub extern "C" fn read_console_buffer(console: *const ConsoleInput) -> *mut libc::c_char {
-    let Some(console) = (unsafe { console.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let mut mutex = console
-        .buffer
-        .lock()
-        .expect("Unable to acquire console input lock");
-    let retval = std::mem::take(&mut *mutex);
-    match CString::new(retval) {
-        Ok(s) => s.into_raw(),
-        Err(e) => panic!("Unable to read console buffer: {:?}", e),
-    }
+pub extern "C" fn read_console_buffer(handle: u64) -> *mut libc::c_char {
+    crate::ffi_handles::with::<ConsoleInput, _>(
+        handle,
+        crate::ffi_handles::CONSOLE_INPUT,
+        |console| {
+            let mut mutex = console
+                .buffer
+                .lock()
+                .expect("Unable to acquire console input lock");
+            let retval = std::mem::take(&mut *mutex);
+            match CString::new(retval) {
+                Ok(s) => s.into_raw(),
+                Err(e) => panic!("Unable to read console buffer: {:?}", e),
+            }
+        },
+    )
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// `extern void free_console_buffer(char* buffer);`
 #[no_mangle]
-pub extern "C" fn free_console_buffer(ptr: *mut libc::c_char) {
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by `read_console_buffer` that has not
+/// already been freed.
+pub unsafe extern "C" fn free_console_buffer(ptr: *mut libc::c_char) {
     if !ptr.is_null() {
         let s = unsafe { CString::from_raw(ptr) };
         drop(s);
@@ -507,9 +815,10 @@ pub extern "C" fn free_console_buffer(ptr: *mut libc::c_char) {
 }
 
 #[no_mangle]
-pub extern "C" fn wait_console_quit(handle: *mut ConsoleInput) {
-    if !handle.is_null() {
-        let child: Box<ConsoleInput> = unsafe { Box::from_raw(handle) };
+pub extern "C" fn wait_console_quit(handle: u64) {
+    if let Some(child) =
+        crate::ffi_handles::remove::<ConsoleInput>(handle, crate::ffi_handles::CONSOLE_INPUT)
+    {
         if let Err(e) = child.thread_handle.join() {
             println!("Console thread did not return: {:?}", e);
         }

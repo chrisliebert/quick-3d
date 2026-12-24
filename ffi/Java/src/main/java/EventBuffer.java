@@ -2,7 +2,7 @@
 
 public class EventBuffer extends Quick3DNativeWrapper {
 
-	private SWIGTYPE_p_EventBuffer data = null;
+	private long data;
 
 	public static final class MousePosition {
 		public final int x;
@@ -19,29 +19,32 @@ public class EventBuffer extends Quick3DNativeWrapper {
 			throw new IllegalArgumentException("Display must be open");
 		}
 		data = quick3dwrapper.get_events(display.getPointer());
-		if (data == null) {
+		if (data == 0) {
 			throw new IllegalStateException("Failed to poll EventBuffer from Display");
 		}
 	}
 
-	private SWIGTYPE_p_EventBuffer requireOpen() {
-		return requireOpen(data);
+	private long requireOpen() {
+		if (data == 0) {
+			throw new IllegalStateException("EventBuffer has already been disposed");
+		}
+		return data;
 	}
 
-	public SWIGTYPE_p_EventBuffer getPointer() {
+	public long getPointer() {
 		return data;
 	}
 
 	@Override
 	public boolean isDisposed() {
-		return data == null;
+		return data == 0;
 	}
 
 	@Override
 	public void dispose() {
-		if (data != null) {
+		if (data != 0) {
 			quick3dwrapper.free_events(data);
-			data = null;
+			data = 0;
 		}
 	}
 
@@ -96,15 +99,14 @@ public class EventBuffer extends Quick3DNativeWrapper {
 	}
 
 	public MousePosition mouseMoved() {
-		Mouse mouse = quick3dwrapper.mouse_moved(requireOpen());
-		if (mouse == null) {
+		long mouse = quick3dwrapper.mouse_moved(requireOpen());
+		if (mouse == 0) {
 			return null;
 		}
 		try {
-			return new MousePosition(mouse.getX(), mouse.getY());
+			return new MousePosition(quick3dwrapper.mouse_x(mouse), quick3dwrapper.mouse_y(mouse));
 		} finally {
 			quick3dwrapper.free_mouse(mouse);
-			mouse.delete();
 		}
 	}
 }

@@ -75,14 +75,14 @@ int main(int argc, char** argv) {
     }
 
     /* Create hidden display during Vulkan & scene initialization, then reveal. */
-    Display* display = create_hidden_display(screen_width, screen_height, "Quick3D C Example (Vulkan)");
-    Shader* shader = shader_default(display);
-    Renderer* renderer = is_compressed
+    uint64_t display = create_hidden_display(screen_width, screen_height, "Quick3D C Example (Vulkan)");
+    uint64_t shader = shader_default(display);
+    uint64_t renderer = is_compressed
         ? create_renderer_from_compressed_binary(scene_path, display)
         : create_renderer_from_binary(scene_path, display);
 
     /* Position camera in an elevated 3/4 view matching the modernized Rust example. */
-    Camera* camera = create_camera((float)screen_width, (float)screen_height);
+    uint64_t camera = create_camera((float)screen_width, (float)screen_height);
     camera = camera_aim(camera, 50.0, -28.0);
     camera = camera_move_backward(camera, 12.5f);
 
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     while (running) {
         render(renderer, shader, camera, display);
 
-        EventBuffer* events = get_events(display);
+        uint64_t events = get_events(display);
         if (display_closed(events) || key_pressed(events, ESCAPE)) {
             running = false;
         }
@@ -151,18 +151,20 @@ int main(int argc, char** argv) {
             has_last_mouse = false;
         }
 
-        Mouse* mouse = mouse_moved(events);
-        if (mouse != NULL && (mouse->x != 0 || mouse->y != 0)) {
+        uint64_t mouse = mouse_moved(events);
+        int mouse_x_pos = mouse_x(mouse);
+        int mouse_y_pos = mouse_y(mouse);
+        if (mouse != 0 && (mouse_x_pos != 0 || mouse_y_pos != 0)) {
             if (dragging) {
                 if (has_last_mouse) {
-                    double dx = (double)(last_mouse_x - mouse->x) * mouse_sensitivity;
-                    double dy = (double)(last_mouse_y - mouse->y) * mouse_sensitivity;
+                    double dx = (double)(last_mouse_x - mouse_x_pos) * mouse_sensitivity;
+                    double dy = (double)(last_mouse_y - mouse_y_pos) * mouse_sensitivity;
                     camera = camera_aim(camera, dx, dy);
                 }
                 has_last_mouse = true;
             }
-            last_mouse_x = mouse->x;
-            last_mouse_y = mouse->y;
+            last_mouse_x = mouse_x_pos;
+            last_mouse_y = mouse_y_pos;
         }
         free_mouse(mouse);
         free_events(events);

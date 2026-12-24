@@ -189,6 +189,7 @@ pub struct SceneGraph {
     roots: Vec<usize>,
     node_by_name: HashMap<String, usize>,
     mesh_to_node: HashMap<usize, usize>,
+    local_visibility: Vec<bool>,
     /// Nodes marked dirty since the last `refresh_dirty_transforms` call.
     dirty_nodes: Vec<usize>,
 }
@@ -243,7 +244,6 @@ impl SceneGraph {
     pub fn add_root(&mut self, mut node: SceneGraphNode) -> usize {
         node.parent = None;
         node.world_transform_dirty = true;
-        node.visible = true;
         let id = self.nodes.len();
         if !node.name.is_empty() {
             self.node_by_name.insert(node.name.clone(), id);
@@ -251,6 +251,7 @@ impl SceneGraph {
         if let Some(mesh_index) = node.mesh_index {
             self.mesh_to_node.insert(mesh_index, id);
         }
+        self.local_visibility.push(node.visible);
         self.nodes.push(node);
         self.roots.push(id);
         id
@@ -281,6 +282,7 @@ impl SceneGraph {
         // Compose the parent's world matrix so the child's world transform is correct
         // immediately (B-046: previously left at IDENTITY for non-identity parents).
         child.world_transform = self.nodes[parent_id].world_transform * child.local_matrix();
+        self.local_visibility.push(child.visible);
         self.nodes.push(child);
         self.nodes[parent_id].children.push(child_id);
         self.mark_dirty(parent_id);
@@ -353,7 +355,11 @@ impl SceneGraph {
     }
 
     /// Synchronize a single mesh's transform matrix into its scene graph node and return its new world sphere.
-    pub fn sync_mesh_matrix(&mut self, mesh_index: usize, transform: Mat4) -> Option<BoundingSphere> {
+    pub fn sync_mesh_matrix(
+        &mut self,
+        mesh_index: usize,
+        transform: Mat4,
+    ) -> Option<BoundingSphere> {
         let &node_id = self.mesh_to_node.get(&mesh_index)?;
         let (scale, rotation, translation) = decompose_trs_safe(transform);
         {
@@ -384,10 +390,12 @@ impl SceneGraph {
         &self.nodes
     }
 
-
     /// Whether the subtree rooted at `node_id` currently carries unrefreshed transform changes.
     pub fn is_dirty(&self, node_id: usize) -> bool {
-        self.nodes.get(node_id).map(|n| n.world_transform_dirty).unwrap_or(false)
+        self.nodes
+            .get(node_id)
+            .map(|n| n.world_transform_dirty)
+            .unwrap_or(false)
     }
 
     /// Number of nodes with unrefreshed local transforms since the last refresh.
@@ -421,10 +429,10 @@ impl SceneGraph {
     /// subtree on the next `propagate_visibility` call, which the frame loop runs before
     /// culling so `CullBvh` can skip hidden geometry. Returns `false` for unknown ids.
     pub fn set_node_visible(&mut self, node_id: usize, visible: bool) -> bool {
-        match self.nodes.get_mut(node_id) {
-            Some(n) => n.visible = visible,
-            None => return false,
-        }
+        let Some(local_visible) = self.local_visibility.get_mut(node_id) else {
+            return false;
+        };
+        *local_visible = visible;
         true
     }
 
@@ -434,46 +442,20 @@ impl SceneGraph {
     /// Call once per frame before culling.
     pub fn propagate_visibility(&mut self) -> usize {
         let n = self.nodes.len();
-        let mut local_visible = vec![true; n];
-        for (id, node) in self.nodes.iter().enumerate() {
-            local_visible[id] = node.visible;
-        }
-
-        // Fixed-point propagation: iterate until the effective hidden set stabilizes so
-        // the result does not depend on traversal order.
-        let mut effective_hidden = vec![true; n];
-        let mut seeded = vec![false; n];
-        for &r in &self.roots {
-            effective_hidden[r] = !local_visible[r];
-            seeded[r] = true;
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut stack: Vec<usize> = Vec::new();
-            for &r in &self.roots {
-                stack.push(r);
-            }
-            while let Some(id) = stack.pop() {
-                let Some(node) = self.nodes.get(id) else {
-                    continue;
-                };
-                let hidden = effective_hidden[id] || !local_visible[id];
-                for &child in &node.children {
-                    if !seeded[child] || effective_hidden[child] != hidden {
-                        effective_hidden[child] = hidden;
-                        seeded[child] = true;
-                        changed = true;
-                    }
-                    stack.push(child);
-                }
-            }
+        let mut effective_visible = vec![true; n];
+        let mut stack: Vec<(usize, bool)> = self.roots.iter().map(|&root| (root, false)).collect();
+        while let Some((id, parent_hidden)) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            let hidden = parent_hidden || !self.local_visibility[id];
+            effective_visible[id] = !hidden;
+            stack.extend(node.children.iter().map(|&child| (child, hidden)));
         }
 
         let mut changes = 0usize;
         for (id, node) in self.nodes.iter_mut().enumerate() {
-            let want_visible = !effective_hidden[id];
+            let want_visible = effective_visible[id];
             if node.visible != want_visible {
                 node.visible = want_visible;
                 changes += 1;
@@ -489,7 +471,13 @@ impl SceneGraph {
         self.mark_dirty(node_id);
     }
 
-    pub fn set_local_trs(&mut self, node_id: usize, translation: Vec3, rotation: Quat, scale: Vec3) {
+    pub fn set_local_trs(
+        &mut self,
+        node_id: usize,
+        translation: Vec3,
+        rotation: Quat,
+        scale: Vec3,
+    ) {
         if let Some(n) = self.nodes.get_mut(node_id) {
             n.local_translation = translation;
             n.local_rotation = rotation;
@@ -740,8 +728,8 @@ impl CullBvh {
                     let nl = &self.cull_nodes[l];
                     let nr = &self.cull_nodes[r];
                     let c = (nl.center + nr.center) * 0.5;
-                    let rad = (nl.center.distance(c) + nl.radius)
-                        .max(nr.center.distance(c) + nr.radius);
+                    let rad =
+                        (nl.center.distance(c) + nl.radius).max(nr.center.distance(c) + nr.radius);
                     (c, rad)
                 }
                 (Some(only), None) | (None, Some(only)) => {
@@ -899,12 +887,7 @@ impl CullBvh {
                     }
                     let mesh_idx = self.leaf_mesh_indices[node.first_leaf + offset];
                     if let Some(node_id) = graph.node_for_mesh(mesh_idx) {
-                        if !self
-                            .node_visible
-                            .get(node_id)
-                            .copied()
-                            .unwrap_or(true)
-                        {
+                        if !self.node_visible.get(node_id).copied().unwrap_or(true) {
                             continue;
                         }
                     }
@@ -955,12 +938,7 @@ impl CullBvh {
                         if t <= max_distance {
                             let mesh_idx = self.leaf_mesh_indices[node.first_leaf + offset];
                             if let Some(node_id) = graph.node_for_mesh(mesh_idx) {
-                                if !self
-                                    .node_visible
-                                    .get(node_id)
-                                    .copied()
-                                    .unwrap_or(true)
-                                {
+                                if !self.node_visible.get(node_id).copied().unwrap_or(true) {
                                     continue;
                                 }
                             }
@@ -1097,7 +1075,8 @@ mod tests {
         };
 
         let mut graph = SceneGraph::from_scene(&scene);
-        *scene.meshes[0].matrix.borrow_mut() = Mat4::from_scale(Vec3::ZERO) * Mat4::from_translation(Vec3::X);
+        *scene.meshes[0].matrix.borrow_mut() =
+            Mat4::from_scale(Vec3::ZERO) * Mat4::from_translation(Vec3::X);
         graph.sync_from_scene(&scene);
         let id = graph.node_for_mesh(0).unwrap();
         assert!(graph.world_bounding_sphere(id).radius.is_finite());
@@ -1117,7 +1096,13 @@ mod tests {
 
         let mut graph = SceneGraph::new();
         graph.add_mesh_node("a", 0, Vec3::ZERO, 1.0, Mat4::IDENTITY);
-        graph.add_mesh_node("b", 1, Vec3::ZERO, 1.0, Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+        graph.add_mesh_node(
+            "b",
+            1,
+            Vec3::ZERO,
+            1.0,
+            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+        );
         let mut bvh = CullBvh::build(&graph, 1);
         assert_eq!(bvh.collect_visible(&graph, &frustum).len(), 2);
 
@@ -1169,7 +1154,10 @@ mod tests {
         graph.set_local_translation(child, Vec3::new(0.0, 2.0, 0.0));
         graph.refresh_dirty_transforms();
         let g_node = graph.node(grandchild).unwrap();
-        assert_eq!(g_node.world_transform.w_axis.truncate(), Vec3::new(1.0, 2.0, 0.0));
+        assert_eq!(
+            g_node.world_transform.w_axis.truncate(),
+            Vec3::new(1.0, 2.0, 0.0)
+        );
 
         // Hierarchy-level world sphere follows parented local bounds.
         graph.set_local_translation(grandchild, Vec3::new(0.0, 1.0, 0.0));
@@ -1196,25 +1184,65 @@ mod tests {
         // Hiding the branch flips branch + its two leaves (3 nodes); root stays visible.
         graph.set_node_visible(branch, false);
         assert_eq!(graph.propagate_visibility(), 3);
+        assert!(!graph.node(branch).unwrap().visible);
         assert!(!graph.node(leaf_a).unwrap().visible);
         assert!(!graph.node(leaf_b).unwrap().visible);
         assert!(graph.node(root).unwrap().visible);
 
         // Re-showing the branch restores branch + its two leaves.
         graph.set_node_visible(branch, true);
-        assert_eq!(graph.propagate_visibility(), 2);
+        assert_eq!(graph.propagate_visibility(), 3);
+        assert!(graph.node(branch).unwrap().visible);
         assert!(graph.node(leaf_a).unwrap().visible);
         assert!(graph.node(leaf_b).unwrap().visible);
 
         // Hiding the root hides the entire hierarchy.
         graph.set_node_visible(root, false);
-        assert_eq!(graph.propagate_visibility(), 5);
+        assert_eq!(graph.propagate_visibility(), 6);
         assert!(!graph.node(branch).unwrap().visible);
         assert!(!graph.node(leaf_a).unwrap().visible);
         assert!(!graph.node(leaf_b).unwrap().visible);
         assert!(!graph.node(deep_branch).unwrap().visible);
         assert!(!graph.node(deep_leaf).unwrap().visible);
         assert!(!graph.node(root).unwrap().visible);
+
+        graph.set_node_visible(root, true);
+        assert_eq!(graph.propagate_visibility(), 6);
+        assert!(graph.nodes().iter().all(|node| node.visible));
+    }
+
+    #[test]
+    fn test_visibility_preserves_local_hidden_state() {
+        let mut graph = SceneGraph::new();
+        let root = graph.add_root(SceneGraphNode::new("root"));
+        let mut initially_hidden_root = SceneGraphNode::new("initially_hidden_root");
+        initially_hidden_root.visible = false;
+        let initially_hidden_root = graph.add_root(initially_hidden_root);
+
+        let mut mesh_node = SceneGraphNode::new("mesh");
+        mesh_node.mesh_index = Some(0);
+        let mesh = graph.add_child(root, mesh_node);
+
+        let mut hidden_node = SceneGraphNode::new("locally_hidden");
+        hidden_node.mesh_index = Some(1);
+        hidden_node.visible = false;
+        let locally_hidden = graph.add_child(root, hidden_node);
+
+        graph.propagate_visibility();
+        assert!(!graph.node(initially_hidden_root).unwrap().visible);
+        assert!(graph.node(mesh).unwrap().visible);
+        assert!(!graph.node(locally_hidden).unwrap().visible);
+
+        graph.set_node_visible(root, false);
+        graph.propagate_visibility();
+        assert!(!graph.node(mesh).unwrap().visible);
+        assert!(!graph.node(locally_hidden).unwrap().visible);
+
+        graph.set_node_visible(root, true);
+        graph.propagate_visibility();
+        assert!(!graph.node(initially_hidden_root).unwrap().visible);
+        assert!(graph.node(mesh).unwrap().visible);
+        assert!(!graph.node(locally_hidden).unwrap().visible);
     }
 
     #[test]
@@ -1235,7 +1263,11 @@ mod tests {
         };
         let scene = Scene {
             materials: vec![Material::new("default", [1.0, 1.0, 1.0], "")],
-            meshes: vec![make_quad("far", -5.0), make_quad("near", -2.0), make_quad("behind", 5.0)],
+            meshes: vec![
+                make_quad("far", -5.0),
+                make_quad("near", -2.0),
+                make_quad("behind", 5.0),
+            ],
             images: Vec::new(),
         };
         let graph = SceneGraph::from_scene(&scene);
@@ -1243,8 +1275,9 @@ mod tests {
 
         let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
         let proj = Mat4::perspective_rh_gl(45f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-        let center_ray = Ray::from_ndc(0.0, 0.0, &view.to_cols_array_2d(), &proj.to_cols_array_2d())
-            .expect("center ray");
+        let center_ray =
+            Ray::from_ndc(0.0, 0.0, &view.to_cols_array_2d(), &proj.to_cols_array_2d())
+                .expect("center ray");
         let hit = pick_scene_ray(&scene, &graph, &bvh, &center_ray).expect("should hit near quad");
         assert_eq!(hit.mesh_index, 1);
         assert!((hit.world_position.z - (-2.0)).abs() < 1e-3);

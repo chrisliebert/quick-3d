@@ -30,9 +30,10 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
 | **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, PNG/JPEG/TGA/BMP decoding (`dbloader`), duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
+| **Asset format support** | Built-in + opt-in Cargo features | Format-by-format loader capability, limitations, sample sources, and end-to-end test instructions are documented in the [asset format matrix](docs/asset-formats.md). |
 | **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET) | 69-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java), and [`ffi/DotNet`](ffi/DotNet/README.md) bindings ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
-| **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus `wasm32-unknown-unknown` builds. |
+| **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus downloaded asset format end-to-end coverage on Ubuntu and `wasm32-unknown-unknown` builds. |
 | **Apple Metal Backend** | Active (Lit + Skybox + Alpha) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new`, `from_window_handle`, and `from_raw_handles` on macOS): `CAMetalLayer`, triple-buffered command/uniform rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, runtime MSL shaders, and `CullBvh`/`RenderStats`; shadows, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
 | **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
@@ -56,7 +57,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 * **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs))
 * **Linux / Windows / Android (Vulkan 1.2):** Vulkan 1.2 capable GPU or software ICD for running examples
 * **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
-* **CMake + C/C++ compiler + SQLite3** *(optional — only required when enabling `--features sqlite`)*
+* **SQLite3 library** *(optional — only required when enabling `--features sqlite` for `rusqlite`)*
 
 ### Building and Running Tests
 
@@ -141,8 +142,6 @@ All example models, textures, shaders, and bundled third-party data in this repo
 | `ffi/Lua/textures/debug.png`, `ffi/Lua/textures/DEFAULT_BLANK_TEXTURE.png` | `128×128` grayscale checkerboard debug texture and `8×8` white placeholder texture | Created by Chris Liebert for `quick-3d` (`test.bin.gz` / `ffi/Lua` example assets). |
 | `shaders.db` | Legacy SQLite GLSL shader table (`110`–`450`, `300 es`) | Authored by Chris Liebert (`Copyright (C) 2016 Chris Liebert` in `shaders.db` `info` table). |
 | `shaders/skybox.vert`, `shaders/skybox.frag` | Procedural daytime atmospheric skybox & cloud shader | Authored for `quick-3d` using continuous domain-warped wave FBM and 2-tap directional sun cloud shading (no lattice cells or external textures required). |
-| `dependencies/tinyobjloader/` | Bundled C++ Wavefront OBJ parser (used by `--features sqlite` / FFI C++ helpers) | Syoyo Fujita and contributors — MIT License (`dependencies/tinyobjloader/tiny_obj_loader.h`). |
-| `dependencies/obj2sqlite/glm/` | Bundled C++ OpenGL Mathematics headers (used by `--features sqlite` / `obj2sqlite`) | G-Truc Creation ([glm.g-truc.net](https://glm.g-truc.net/)) — MIT License (`dependencies/obj2sqlite/glm/glm.hpp`). |
 
 ### Beach Demo Data (gitignored — not in the repo)
 

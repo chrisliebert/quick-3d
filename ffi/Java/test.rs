@@ -53,6 +53,7 @@ mod tests {
             ("int", _) => String::from("int"),
             ("float", _) => String::from("float"),
             ("double", _) => String::from("double"),
+            ("unsigned long long", _) => String::from("long"),
             ("const char*", _) | ("char*", _) => String::from("String"),
             ("KeyCode", _) => String::from("KeyCode"),
             ("Mouse*", _) => String::from("Mouse"),
@@ -319,6 +320,7 @@ mod tests {
                 "int" => " return 0;",
                 "float" => " return 0.0f;",
                 "double" => " return 0.0;",
+                "long" => " return 0L;",
                 _ => " return null;",
             };
             let _ = writeln!(
@@ -394,8 +396,8 @@ mod tests {
         let decls = parse_c_declarations(&header_src);
         assert_eq!(
             decls.len(),
-            69,
-            "Expected 69 C ABI declarations in quick3d.h, found {}",
+            71,
+            "Expected 71 C ABI declarations in quick3d.h, found {}",
             decls.len()
         );
         let keycodes = parse_keycode_variants(&header_src);

@@ -1,10 +1,10 @@
 # Quick3D .NET Bindings (`ffi/DotNet`)
 
-Modern P/Invoke bindings for the `quick-3d` C11 ABI (`quick3d.h` v0.2.0), targeting **.NET 11** (`net11.0`) with zero NuGet or SWIG dependencies.
+Modern P/Invoke bindings for the `quick-3d` C11 ABI (`quick3d.h` v0.2.0), targeting **.NET 11** (`net11.0`) with zero NuGet or SWIG dependencies. Object resources use generation-checked 64-bit handles, not native pointers; handles are thread-local and must be disposed on their creating thread. Raw texture buffers and console string allocations remain pointer-based.
 
 ## Layout
 
-- `Quick3D/` — class library using source-generated `[LibraryImport("quick3d")]` declarations covering all 69 `extern` functions and 149 `KeyCode` variants, `NativeLibrary.SetDllImportResolver`, and `IDisposable` wrappers (`Display`, `Camera`, `Renderer`, `Shader`, `EventBuffer`, `ConsoleReader`, `DbLoader`, `Quick3DUtil`).
+- `Quick3D/` — class library using source-generated `[LibraryImport("quick3d")]` declarations covering all 71 `extern` functions and 149 `KeyCode` variants, `NativeLibrary.SetDllImportResolver`, and `IDisposable` wrappers (`Display`, `Camera`, `Renderer`, `Shader`, `EventBuffer`, `ConsoleReader`, `DbLoader`, `Quick3DUtil`).
 - `Example/` — interactive viewer with `--smoke` and `--help` support.
 - `Quick3D.Tests/` — standalone offline test runner (`--headless` and full hidden-display GPU mode) including live `quick3d.h` ABI drift checks.
 
