@@ -128,6 +128,7 @@ fn meshes_behind_camera_are_culled_and_counted() {
     for &node in &hidden {
         graph.set_node_visible(node, false);
     }
+    graph.propagate_visibility();
     bvh.set_node_visibility(&graph);
     let visible_after = bvh.collect_visible(&graph, &frustum);
     assert_eq!(visible_after.len(), visible_all.len() - hidden.len());
