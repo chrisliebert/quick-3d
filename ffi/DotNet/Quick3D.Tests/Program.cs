@@ -75,7 +75,7 @@ internal static class Program
             Assert(m.Success, $"Could not parse function name from: {s}");
             externNames.Add(m.Groups[1].Value);
         }
-        Assert(externNames.Count >= 69, $"Expected >=69 externs in quick3d.h, found {externNames.Count}");
+        Assert(externNames.Count == 71, $"Expected 71 externs in quick3d.h, found {externNames.Count}");
 
         var nativeMethodsType = typeof(Display).Assembly.GetType("Quick3D.NativeMethods")
             ?? throw new InvalidOperationException("Quick3D.NativeMethods type not found");
@@ -89,18 +89,23 @@ internal static class Program
             missing.Length == 0,
             $"NativeMethods is missing quick3d.h exports: {string.Join(", ", missing)}");
 
-        // 3. Verify Mouse struct layout.
-        Assert(Marshal.SizeOf<Mouse>() == 8, $"Expected sizeof(Mouse)==8, got {Marshal.SizeOf<Mouse>()}");
+        // 3. Verify the managed mouse value type.
         var mSample = new Mouse(12, -34);
         Assert(mSample.X == 12 && mSample.Y == -34, "Mouse constructor fields mismatch");
 
-        Console.WriteLine($"  [ok] ABI drift check ({externNames.Count} exports, {headerKeys.Length} KeyCode variants, sizeof(Mouse)=8)");
+        Console.WriteLine($"  [ok] ABI drift check ({externNames.Count} exports, {headerKeys.Length} KeyCode variants, managed Mouse value)");
     }
 
     private static void TestHeadlessConversions(string repoRoot)
     {
         Quick3DUtil.ThreadSleep(1);
         Quick3DUtil.ThreadYield();
+
+        var handleCamera = Camera.Create(320f, 240f);
+        handleCamera.MoveBackward(1f);
+        handleCamera.Dispose();
+        handleCamera.Dispose();
+        Assert(handleCamera.IsDisposed, "Camera handle should be disposed idempotently");
 
         var objPath = Path.Combine(repoRoot, "ffi", "Lua", "models", "test.obj");
         Assert(File.Exists(objPath), $"Missing fixture {objPath}");

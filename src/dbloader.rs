@@ -23,13 +23,19 @@ use crate::scene::Scene;
 
 /// Detect an [`image::ImageFormat`] from a texture name or file path extension
 /// (case-insensitive, supporting both `/` and `\` separators).
+///
+/// Returns `None` when the name has no recognized extension. The decoder can
+/// then try content-based format detection.
 pub fn detect_image_format(name_or_path: &str) -> Option<ImageFormat> {
     let file_name = name_or_path.rsplit(['/', '\\']).next()?;
     let ext = Path::new(file_name).extension()?;
     ImageFormat::from_extension(ext)
 }
 
-fn decode_with_png_sanitize(bytes: &[u8], format: Option<ImageFormat>) -> ImageResult<DynamicImage> {
+fn decode_with_png_sanitize(
+    bytes: &[u8],
+    format: Option<ImageFormat>,
+) -> ImageResult<DynamicImage> {
     let try_decode = |buf: &[u8]| match format {
         Some(fmt) => image::load_from_memory_with_format(buf, fmt),
         None => image::load_from_memory(buf),
@@ -44,8 +50,13 @@ fn decode_with_png_sanitize(bytes: &[u8], format: Option<ImageFormat>) -> ImageR
     })
 }
 
-/// Decode raw texture bytes using the file extension from `name_or_path` when recognized,
-/// falling back to header/magic-byte detection when the extension is absent, unknown, or mismatched.
+/// Decode raw texture bytes into an [`image::DynamicImage`].
+///
+/// Uses a recognized extension first, then retries content-based detection if
+/// the extension is absent, unknown, or mismatched. Supply a filename
+/// extension for formats such as TGA that do not have reliably detectable
+/// magic bytes. PNG decoding retries after stripping duplicate `iCCP` chunks
+/// when the initial decode fails.
 pub fn decode_image_bytes(name_or_path: &str, bytes: &[u8]) -> ImageResult<DynamicImage> {
     if let Some(fmt) = detect_image_format(name_or_path) {
         match decode_with_png_sanitize(bytes, Some(fmt)) {
@@ -61,12 +72,18 @@ pub fn decode_image_bytes(name_or_path: &str, bytes: &[u8]) -> ImageResult<Dynam
     decode_with_png_sanitize(bytes, None)
 }
 
-/// Decode an [`ImageBlob`] using its `name` extension, falling back to content sniffing.
+/// Decode an [`ImageBlob`] using its `name` extension, falling back to content
+/// sniffing.
+///
+/// This returns decoded CPU pixels; it does not perform a GPU upload.
 pub fn decode_image_blob(blob: &ImageBlob) -> ImageResult<DynamicImage> {
     decode_image_bytes(&blob.name, &blob.image)
 }
 
-/// SQLite database loader for scenes and shaders.
+/// Optional SQLite database reader for Quick3D scenes and legacy shader tables.
+///
+/// Available scene/shader methods require the crate's `sqlite` feature. This
+/// is Quick3D's schema, not a general-purpose 3D asset database reader.
 pub struct DBLoader {
     #[allow(dead_code)]
     filename: String,
@@ -93,6 +110,10 @@ pub struct SceneNodeTableRow {
 
 #[cfg(feature = "sqlite")]
 impl DBLoader {
+    /// Create a reader for an existing Quick3D SQLite database file.
+    ///
+    /// Requires the `sqlite` feature. This checks that the path exists; schema
+    /// errors are reported by the subsequent load operation.
     pub fn new(filename: &str) -> Result<DBLoader, DBLoaderError> {
         if !Path::new(filename).exists() {
             return Err(DBLoaderError::IoError(Error::new(
@@ -105,6 +126,10 @@ impl DBLoader {
         })
     }
 
+    /// Load a scene from Quick3D's legacy SQLite scene tables.
+    ///
+    /// The schema stores unindexed mesh vertices and a limited material
+    /// subset; it does not restore mesh transforms or modern PBR fields.
     pub fn load_scene(&self) -> Result<Scene, DBLoaderError> {
         let conn = Connection::open(Path::new(&self.filename)).map_err(DBLoaderError::DBError)?;
 
@@ -166,16 +191,19 @@ impl DBLoader {
         let scene_node_iter = scene_node_stmt
             .query_map(params![], |row| {
                 let material_id: i32 = row.get(1)?;
-                Ok((material_id, SceneNodeTableRow {
-                    name: row.get(0)?,
-                    material_index: material_id.saturating_sub(1) as usize,
-                    start_position: row.get(2)?,
-                    end_position: row.get(3)?,
-                    radius: row.get(4)?,
-                    center_x: row.get(5)?,
-                    center_y: row.get(6)?,
-                    center_z: row.get(7)?,
-                }))
+                Ok((
+                    material_id,
+                    SceneNodeTableRow {
+                        name: row.get(0)?,
+                        material_index: material_id.saturating_sub(1) as usize,
+                        start_position: row.get(2)?,
+                        end_position: row.get(3)?,
+                        radius: row.get(4)?,
+                        center_x: row.get(5)?,
+                        center_y: row.get(6)?,
+                        center_z: row.get(7)?,
+                    },
+                ))
             })
             .map_err(DBLoaderError::DBError)?;
 
@@ -235,6 +263,10 @@ impl DBLoader {
         })
     }
 
+    /// Load vertex and fragment shader text for a name and GLSL version.
+    ///
+    /// Reads the legacy `shader` and `shader_version` tables; this is unrelated
+    /// to model/texture import.
     pub fn load_shader_sources(
         &self,
         name: &str,
@@ -270,6 +302,10 @@ impl DBLoader {
 }
 
 /// Save a [`Scene`] into the SQLite database format consumed by [`DBLoader::load_scene`].
+///
+/// The legacy schema is lossy for current scenes: indexed meshes are expanded
+/// into vertices, mesh transforms are not saved, and modern PBR/alpha material
+/// fields are not represented.
 #[cfg(feature = "sqlite")]
 pub fn save_scene_to_sqlite(scene: &Scene, db_path: &Path) -> Result<(), DBLoaderError> {
     if scene.meshes.is_empty() {
@@ -460,9 +496,9 @@ pub fn save_scene_to_sqlite(scene: &Scene, db_path: &Path) -> Result<(), DBLoade
                 }
             }
 
-            cursor = cursor.checked_add(mesh_vert_count).ok_or_else(|| {
-                DBLoaderError::InvalidData("Vertex count overflow".to_string())
-            })?;
+            cursor = cursor
+                .checked_add(mesh_vert_count)
+                .ok_or_else(|| DBLoaderError::InvalidData("Vertex count overflow".to_string()))?;
             let end_pos = i32::try_from(cursor).map_err(|_| {
                 DBLoaderError::InvalidData("Vertex count exceeds i32 maximum".to_string())
             })?;
@@ -506,46 +542,53 @@ pub fn save_scene_to_sqlite(scene: &Scene, db_path: &Path) -> Result<(), DBLoade
     Ok(())
 }
 
-/// Convert a Wavefront `.obj` file into a SQLite scene database using pure Rust (`tobj` + `rusqlite`).
+/// Convert a Wavefront `.obj` file into Quick3D's SQLite scene database.
+///
+/// The OBJ is parsed with `tobj`; SQLite access is provided by `rusqlite`.
+/// The output follows the legacy schema limitations documented by
+/// [`save_scene_to_sqlite`].
 #[cfg(feature = "sqlite")]
 pub fn obj_to_sqlite(wavefront_path: &str, database_path: &str) -> Result<(), DBLoaderError> {
-    let scene = Scene::from_obj_file(wavefront_path)
-        .map_err(|e| DBLoaderError::InvalidData(format!("Failed to load OBJ '{}': {}", wavefront_path, e)))?;
+    let scene = Scene::from_obj_file(wavefront_path).map_err(|e| {
+        DBLoaderError::InvalidData(format!("Failed to load OBJ '{}': {}", wavefront_path, e))
+    })?;
     save_scene_to_sqlite(&scene, Path::new(database_path))
 }
 
 #[cfg(feature = "sqlite")]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_db_loader(ptr: *mut DBLoader) {
-    if !ptr.is_null() {
-        let box_ptr: Box<DBLoader> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_db_loader(handle: u64) {
+    crate::ffi_handles::remove::<DBLoader>(handle, crate::ffi_handles::DB_LOADER);
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_db_loader(_ptr: *mut libc::c_void) {
-    panic!("The SQLite feature is not enabled");
-}
+pub extern "C" fn free_db_loader(_handle: u64) {}
 
 #[cfg(feature = "sqlite")]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> Box<DBLoader> {
-    assert!(!filename_cstr.is_null(), "filename pointer must not be null");
+/// # Safety
+/// `filename_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> u64 {
+    assert!(
+        !filename_cstr.is_null(),
+        "filename pointer must not be null"
+    );
     let filename = unsafe { CStr::from_ptr(filename_cstr).to_string_lossy().into_owned() };
     let dbloader = DBLoader::new(&filename).expect("Unable to create database loader");
     println!("Loaded {}", &filename);
-    Box::new(dbloader)
+    crate::ffi_handles::insert(crate::ffi_handles::DB_LOADER, dbloader)
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> Box<libc::c_void> {
+/// # Safety
+/// `filename_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> u64 {
     panic!("The SQLite feature is not enabled");
 }
 
@@ -580,13 +623,19 @@ mod tests {
         assert_eq!(detect_image_format("albedo.png"), Some(ImageFormat::Png));
         assert_eq!(detect_image_format("TEXTURE.PNG"), Some(ImageFormat::Png));
         assert_eq!(detect_image_format("wood.jpg"), Some(ImageFormat::Jpeg));
-        assert_eq!(detect_image_format("DIR/SUB/PHOTO.JPG"), Some(ImageFormat::Jpeg));
+        assert_eq!(
+            detect_image_format("DIR/SUB/PHOTO.JPG"),
+            Some(ImageFormat::Jpeg)
+        );
         assert_eq!(
             detect_image_format("textures\\chair\\Wood.JPEG"),
             Some(ImageFormat::Jpeg)
         );
         assert_eq!(detect_image_format("decal.tga"), Some(ImageFormat::Tga));
-        assert_eq!(detect_image_format("models\\Mask.TGA"), Some(ImageFormat::Tga));
+        assert_eq!(
+            detect_image_format("models\\Mask.TGA"),
+            Some(ImageFormat::Tga)
+        );
         assert_eq!(detect_image_format("ui.bmp"), Some(ImageFormat::Bmp));
         assert_eq!(detect_image_format("Hud.BmP"), Some(ImageFormat::Bmp));
 
@@ -687,7 +736,8 @@ mod tests {
         let iccp_chunk = build_png_chunk(b"iCCP", iccp_payload);
         let bad_second_iccp = build_png_chunk(b"iCCP", b"bad");
 
-        let mut dup_png = Vec::with_capacity(png_bytes.len() + iccp_chunk.len() + bad_second_iccp.len());
+        let mut dup_png =
+            Vec::with_capacity(png_bytes.len() + iccp_chunk.len() + bad_second_iccp.len());
         dup_png.extend_from_slice(&png_bytes[..33]);
         dup_png.extend_from_slice(&iccp_chunk);
         dup_png.extend_from_slice(&bad_second_iccp);
@@ -739,10 +789,8 @@ mod tests {
             }],
         };
 
-        let db_path = std::env::temp_dir().join(format!(
-            "quick3d_roundtrip_{}.db",
-            std::process::id()
-        ));
+        let db_path =
+            std::env::temp_dir().join(format!("quick3d_roundtrip_{}.db", std::process::id()));
         save_scene_to_sqlite(&scene, &db_path).expect("save_scene_to_sqlite should succeed");
         let loaded = DBLoader::new(db_path.to_str().unwrap())
             .expect("DBLoader::new should open written DB")

@@ -129,9 +129,18 @@ impl Shader {
 /// `extern Shader shader_default(Display display);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn shader_default(_display: *const libc::c_void) -> Box<Shader> {
+pub extern "C" fn shader_default(display: u64) -> u64 {
+    if crate::ffi_handles::with::<crate::display::Display, _>(
+        display,
+        crate::ffi_handles::DISPLAY,
+        |_| (),
+    )
+    .is_none()
+    {
+        return 0;
+    }
     match Shader::default_vulkan() {
-        Ok(s) => Box::new(s),
+        Ok(s) => crate::ffi_handles::insert(crate::ffi_handles::SHADER, s),
         Err(e) => panic!("Unable to load default Vulkan shader: {:?}", e),
     }
 }
@@ -139,64 +148,106 @@ pub extern "C" fn shader_default(_display: *const libc::c_void) -> Box<Shader> {
 /// `extern void free_shader(Shader shader);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_shader(ptr: *mut Shader) {
-    if !ptr.is_null() {
-        let box_ptr: Box<Shader> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_shader(handle: u64) {
+    crate::ffi_handles::remove::<Shader>(handle, crate::ffi_handles::SHADER);
 }
 
 /// `extern Shader get_shader_from_dbloader(const char* name, DBLoader dbloader, Display display);`
 #[cfg(feature = "sqlite")]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn get_shader_from_dbloader(
+/// # Safety
+/// `shader_name_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn get_shader_from_dbloader(
     shader_name_cstr: *const libc::c_char,
-    dbloader: *const DBLoader,
-    _display: *const libc::c_void,
-) -> Box<Shader> {
-    assert!(!dbloader.is_null(), "dbloader pointer must not be null");
-    let dbloader = unsafe { &*dbloader };
-    let shader_name = crate::cstr_to_string(shader_name_cstr, "shader_name");
-    let shader = Shader::from_dbloader(&shader_name, dbloader)
-        .expect("Unable to load shader from database");
-    Box::new(shader)
+    dbloader: u64,
+    display: u64,
+) -> u64 {
+    let Some(shader) = (unsafe {
+        crate::ffi_handles::with::<DBLoader, _>(
+            dbloader,
+            crate::ffi_handles::DB_LOADER,
+            |dbloader| {
+                if crate::ffi_handles::with::<crate::display::Display, _>(
+                    display,
+                    crate::ffi_handles::DISPLAY,
+                    |_| (),
+                )
+                .is_none()
+                {
+                    return None;
+                }
+                let shader_name = crate::cstr_to_string(shader_name_cstr, "shader_name");
+                Some(
+                    Shader::from_dbloader(&shader_name, dbloader)
+                        .expect("Unable to load shader from database"),
+                )
+            },
+        )
+    })
+    .flatten() else {
+        return 0;
+    };
+    crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader)
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn get_shader_from_dbloader(
+/// # Safety
+/// `shader_name_cstr` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn get_shader_from_dbloader(
     _shader_name_cstr: *const libc::c_char,
-    _dbloader: *const libc::c_void,
-    _display: *const libc::c_void,
-) -> Box<Shader> {
+    _dbloader: u64,
+    _display: u64,
+) -> u64 {
     panic!("The SQLite feature is not enabled");
 }
 
 /// `extern Shader get_shader_from_source(const char* vertex, const char* fragment, Display display);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn get_shader_from_source(
+/// # Safety
+/// Both source arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn get_shader_from_source(
     vertex_cstr: *const libc::c_char,
     fragment_cstr: *const libc::c_char,
-    _display: *const libc::c_void,
-) -> Box<Shader> {
-    let vertex = crate::cstr_to_string(vertex_cstr, "vertex");
-    let fragment = crate::cstr_to_string(fragment_cstr, "fragment");
+    display: u64,
+) -> u64 {
+    if crate::ffi_handles::with::<crate::display::Display, _>(
+        display,
+        crate::ffi_handles::DISPLAY,
+        |_| (),
+    )
+    .is_none()
+    {
+        return 0;
+    }
+    let vertex = unsafe { crate::cstr_to_string(vertex_cstr, "vertex") };
+    let fragment = unsafe { crate::cstr_to_string(fragment_cstr, "fragment") };
     let shader = Shader::from_source(&vertex, &fragment).expect("Unable to create shader");
-    Box::new(shader)
+    crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader)
 }
 
 /// `extern bool shader_source_is_valid(const char* vertex, const char* fragment, Display display);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn shader_source_is_valid(
+/// # Safety
+/// Both source arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn shader_source_is_valid(
     vertex_cstr: *const libc::c_char,
     fragment_cstr: *const libc::c_char,
-    _display: *const libc::c_void,
+    display: u64,
 ) -> bool {
-    if vertex_cstr.is_null() || fragment_cstr.is_null() {
+    if vertex_cstr.is_null()
+        || fragment_cstr.is_null()
+        || crate::ffi_handles::with::<crate::display::Display, _>(
+            display,
+            crate::ffi_handles::DISPLAY,
+            |_| (),
+        )
+        .is_none()
+    {
         return false;
     }
     let vertex = unsafe { std::ffi::CStr::from_ptr(vertex_cstr).to_string_lossy() };

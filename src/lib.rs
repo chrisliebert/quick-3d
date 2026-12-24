@@ -13,9 +13,13 @@ pub mod common;
 pub mod dbloader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod display;
+pub mod export;
+#[cfg(not(target_arch = "wasm32"))]
+mod ffi_handles;
 pub mod formats;
 #[cfg(feature = "gamepad")]
 pub mod gamepad;
+pub mod heightfield;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod input;
 pub mod objloader;
@@ -38,37 +42,41 @@ use display::Display;
 use scene::{Scene, SceneError};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
+pub(crate) unsafe fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
     assert!(!ptr.is_null(), "{} pointer must not be null", label);
-    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn cstr_to_string(_ptr: *const std::os::raw::c_char, label: &str) -> String {
+pub(crate) unsafe fn cstr_to_string(_ptr: *const std::os::raw::c_char, label: &str) -> String {
     let _ = label;
     panic!("quick-3d C-string FFI is unavailable on wasm32 targets")
 }
 
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[no_mangle]
-pub extern "C" fn obj2sqlite(
+/// # Safety
+/// Both arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
     database_file: *const libc::c_char,
 ) {
-    let filename1 = cstr_to_string(wavefront_file, "wavefront_file");
-    let filename2 = cstr_to_string(database_file, "database_file");
+    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
     dbloader::obj_to_sqlite(&filename1, &filename2)
         .unwrap_or_else(|e| panic!("Unable to convert {} to {}: {:?}", filename1, filename2, e));
 }
 
 #[cfg(not(any(feature = "sqlite", target_arch = "wasm32")))]
 #[no_mangle]
-pub extern "C" fn obj2sqlite(
+/// # Safety
+/// Both arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
     database_file: *const libc::c_char,
 ) {
-    let filename1 = cstr_to_string(wavefront_file, "wavefront_file");
-    let filename2 = cstr_to_string(database_file, "database_file");
+    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
     panic!(
         "Unable to convert {} to {}, the SQLite feature is not enabled.",
         filename1, filename2
@@ -104,7 +112,7 @@ fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn convert_obj_file<F>(
+unsafe fn convert_obj_file<F>(
     wavefront_file: *const libc::c_char,
     out_file: *const libc::c_char,
     kind: &str,
@@ -112,8 +120,8 @@ fn convert_obj_file<F>(
 ) where
     F: FnOnce(&Scene, String) -> Result<(), SceneError>,
 {
-    let filename = cstr_to_string(wavefront_file, "wavefront_file");
-    let out_str = cstr_to_string(out_file, "filename");
+    let filename = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+    let out_str = unsafe { cstr_to_string(out_file, "filename") };
     let scene = Scene::from_obj_file(&filename)
         .unwrap_or_else(|e| panic!("Unable to load OBJ file {}: {:?}", filename, e));
     let legacy_scene = scene_with_unindexed_triangles(scene);
@@ -125,35 +133,48 @@ fn convert_obj_file<F>(
 /// `extern void obj2bin(const char* wavefront, const char* filename);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn obj2bin(wavefront_file: *const libc::c_char, binfile: *const libc::c_char) {
-    convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
-        scene.to_binary_file(path)
-    });
+/// # Safety
+/// Both arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn obj2bin(
+    wavefront_file: *const libc::c_char,
+    binfile: *const libc::c_char,
+) {
+    unsafe {
+        convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
+            scene.to_binary_file(path)
+        });
+    }
 }
 
 /// `extern void obj2compressed(const char* wavefront, const char* filename);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn obj2compressed(
+/// # Safety
+/// Both arguments must point to valid NUL-terminated C strings.
+pub unsafe extern "C" fn obj2compressed(
     wavefront_file: *const libc::c_char,
     binfile: *const libc::c_char,
 ) {
-    convert_obj_file(
-        wavefront_file,
-        binfile,
-        "compressed binary file",
-        |scene, path| scene.to_compressed_binary_file(path),
-    );
+    unsafe {
+        convert_obj_file(
+            wavefront_file,
+            binfile,
+            "compressed binary file",
+            |scene, path| scene.to_compressed_binary_file(path),
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_display(
+/// # Safety
+/// `title` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_display(
     screen_width: i32,
     screen_height: i32,
     title: *const libc::c_char,
-) -> Box<Display> {
-    let window_title = cstr_to_string(title, "title");
+) -> u64 {
+    let window_title = unsafe { cstr_to_string(title, "title") };
     let display = Display::new(
         screen_width.max(1) as u32,
         screen_height.max(1) as u32,
@@ -161,17 +182,19 @@ pub extern "C" fn create_display(
         true,
     )
     .expect("Unable to create display");
-    Box::new(display)
+    ffi_handles::insert(ffi_handles::DISPLAY, display)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_hidden_display(
+/// # Safety
+/// `title` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_hidden_display(
     screen_width: i32,
     screen_height: i32,
     title: *const libc::c_char,
-) -> Box<Display> {
-    let window_title = cstr_to_string(title, "title");
+) -> u64 {
+    let window_title = unsafe { cstr_to_string(title, "title") };
     let display = Display::new(
         screen_width.max(1) as u32,
         screen_height.max(1) as u32,
@@ -179,16 +202,13 @@ pub extern "C" fn create_hidden_display(
         false,
     )
     .expect("Unable to create display");
-    Box::new(display)
+    ffi_handles::insert(ffi_handles::DISPLAY, display)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_display(ptr: *mut Display) {
-    if !ptr.is_null() {
-        let box_ptr: Box<Display> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_display(handle: u64) {
+    ffi_handles::remove::<Display>(handle, ffi_handles::DISPLAY);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,18 +227,18 @@ pub extern "C" fn thread_yield() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn window_hide(display: *const Display) {
-    if let Some(d) = unsafe { display.as_ref() } {
+pub extern "C" fn window_hide(handle: u64) {
+    ffi_handles::with::<Display, _>(handle, ffi_handles::DISPLAY, |d| {
         d.hide();
-    }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn window_show(display: *const Display) {
-    if let Some(d) = unsafe { display.as_ref() } {
+pub extern "C" fn window_show(handle: u64) {
+    ffi_handles::with::<Display, _>(handle, ffi_handles::DISPLAY, |d| {
         d.show();
-    }
+    });
 }
 
 #[cfg(test)]
@@ -266,8 +286,8 @@ mod tests {
         scene
             .encode_to_writer(&mut raw_buf)
             .expect("binary encode failed");
-        let decoded_raw = Scene::decode_from_reader(&mut Cursor::new(&raw_buf))
-            .expect("binary decode failed");
+        let decoded_raw =
+            Scene::decode_from_reader(&mut Cursor::new(&raw_buf)).expect("binary decode failed");
         assert_eq!(scene, decoded_raw);
 
         let mut gz_buf = Vec::new();
@@ -327,7 +347,11 @@ mod tests {
             &camera.projection_matrix,
         );
         let visible = bvh.collect_visible(&graph, &frustum);
-        assert_eq!(visible.len(), 4, "all 4 scene meshes should be visible from z=9");
+        assert_eq!(
+            visible.len(),
+            4,
+            "all 4 scene meshes should be visible from z=9"
+        );
 
         let mut scratch = crate::scenegraph::CullScratch::default();
         let mut visible_into = Vec::new();
@@ -388,7 +412,10 @@ mod tests {
         assert_eq!(shader.fragment_spv.first().copied(), Some(0x0723_0203));
         assert_eq!(shader.shadow_vertex_spv.first().copied(), Some(0x0723_0203));
         assert_eq!(shader.skybox_vertex_spv.first().copied(), Some(0x0723_0203));
-        assert_eq!(shader.skybox_fragment_spv.first().copied(), Some(0x0723_0203));
+        assert_eq!(
+            shader.skybox_fragment_spv.first().copied(),
+            Some(0x0723_0203)
+        );
     }
 
     #[test]
@@ -397,9 +424,9 @@ mod tests {
         assert_eq!(verts.len(), 8);
         assert_eq!(indices.len(), 36);
         assert!(indices.iter().all(|&i| (i as usize) < verts.len()));
-        assert!(verts
+        assert!(verts.iter().all(|v| v
             .iter()
-            .all(|v| v.iter().all(|&c| (c - 1.0).abs() < 1e-6 || (c + 1.0).abs() < 1e-6)));
+            .all(|&c| (c - 1.0).abs() < 1e-6 || (c + 1.0).abs() < 1e-6)));
     }
 
     fn load_obj_if_present_with<'a, F>(path: &'a Path, loader: F) -> Option<Scene>
@@ -409,10 +436,7 @@ mod tests {
         if !path.is_file() {
             return None;
         }
-        Some(
-            loader(path)
-                .unwrap_or_else(|e| panic!("Unable to load {}: {:?}", path.display(), e)),
-        )
+        Some(loader(path).unwrap_or_else(|e| panic!("Unable to load {}: {:?}", path.display(), e)))
     }
 
     fn load_obj_if_present(path: &Path) -> Option<Scene> {
@@ -470,28 +494,29 @@ mod tests {
     }
 
     #[test]
-    fn test_ffi_null_and_invalid_keycode_safety() {
+    fn test_ffi_invalid_handles_and_invalid_keycode_safety() {
         use std::ffi::CString;
 
-        assert!(!crate::input::display_closed(std::ptr::null()));
-        assert!(crate::input::events_empty(std::ptr::null()));
-        crate::input::print_events(std::ptr::null());
-        assert!(!crate::input::key_pressed(std::ptr::null(), 0));
-        assert!(!crate::input::key_released(std::ptr::null(), -1));
-        assert!(!crate::input::mouse_pressed_left(std::ptr::null()));
-        assert!(!crate::input::mouse_pressed_right(std::ptr::null()));
-        assert!(!crate::input::mouse_released_left(std::ptr::null()));
-        assert!(!crate::input::mouse_released_right(std::ptr::null()));
-        assert!(crate::input::console_is_closed(std::ptr::null()));
-        assert!(crate::input::read_console_buffer(std::ptr::null()).is_null());
+        assert!(crate::input::display_closed(0));
+        assert!(crate::input::events_empty(0));
+        crate::input::print_events(0);
+        assert!(!crate::input::key_pressed(0, 0));
+        assert!(!crate::input::key_released(0, -1));
+        assert!(!crate::input::mouse_pressed_left(0));
+        assert!(!crate::input::mouse_pressed_right(0));
+        assert!(!crate::input::mouse_released_left(0));
+        assert!(!crate::input::mouse_released_right(0));
+        assert_eq!(crate::input::mouse_moved(0), 0);
+        assert!(crate::input::console_is_closed(0));
+        assert!(crate::input::read_console_buffer(0).is_null());
 
-        crate::window_hide(std::ptr::null());
-        crate::window_show(std::ptr::null());
-        assert!(!crate::shader::shader_source_is_valid(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null()
-        ));
+        crate::window_hide(0);
+        crate::window_show(0);
+        let vertex = CString::new("void main() {}").unwrap();
+        let fragment = CString::new("void main() {}").unwrap();
+        assert!(!unsafe {
+            crate::shader::shader_source_is_valid(vertex.as_ptr(), fragment.as_ptr(), 0)
+        });
 
         assert!(crate::input::KeyCode::from_raw(-1).is_none());
         assert!(crate::input::KeyCode::from_raw(149).is_none());
@@ -501,44 +526,50 @@ mod tests {
         );
 
         let raw = CString::new("hello").unwrap().into_raw();
-        crate::input::free_console_buffer(raw);
-        crate::input::free_console_buffer(std::ptr::null_mut());
+        unsafe {
+            crate::input::free_console_buffer(raw);
+            crate::input::free_console_buffer(std::ptr::null_mut());
+        }
 
-        crate::renderer::renderer_set_skybox_enabled(std::ptr::null(), true);
-        assert!(!crate::renderer::renderer_is_skybox_enabled(
-            std::ptr::null()
-        ));
-        crate::renderer::free_renderer(std::ptr::null_mut());
-        crate::camera::free_camera(std::ptr::null_mut());
-        crate::free_display(std::ptr::null_mut());
-        crate::shader::free_shader(std::ptr::null_mut());
-        crate::input::free_events(std::ptr::null_mut());
-        crate::input::free_mouse(std::ptr::null_mut());
-        crate::input::wait_console_quit(std::ptr::null_mut());
+        crate::renderer::renderer_set_skybox_enabled(0, true);
+        assert!(!crate::renderer::renderer_is_skybox_enabled(0));
+        crate::renderer::free_renderer(0);
+        crate::camera::free_camera(0);
+        crate::free_display(0);
+        crate::shader::free_shader(0);
+        crate::input::free_events(0);
+        crate::input::free_mouse(0);
+        crate::input::wait_console_quit(0);
     }
 
     #[test]
     fn test_ffi_camera_look_at_and_set_aspect() {
-        let cam_box = crate::camera::camera_look_at(1280.0, 720.0, 7.2, 4.6, 11.2, 1.0, 1.2, 1.4);
+        let camera = crate::camera::camera_look_at(1280.0, 720.0, 7.2, 4.6, 11.2, 1.0, 1.2, 1.4);
         let expected_dir = (Vec3::new(1.0, 1.2, 1.4) - Vec3::new(7.2, 4.6, 11.2)).normalize();
-        assert!(cam_box.direction.is_finite());
-        assert!((cam_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
-        assert!(cam_box.direction.dot(expected_dir) > 0.999);
-        let aspect_16_9 = cam_box.projection_matrix[1][1] / cam_box.projection_matrix[0][0];
-        assert!((aspect_16_9 - (16.0 / 9.0)).abs() < 1e-4);
+        let aspect_for = |handle| {
+            crate::ffi_handles::with::<crate::camera::Camera, _>(
+                handle,
+                crate::ffi_handles::CAMERA,
+                |camera| {
+                    assert!(camera.direction.is_finite());
+                    assert!((camera.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
+                    assert!(camera.direction.dot(expected_dir) > 0.999);
+                    camera.projection_matrix[1][1] / camera.projection_matrix[0][0]
+                },
+            )
+            .expect("camera handle should remain valid")
+        };
 
-        let raw_cam = Box::into_raw(cam_box);
-        let resized_box = crate::camera::camera_set_aspect(raw_cam, 800.0, 600.0);
-        let aspect_4_3 = resized_box.projection_matrix[1][1] / resized_box.projection_matrix[0][0];
-        assert!((aspect_4_3 - (4.0 / 3.0)).abs() < 1e-4);
-        assert!((resized_box.position - Vec3::new(7.2, 4.6, 11.2)).length() < 1e-5);
-        assert!(resized_box.direction.dot(expected_dir) > 0.999);
+        assert!((aspect_for(camera) - (16.0 / 9.0)).abs() < 1e-4);
+        assert_eq!(
+            crate::camera::camera_set_aspect(camera, 800.0, 600.0),
+            camera
+        );
+        assert!((aspect_for(camera) - (4.0 / 3.0)).abs() < 1e-4);
 
-        let fallback_box = crate::camera::camera_set_aspect(Box::into_raw(resized_box), 0.0, -10.0);
-        let aspect_fallback =
-            fallback_box.projection_matrix[1][1] / fallback_box.projection_matrix[0][0];
-        assert!((aspect_fallback - (16.0 / 9.0)).abs() < 1e-4);
-        crate::camera::free_camera(Box::into_raw(fallback_box));
+        assert_eq!(crate::camera::camera_set_aspect(camera, 0.0, -10.0), camera);
+        assert!((aspect_for(camera) - (16.0 / 9.0)).abs() < 1e-4);
+        crate::camera::free_camera(camera);
     }
 
     #[test]
@@ -562,7 +593,8 @@ mod tests {
         );
 
         let pid = std::process::id();
-        let bin_guard = TempGuard(std::env::temp_dir().join(format!("quick3d_ffi_obj2bin_{}.bin", pid)));
+        let bin_guard =
+            TempGuard(std::env::temp_dir().join(format!("quick3d_ffi_obj2bin_{}.bin", pid)));
         let gz_guard = TempGuard(
             std::env::temp_dir().join(format!("quick3d_ffi_obj2compressed_{}.bin.gz", pid)),
         );
@@ -571,8 +603,10 @@ mod tests {
         let bin_cstr = CString::new(bin_guard.0.to_str().unwrap()).unwrap();
         let gz_cstr = CString::new(gz_guard.0.to_str().unwrap()).unwrap();
 
-        crate::obj2bin(obj_cstr.as_ptr(), bin_cstr.as_ptr());
-        crate::obj2compressed(obj_cstr.as_ptr(), gz_cstr.as_ptr());
+        unsafe {
+            crate::obj2bin(obj_cstr.as_ptr(), bin_cstr.as_ptr());
+            crate::obj2compressed(obj_cstr.as_ptr(), gz_cstr.as_ptr());
+        }
 
         assert!(bin_guard.0.is_file());
         assert!(gz_guard.0.is_file());
@@ -588,7 +622,10 @@ mod tests {
         assert!(decoded_bin.meshes.iter().any(|m| m.name == "Torus"));
         assert!(decoded_bin.meshes.iter().any(|m| m.name == "Suzanne"));
         assert!(decoded_bin.meshes.iter().any(|m| m.name == "Plane"));
-        assert!(decoded_bin.materials.iter().any(|m| m.name == "Material.001"));
+        assert!(decoded_bin
+            .materials
+            .iter()
+            .any(|m| m.name == "Material.001"));
         assert!(decoded_bin
             .meshes
             .iter()
@@ -598,7 +635,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "file pointer must not be null")]
     fn test_cstr_to_string_null_panics() {
-        let _ = crate::cstr_to_string(std::ptr::null(), "file");
+        unsafe {
+            let _ = crate::cstr_to_string(std::ptr::null(), "file");
+        }
     }
 
     #[test]

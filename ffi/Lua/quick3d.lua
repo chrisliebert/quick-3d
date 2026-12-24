@@ -428,7 +428,7 @@ end
 
 function EventBuffer.mouse_moved(self, keycode)
   local mouse = wrapper.mouse_moved(self.struct)
-  local x, y = mouse.x, mouse.y
+  local x, y = wrapper.mouse_x(mouse), wrapper.mouse_y(mouse)
   wrapper.free_mouse(mouse)
   return x, y
 end

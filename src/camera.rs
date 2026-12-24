@@ -163,13 +163,14 @@ impl Camera {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn map_camera<F>(camera: *mut Camera, op: F) -> Box<Camera>
+fn map_camera<F>(camera: u64, op: F) -> u64
 where
     F: FnOnce(&Camera) -> Camera,
 {
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    let camera: Box<Camera> = unsafe { Box::from_raw(camera) };
-    Box::new(op(&camera))
+    crate::ffi_handles::with_mut(camera, crate::ffi_handles::CAMERA, |current| {
+        *current = op(current);
+    })
+    .map_or(0, |_| camera)
 }
 
 /// `extern Camera camera_look_at(float screen_width, float screen_height, float px, float py, float pz, float tx, float ty, float tz);`
@@ -184,74 +185,77 @@ pub extern "C" fn camera_look_at(
     tx: libc::c_float,
     ty: libc::c_float,
     tz: libc::c_float,
-) -> Box<Camera> {
-    Box::new(Camera::look_at(
-        screen_width,
-        screen_height,
-        Vec3::new(px, py, pz),
-        Vec3::new(tx, ty, tz),
-    ))
+) -> u64 {
+    crate::ffi_handles::insert(
+        crate::ffi_handles::CAMERA,
+        Camera::look_at(
+            screen_width,
+            screen_height,
+            Vec3::new(px, py, pz),
+            Vec3::new(tx, ty, tz),
+        ),
+    )
 }
 
 /// `extern Camera camera_set_aspect(Camera camera, float screen_width, float screen_height);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn camera_set_aspect(
-    camera: *mut Camera,
+    camera: u64,
     screen_width: libc::c_float,
     screen_height: libc::c_float,
-) -> Box<Camera> {
+) -> u64 {
     map_camera(camera, |c| c.set_aspect(screen_width, screen_height))
 }
 
 /// `extern Camera camera_aim(Camera camera, double x, double y);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn camera_aim(camera: *mut Camera, x: libc::c_double, y: libc::c_double) -> Box<Camera> {
+pub extern "C" fn camera_aim(camera: u64, x: libc::c_double, y: libc::c_double) -> u64 {
     map_camera(camera, |c| c.aim(x, y))
 }
 
 /// `extern Camera camera_move_forward(Camera camera, float amount);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn camera_move_forward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
+pub extern "C" fn camera_move_forward(camera: u64, amount: libc::c_float) -> u64 {
     map_camera(camera, |c| c.move_forward(amount))
 }
 
 /// `extern Camera camera_move_backward(Camera camera, float amount);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn camera_move_backward(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
+pub extern "C" fn camera_move_backward(camera: u64, amount: libc::c_float) -> u64 {
     map_camera(camera, |c| c.move_backward(amount))
 }
 
 /// `extern Camera camera_move_left(Camera camera, float amount);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn camera_move_left(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
+pub extern "C" fn camera_move_left(camera: u64, amount: libc::c_float) -> u64 {
     map_camera(camera, |c| c.move_left(amount))
 }
 
 /// `extern Camera camera_move_right(Camera camera, float amount);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn camera_move_right(camera: *mut Camera, amount: libc::c_float) -> Box<Camera> {
+pub extern "C" fn camera_move_right(camera: u64, amount: libc::c_float) -> u64 {
     map_camera(camera, |c| c.move_right(amount))
 }
 
 /// `extern Camera create_camera(float screen_width, float screen_height);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn create_camera(screen_width: f32, screen_height: f32) -> Box<Camera> {
-    Box::new(Camera::new(screen_width, screen_height))
+pub extern "C" fn create_camera(screen_width: f32, screen_height: f32) -> u64 {
+    crate::ffi_handles::insert(
+        crate::ffi_handles::CAMERA,
+        Camera::new(screen_width, screen_height),
+    )
 }
 
 /// `extern void free_camera(Camera memory);`
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn free_camera(ptr: *mut Camera) {
-    if !ptr.is_null() {
-        let box_ptr: Box<Camera> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_camera(handle: u64) {
+    crate::ffi_handles::remove::<Camera>(handle, crate::ffi_handles::CAMERA);
 }

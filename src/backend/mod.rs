@@ -106,7 +106,11 @@ pub(crate) trait RendererBackend {
     );
     fn remove_mesh_slot(&mut self, slot_idx: usize);
 
-    fn set_mesh_instances(&mut self, slot_idx: usize, transforms: &[Mat4]) -> Result<(), RendererError>;
+    fn set_mesh_instances(
+        &mut self,
+        slot_idx: usize,
+        transforms: &[Mat4],
+    ) -> Result<(), RendererError>;
     fn mesh_instance_count(&self, slot_idx: usize) -> usize;
 
     #[allow(clippy::too_many_arguments)]

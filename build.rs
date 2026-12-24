@@ -43,6 +43,10 @@ fn generate_quick3d_header() {
  * Intentionally omits C preprocessor directives (#include, #ifndef, #ifdef)\n\
  * so LuaJIT's ffi.cdef() can parse this header directly. C/C++ callers must\n\
  * #include <stdbool.h> and <stdint.h> before \"quick3d.h\" (C++: wrap in extern \"C\").\n\
+ *\n\
+ * Object handles are nonzero 53-bit, type-tagged, generation-checked IDs, not pointers.\n\
+ * They are thread-local and must only be used and released on the creating thread.\n\
+ * Raw buffers and C strings remain pointer-based and follow their Rust # Safety contracts.\n\
  */\n\n",
     );
 

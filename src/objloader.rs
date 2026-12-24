@@ -178,13 +178,15 @@ pub fn sanitize_png_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Resolve a model path directly or under the repository's known model roots.
+///
+/// This checks the requested path, `models/`, and the sibling
+/// `../sdlgl3-wavefront/models/` root. Returns `None` when no file exists.
 pub fn resolve_model_path(requested: &Path) -> Option<PathBuf> {
     if requested.is_file() {
         return Some(requested.to_path_buf());
     }
-    let file_part = requested
-        .strip_prefix(MODEL_DIR)
-        .unwrap_or(requested);
+    let file_part = requested.strip_prefix(MODEL_DIR).unwrap_or(requested);
     for candidate in [
         Path::new(MODEL_DIR).join(file_part),
         Path::new("../sdlgl3-wavefront/models").join(file_part),
@@ -243,7 +245,8 @@ fn parse_group_usemtl_map(obj_path: &Path) -> HashMap<String, String> {
                 map.entry(current_group.clone())
                     .or_insert_with(|| current_usemtl.clone());
             }
-        } else if line.starts_with("f ") && !current_group.is_empty() && !current_usemtl.is_empty() {
+        } else if line.starts_with("f ") && !current_group.is_empty() && !current_usemtl.is_empty()
+        {
             map.entry(current_group.clone())
                 .or_insert_with(|| current_usemtl.clone());
         }
@@ -251,8 +254,13 @@ fn parse_group_usemtl_map(obj_path: &Path) -> HashMap<String, String> {
     map
 }
 
-/// Load a Wavefront `.obj` + `.mtl` file into a `Scene`, using `sdlgl3-wavefront`'s
-/// BaseColor derivation and heuristic material texture resolution.
+/// Load a Wavefront `.obj` + `.mtl` file into a [`Scene`].
+///
+/// Faces are triangulated and unified to a single index. Missing normals are
+/// generated and missing UVs become zero. Material support includes diffuse
+/// color/maps, opacity, and selected roughness/metallic/normal-map conventions;
+/// it is not a complete MTL implementation. Referenced texture files that
+/// cannot be resolved are omitted rather than treated as fatal errors.
 pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneError> {
     let model_path = resolve_model_path(requested_path.as_ref()).ok_or_else(|| {
         SceneError::Format(format!(
@@ -321,7 +329,8 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
 
         if resolved_tex.is_empty() {
             let mat_lower = m.name.to_ascii_lowercase();
-            let heuristic = if mat_lower.contains("chair_wood") || mat_lower.contains("woodsurface") {
+            let heuristic = if mat_lower.contains("chair_wood") || mat_lower.contains("woodsurface")
+            {
                 Some("cloth_ball/cracked_wood_plank_diffuse_xtm.jpg")
             } else if mat_lower.contains("chair_thickness") || mat_lower.contains("towel") {
                 Some("cloth_ball/Striped_cotton_01_diffuse_xtm.png")
@@ -344,20 +353,38 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             .as_deref()
             .or_else(|| m.unknown_param.get("map_Bump").map(|s| s.as_str()))
             .or_else(|| m.unknown_param.get("norm").map(|s| s.as_str()))
-            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
             .unwrap_or_default();
         let roughness_texname = m
             .unknown_param
             .get("map_Pr")
             .map(|s| s.as_str())
             .or(m.shininess_texture.as_deref())
-            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
             .unwrap_or_default();
         let metallic_texname = m
             .unknown_param
             .get("map_Pm")
             .map(|s| s.as_str())
-            .and_then(|ref_str| if ref_str.is_empty() { None } else { load_tex_blob(ref_str) })
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
             .unwrap_or_default();
 
         let opacity = m.dissolve.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -377,7 +404,11 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             !metallic_texname.is_empty(),
         );
 
-        let mut mat = Material::new(m.name.clone(), m.diffuse.unwrap_or([0.8, 0.8, 0.8]), resolved_tex);
+        let mut mat = Material::new(
+            m.name.clone(),
+            m.diffuse.unwrap_or([0.8, 0.8, 0.8]),
+            resolved_tex,
+        );
         mat.normal_texname = normal_texname;
         mat.roughness_texname = roughness_texname;
         mat.metallic_texname = metallic_texname;

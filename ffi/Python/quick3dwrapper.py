@@ -105,6 +105,8 @@ _FUNCTION_NAMES = (
     "mouse_released_right",
     "mouse_moved",
     "free_mouse",
+    "mouse_x",
+    "mouse_y",
     "free_events",
     # Asynchronous stdin console reader
     "create_console_reader",
@@ -185,18 +187,14 @@ if not _try_load_swig_backend():
     _THIS_DIR = Path(__file__).resolve().parent
     _REPO_ROOT = _THIS_DIR.parents[1]
 
-    class _CMouse(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
-
     class Mouse:
-        """Python view over ``quick3d.h``'s ``Mouse`` struct (``Mouse*`` owned until ``free_mouse``)."""
+        """Python value copied from a generation-checked native mouse handle."""
 
         def __init__(self, x: int = 0, y: int = 0, _ptr: Optional[int] = None) -> None:
             self._ptr: Optional[int] = _ptr
             if _ptr:
-                c_mouse = _CMouse.from_address(_ptr)
-                self.x: int = int(c_mouse.x)
-                self.y: int = int(c_mouse.y)
+                self.x: int = int(_c_mouse_x(_ptr))
+                self.y: int = int(_c_mouse_y(_ptr))
             else:
                 self.x = int(x)
                 self.y = int(y)
@@ -269,38 +267,38 @@ if not _try_load_swig_backend():
         return fn
 
     # Display & thread lifecycle
-    _c_create_display = _bind("create_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_void_p)
-    _c_create_hidden_display = _bind("create_hidden_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_void_p)
-    _c_window_hide = _bind("window_hide", [ctypes.c_void_p], None)
-    _c_window_show = _bind("window_show", [ctypes.c_void_p], None)
-    _c_free_display = _bind("free_display", [ctypes.c_void_p], None)
+    _c_create_display = _bind("create_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_uint64)
+    _c_create_hidden_display = _bind("create_hidden_display", [ctypes.c_int, ctypes.c_int, ctypes.c_char_p], ctypes.c_uint64)
+    _c_window_hide = _bind("window_hide", [ctypes.c_uint64], None)
+    _c_window_show = _bind("window_show", [ctypes.c_uint64], None)
+    _c_free_display = _bind("free_display", [ctypes.c_uint64], None)
     _c_thread_sleep = _bind("thread_sleep", [ctypes.c_int], None)
     _c_thread_yield = _bind("thread_yield", [], None)
 
     # Camera
-    _c_create_camera = _bind("create_camera", [ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_look_at = _bind("camera_look_at", [ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_set_aspect = _bind("camera_set_aspect", [ctypes.c_void_p, ctypes.c_float, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_aim = _bind("camera_aim", [ctypes.c_void_p, ctypes.c_double, ctypes.c_double], ctypes.c_void_p)
-    _c_camera_move_forward = _bind("camera_move_forward", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_move_backward = _bind("camera_move_backward", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_move_left = _bind("camera_move_left", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
-    _c_camera_move_right = _bind("camera_move_right", [ctypes.c_void_p, ctypes.c_float], ctypes.c_void_p)
-    _c_free_camera = _bind("free_camera", [ctypes.c_void_p], None)
+    _c_create_camera = _bind("create_camera", [ctypes.c_float, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_look_at = _bind("camera_look_at", [ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_set_aspect = _bind("camera_set_aspect", [ctypes.c_uint64, ctypes.c_float, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_aim = _bind("camera_aim", [ctypes.c_uint64, ctypes.c_double, ctypes.c_double], ctypes.c_uint64)
+    _c_camera_move_forward = _bind("camera_move_forward", [ctypes.c_uint64, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_move_backward = _bind("camera_move_backward", [ctypes.c_uint64, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_move_left = _bind("camera_move_left", [ctypes.c_uint64, ctypes.c_float], ctypes.c_uint64)
+    _c_camera_move_right = _bind("camera_move_right", [ctypes.c_uint64, ctypes.c_float], ctypes.c_uint64)
+    _c_free_camera = _bind("free_camera", [ctypes.c_uint64], None)
 
     # Renderer
-    _c_create_renderer_from_obj = _bind("create_renderer_from_obj", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_create_renderer_from_binary = _bind("create_renderer_from_binary", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_create_renderer_from_compressed_binary = _bind("create_renderer_from_compressed_binary", [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_create_renderer_from_db_loader = _bind("create_renderer_from_db_loader", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_renderer_set_skybox_enabled = _bind("renderer_set_skybox_enabled", [ctypes.c_void_p, ctypes.c_bool], None)
-    _c_renderer_is_skybox_enabled = _bind("renderer_is_skybox_enabled", [ctypes.c_void_p], ctypes.c_bool)
-    _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
-    _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_create_renderer_from_obj = _bind("create_renderer_from_obj", [ctypes.c_char_p, ctypes.c_uint64], ctypes.c_uint64)
+    _c_create_renderer_from_binary = _bind("create_renderer_from_binary", [ctypes.c_char_p, ctypes.c_uint64], ctypes.c_uint64)
+    _c_create_renderer_from_compressed_binary = _bind("create_renderer_from_compressed_binary", [ctypes.c_char_p, ctypes.c_uint64], ctypes.c_uint64)
+    _c_create_renderer_from_db_loader = _bind("create_renderer_from_db_loader", [ctypes.c_uint64, ctypes.c_uint64], ctypes.c_uint64)
+    _c_renderer_set_skybox_enabled = _bind("renderer_set_skybox_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_skybox_enabled = _bind("renderer_is_skybox_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_add_material = _bind(
         "renderer_add_material",
         [
-            ctypes.c_void_p, ctypes.c_char_p,
+            ctypes.c_uint64, ctypes.c_char_p,
             ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_int, ctypes.c_float,
@@ -314,7 +312,7 @@ if not _try_load_swig_backend():
     _c_renderer_update_material = _bind(
         "renderer_update_material",
         [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
             ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_int, ctypes.c_float,
@@ -324,54 +322,56 @@ if not _try_load_swig_backend():
         ],
         ctypes.c_bool,
     )
-    _c_renderer_remove_material = _bind("renderer_remove_material", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_renderer_material_id_by_name = _bind("renderer_material_id_by_name", [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
-    _c_renderer_set_mesh_material = _bind("renderer_set_mesh_material", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_renderer_mesh_id_by_name = _bind("renderer_mesh_id_by_name", [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
-    _c_renderer_set_mesh_transform = _bind("renderer_set_mesh_transform", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)], ctypes.c_bool)
-    _c_renderer_remove_mesh = _bind("renderer_remove_mesh", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_renderer_set_mesh_instances = _bind("renderer_set_mesh_instances", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_bool)
-    _c_renderer_clear_mesh_instances = _bind("renderer_clear_mesh_instances", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_renderer_mesh_instance_count = _bind("renderer_mesh_instance_count", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_int)
-    _c_renderer_clear_overlay = _bind("renderer_clear_overlay", [ctypes.c_void_p], None)
-    _c_renderer_pick_ray = _bind("renderer_pick_ray", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)], ctypes.c_int)
-    _c_renderer_resize = _bind("renderer_resize", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_renderer_render_with_extent = _bind("renderer_render_with_extent", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
-    _c_render = _bind("render", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], None)
-    _c_free_renderer = _bind("free_renderer", [ctypes.c_void_p], None)
+    _c_renderer_remove_material = _bind("renderer_remove_material", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_material_id_by_name = _bind("renderer_material_id_by_name", [ctypes.c_uint64, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_set_mesh_material = _bind("renderer_set_mesh_material", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_mesh_id_by_name = _bind("renderer_mesh_id_by_name", [ctypes.c_uint64, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
+    _c_renderer_set_mesh_transform = _bind("renderer_set_mesh_transform", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)], ctypes.c_bool)
+    _c_renderer_remove_mesh = _bind("renderer_remove_mesh", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_mesh_instances = _bind("renderer_set_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_bool)
+    _c_renderer_clear_mesh_instances = _bind("renderer_clear_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_mesh_instance_count = _bind("renderer_mesh_instance_count", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+    _c_renderer_clear_overlay = _bind("renderer_clear_overlay", [ctypes.c_uint64], None)
+    _c_renderer_pick_ray = _bind("renderer_pick_ray", [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)], ctypes.c_int)
+    _c_renderer_resize = _bind("renderer_resize", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_render_with_extent = _bind("renderer_render_with_extent", [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_render = _bind("render", [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64], None)
+    _c_free_renderer = _bind("free_renderer", [ctypes.c_uint64], None)
 
     # Shader
-    _c_shader_default = _bind("shader_default", [ctypes.c_void_p], ctypes.c_void_p)
-    _c_get_shader_from_dbloader = _bind("get_shader_from_dbloader", [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_get_shader_from_source = _bind("get_shader_from_source", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p)
-    _c_shader_source_is_valid = _bind("shader_source_is_valid", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.c_bool)
-    _c_free_shader = _bind("free_shader", [ctypes.c_void_p], None)
+    _c_shader_default = _bind("shader_default", [ctypes.c_uint64], ctypes.c_uint64)
+    _c_get_shader_from_dbloader = _bind("get_shader_from_dbloader", [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64], ctypes.c_uint64)
+    _c_get_shader_from_source = _bind("get_shader_from_source", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64], ctypes.c_uint64)
+    _c_shader_source_is_valid = _bind("shader_source_is_valid", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64], ctypes.c_bool)
+    _c_free_shader = _bind("free_shader", [ctypes.c_uint64], None)
 
     # Input & window events
-    _c_get_events = _bind("get_events", [ctypes.c_void_p], ctypes.c_void_p)
-    _c_display_closed = _bind("display_closed", [ctypes.c_void_p], ctypes.c_bool)
-    _c_events_empty = _bind("events_empty", [ctypes.c_void_p], ctypes.c_bool)
-    _c_print_events = _bind("print_events", [ctypes.c_void_p], None)
-    _c_key_pressed = _bind("key_pressed", [ctypes.c_void_p, ctypes.c_int], ctypes.c_bool)
-    _c_key_released = _bind("key_released", [ctypes.c_void_p, ctypes.c_int], ctypes.c_bool)
-    _c_mouse_pressed_left = _bind("mouse_pressed_left", [ctypes.c_void_p], ctypes.c_bool)
-    _c_mouse_pressed_right = _bind("mouse_pressed_right", [ctypes.c_void_p], ctypes.c_bool)
-    _c_mouse_released_left = _bind("mouse_released_left", [ctypes.c_void_p], ctypes.c_bool)
-    _c_mouse_released_right = _bind("mouse_released_right", [ctypes.c_void_p], ctypes.c_bool)
-    _c_mouse_moved = _bind("mouse_moved", [ctypes.c_void_p], ctypes.c_void_p)
-    _c_free_mouse = _bind("free_mouse", [ctypes.c_void_p], None)
-    _c_free_events = _bind("free_events", [ctypes.c_void_p], None)
+    _c_get_events = _bind("get_events", [ctypes.c_uint64], ctypes.c_uint64)
+    _c_display_closed = _bind("display_closed", [ctypes.c_uint64], ctypes.c_bool)
+    _c_events_empty = _bind("events_empty", [ctypes.c_uint64], ctypes.c_bool)
+    _c_print_events = _bind("print_events", [ctypes.c_uint64], None)
+    _c_key_pressed = _bind("key_pressed", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_key_released = _bind("key_released", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_mouse_pressed_left = _bind("mouse_pressed_left", [ctypes.c_uint64], ctypes.c_bool)
+    _c_mouse_pressed_right = _bind("mouse_pressed_right", [ctypes.c_uint64], ctypes.c_bool)
+    _c_mouse_released_left = _bind("mouse_released_left", [ctypes.c_uint64], ctypes.c_bool)
+    _c_mouse_released_right = _bind("mouse_released_right", [ctypes.c_uint64], ctypes.c_bool)
+    _c_mouse_moved = _bind("mouse_moved", [ctypes.c_uint64], ctypes.c_uint64)
+    _c_free_mouse = _bind("free_mouse", [ctypes.c_uint64], None)
+    _c_mouse_x = _bind("mouse_x", [ctypes.c_uint64], ctypes.c_int)
+    _c_mouse_y = _bind("mouse_y", [ctypes.c_uint64], ctypes.c_int)
+    _c_free_events = _bind("free_events", [ctypes.c_uint64], None)
 
     # Asynchronous stdin console reader
-    _c_create_console_reader = _bind("create_console_reader", [], ctypes.c_void_p)
-    _c_console_is_closed = _bind("console_is_closed", [ctypes.c_void_p], ctypes.c_bool)
-    _c_read_console_buffer = _bind("read_console_buffer", [ctypes.c_void_p], ctypes.c_void_p)
+    _c_create_console_reader = _bind("create_console_reader", [], ctypes.c_uint64)
+    _c_console_is_closed = _bind("console_is_closed", [ctypes.c_uint64], ctypes.c_bool)
+    _c_read_console_buffer = _bind("read_console_buffer", [ctypes.c_uint64], ctypes.c_void_p)
     _c_free_console_buffer = _bind("free_console_buffer", [ctypes.c_void_p], None)
-    _c_wait_console_quit = _bind("wait_console_quit", [ctypes.c_void_p], None)
+    _c_wait_console_quit = _bind("wait_console_quit", [ctypes.c_uint64], None)
 
     # Optional SQLite loader & OBJ conversion helpers
-    _c_create_db_loader = _bind("create_db_loader", [ctypes.c_char_p], ctypes.c_void_p)
-    _c_free_db_loader = _bind("free_db_loader", [ctypes.c_void_p], None)
+    _c_create_db_loader = _bind("create_db_loader", [ctypes.c_char_p], ctypes.c_uint64)
+    _c_free_db_loader = _bind("free_db_loader", [ctypes.c_uint64], None)
     _c_obj2sqlite = _bind("obj2sqlite", [ctypes.c_char_p, ctypes.c_char_p], None)
     _c_obj2bin = _bind("obj2bin", [ctypes.c_char_p, ctypes.c_char_p], None)
     _c_obj2compressed = _bind("obj2compressed", [ctypes.c_char_p, ctypes.c_char_p], None)
@@ -765,6 +765,14 @@ if not _try_load_swig_backend():
         if not ptr:
             return None
         return Mouse(_ptr=ptr)
+
+    def mouse_x(mouse: Union[Mouse, int]) -> int:
+        handle = mouse._ptr if isinstance(mouse, Mouse) else mouse
+        return int(_c_mouse_x(_require_handle(handle, "mouse")))
+
+    def mouse_y(mouse: Union[Mouse, int]) -> int:
+        handle = mouse._ptr if isinstance(mouse, Mouse) else mouse
+        return int(_c_mouse_y(_require_handle(handle, "mouse")))
 
     def free_mouse(mouse: Optional[Union[Mouse, int]]) -> None:
         if mouse is None:

@@ -100,10 +100,26 @@ impl OverlayBatch {
         let max_coord = half as f32 * step;
         for i in -half..=half {
             let offset = i as f32 * step;
-            let x_col = if i == 0 { [0.85, 0.25, 0.25, color[3]] } else { color };
-            let z_col = if i == 0 { [0.25, 0.45, 0.9, color[3]] } else { color };
-            self.push_depth_line(Vec3::new(-max_coord, 0.0, offset), Vec3::new(max_coord, 0.0, offset), x_col);
-            self.push_depth_line(Vec3::new(offset, 0.0, -max_coord), Vec3::new(offset, 0.0, max_coord), z_col);
+            let x_col = if i == 0 {
+                [0.85, 0.25, 0.25, color[3]]
+            } else {
+                color
+            };
+            let z_col = if i == 0 {
+                [0.25, 0.45, 0.9, color[3]]
+            } else {
+                color
+            };
+            self.push_depth_line(
+                Vec3::new(-max_coord, 0.0, offset),
+                Vec3::new(max_coord, 0.0, offset),
+                x_col,
+            );
+            self.push_depth_line(
+                Vec3::new(offset, 0.0, -max_coord),
+                Vec3::new(offset, 0.0, max_coord),
+                z_col,
+            );
         }
     }
 

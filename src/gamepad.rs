@@ -197,6 +197,8 @@ pub unsafe extern "C" fn gamepad_set_rumble(
 }
 
 #[no_mangle]
+/// # Safety
+/// `out_x` and `out_y` must be valid, aligned, writable pointers.
 pub unsafe extern "C" fn gamepad_stick_xy(
     device: GAMEPAD_DEVICE,
     stick: GAMEPAD_STICK,
@@ -207,6 +209,8 @@ pub unsafe extern "C" fn gamepad_stick_xy(
 }
 
 #[no_mangle]
+/// # Safety
+/// `out_x` and `out_y` must be valid, aligned, writable pointers.
 pub unsafe extern "C" fn gamepad_stick_norm_xy(
     device: GAMEPAD_DEVICE,
     stick: GAMEPAD_STICK,

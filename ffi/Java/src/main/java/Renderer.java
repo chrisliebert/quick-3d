@@ -2,10 +2,10 @@
 
 public class Renderer extends Quick3DNativeWrapper {
 	private final Display display;
-	private SWIGTYPE_p_Renderer data = null;
+	private long data;
 
-	private Renderer(SWIGTYPE_p_Renderer ptr, Display display) {
-		if (ptr == null) {
+	private Renderer(long ptr, Display display) {
+		if (ptr == 0) {
 			throw new IllegalStateException("Failed to create quick3d Renderer");
 		}
 		this.display = display;
@@ -31,7 +31,7 @@ public class Renderer extends Quick3DNativeWrapper {
 				"Unsupported scene extension for Java FFI (expected .obj, .bin.gz, .bin, or .q3d2.bin): " + filename
 			);
 		}
-		if (this.data == null) {
+		if (this.data == 0) {
 			throw new IllegalStateException("Failed to create quick3d Renderer for " + filename);
 		}
 	}
@@ -75,9 +75,9 @@ public class Renderer extends Quick3DNativeWrapper {
 		);
 	}
 
-	public static Renderer fromDbLoader(SWIGTYPE_p_DBLoader dbLoader, Display display) {
-		if (dbLoader == null) {
-			throw new IllegalArgumentException("DBLoader pointer must not be null");
+	public static Renderer fromDbLoader(long dbLoader, Display display) {
+		if (dbLoader == 0) {
+			throw new IllegalArgumentException("DBLoader handle must not be zero");
 		}
 		if (display == null || display.isDisposed()) {
 			throw new IllegalArgumentException("Display must be open");
@@ -96,29 +96,32 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_skybox_enabled(requireOpen());
 	}
 
-	private SWIGTYPE_p_Renderer requireOpen() {
-		return requireOpen(data);
+	private long requireOpen() {
+		if (data == 0) {
+			throw new IllegalStateException("Renderer has already been disposed");
+		}
+		return data;
 	}
 
-	public SWIGTYPE_p_Renderer getPointer() {
+	public long getPointer() {
 		return data;
 	}
 
 	@Override
 	public boolean isDisposed() {
-		return data == null;
+		return data == 0;
 	}
 
 	@Override
 	public void dispose() {
-		if (data != null) {
+		if (data != 0) {
 			quick3dwrapper.free_renderer(data);
-			data = null;
+			data = 0;
 		}
 	}
 
 	public void render(Shader shader, Camera camera) {
-		SWIGTYPE_p_Renderer rendererPtr = requireOpen();
+		long rendererPtr = requireOpen();
 		if (display.isDisposed()) {
 			throw new IllegalStateException("Display has already been disposed");
 		}

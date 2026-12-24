@@ -33,11 +33,11 @@ public static class Quick3DUtil
 /// </summary>
 public sealed class Display : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private Display(IntPtr handle)
+    private Display(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d Display.");
         }
@@ -50,13 +50,13 @@ public sealed class Display : IDisposable
     public static Display CreateHidden(int width, int height, string title)
         => new(NativeMethods.create_hidden_display(width, height, title));
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -70,9 +70,9 @@ public sealed class Display : IDisposable
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_display(handle);
         }
     }
@@ -83,11 +83,11 @@ public sealed class Display : IDisposable
 /// </summary>
 public sealed class Camera : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private Camera(IntPtr handle)
+    private Camera(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d Camera.");
         }
@@ -108,13 +108,13 @@ public sealed class Camera : IDisposable
         float tz)
         => new(NativeMethods.camera_look_at(width, height, px, py, pz, tx, ty, tz));
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -158,9 +158,9 @@ public sealed class Camera : IDisposable
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_camera(handle);
         }
     }
@@ -171,11 +171,11 @@ public sealed class Camera : IDisposable
 /// </summary>
 public sealed class DbLoader : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private DbLoader(IntPtr handle)
+    private DbLoader(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d DBLoader.");
         }
@@ -185,13 +185,13 @@ public sealed class DbLoader : IDisposable
     public static DbLoader Create(string filename)
         => new(NativeMethods.create_db_loader(filename));
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -199,9 +199,9 @@ public sealed class DbLoader : IDisposable
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_db_loader(handle);
         }
     }
@@ -212,11 +212,11 @@ public sealed class DbLoader : IDisposable
 /// </summary>
 public sealed class Shader : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private Shader(IntPtr handle)
+    private Shader(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d Shader.");
         }
@@ -248,13 +248,13 @@ public sealed class Shader : IDisposable
         return NativeMethods.shader_source_is_valid(vertexSource, fragmentSource, display.Handle);
     }
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -262,9 +262,9 @@ public sealed class Shader : IDisposable
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_shader(handle);
         }
     }
@@ -316,11 +316,11 @@ public readonly record struct RayPickResult(ResourceId MeshId, float Distance);
 /// </summary>
 public sealed class Renderer : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private Renderer(IntPtr handle)
+    private Renderer(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d Renderer.");
         }
@@ -371,13 +371,13 @@ public sealed class Renderer : IDisposable
             nameof(path));
     }
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -540,9 +540,9 @@ public sealed class Renderer : IDisposable
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_renderer(handle);
         }
     }
@@ -553,11 +553,11 @@ public sealed class Renderer : IDisposable
 /// </summary>
 public sealed class EventBuffer : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private EventBuffer(IntPtr handle)
+    private EventBuffer(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to poll native quick3d EventBuffer.");
         }
@@ -570,13 +570,13 @@ public sealed class EventBuffer : IDisposable
         return new EventBuffer(NativeMethods.get_events(display.Handle));
     }
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -601,27 +601,27 @@ public sealed class EventBuffer : IDisposable
 
     public Mouse GetMouseMoved()
     {
-        var ptr = NativeMethods.mouse_moved(Handle);
-        if (ptr == IntPtr.Zero)
+        var handle = NativeMethods.mouse_moved(Handle);
+        if (handle == 0)
         {
             return new Mouse(0, 0);
         }
         try
         {
-            return Marshal.PtrToStructure<Mouse>(ptr);
+            return new Mouse(NativeMethods.mouse_x(handle), NativeMethods.mouse_y(handle));
         }
         finally
         {
-            NativeMethods.free_mouse(ptr);
+            NativeMethods.free_mouse(handle);
         }
     }
 
     public void Dispose()
     {
         var handle = _handle;
-        if (handle != IntPtr.Zero)
+        if (handle != 0)
         {
-            _handle = IntPtr.Zero;
+            _handle = 0;
             NativeMethods.free_events(handle);
         }
     }
@@ -632,11 +632,11 @@ public sealed class EventBuffer : IDisposable
 /// </summary>
 public sealed class ConsoleReader : IDisposable
 {
-    private IntPtr _handle;
+    private ulong _handle;
 
-    private ConsoleReader(IntPtr handle)
+    private ConsoleReader(ulong handle)
     {
-        if (handle == IntPtr.Zero)
+        if (handle == 0)
         {
             throw new InvalidOperationException("Failed to create native quick3d ConsoleInput.");
         }
@@ -646,13 +646,13 @@ public sealed class ConsoleReader : IDisposable
     public static ConsoleReader Create()
         => new(NativeMethods.create_console_reader());
 
-    public bool IsDisposed => _handle == IntPtr.Zero;
+    public bool IsDisposed => _handle == 0;
 
-    internal IntPtr Handle
+    internal ulong Handle
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+            ObjectDisposedException.ThrowIf(_handle == 0, this);
             return _handle;
         }
     }
@@ -679,13 +679,13 @@ public sealed class ConsoleReader : IDisposable
     public void WaitQuit()
     {
         var handle = Handle;
-        _handle = IntPtr.Zero;
+        _handle = 0;
         NativeMethods.wait_console_quit(handle);
     }
 
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero)
+        if (_handle != 0)
         {
             WaitQuit();
         }

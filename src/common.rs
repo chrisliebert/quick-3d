@@ -315,8 +315,9 @@ fn sphere_from_4(p1: Vec3, p2: Vec3, p3: Vec3, p4: Vec3) -> BoundingSphere {
     };
 
     if det.abs() >= 1e-10 {
-        let offset = (v1.length_squared() * c23 + v2.length_squared() * c31 + v3.length_squared() * c12)
-            / (2.0 * det);
+        let offset =
+            (v1.length_squared() * c23 + v2.length_squared() * c31 + v3.length_squared() * c12)
+                / (2.0 * det);
         if offset.is_finite() {
             best = BoundingSphere {
                 center: p4 + offset,
@@ -457,9 +458,7 @@ pub fn transform_bounding_sphere(transform: Mat4, center: Vec3, radius: f32) -> 
 pub(crate) mod test_serde {
     use std::fmt;
 
-    use serde::de::{
-        self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor,
-    };
+    use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
     use serde::ser::{
         self, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple, SerializeTupleStruct,
     };
@@ -518,7 +517,10 @@ pub(crate) mod test_serde {
         type Ok = Value;
         type Error = CodecError;
 
-        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), CodecError> {
+        fn serialize_element<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), CodecError> {
             self.0.push(value.serialize(ValueSerializer)?);
             Ok(())
         }
@@ -532,7 +534,10 @@ pub(crate) mod test_serde {
         type Ok = Value;
         type Error = CodecError;
 
-        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), CodecError> {
+        fn serialize_element<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), CodecError> {
             self.0.push(value.serialize(ValueSerializer)?);
             Ok(())
         }
@@ -567,7 +572,8 @@ pub(crate) mod test_serde {
             key: &'static str,
             value: &T,
         ) -> Result<(), CodecError> {
-            self.0.push((key.to_string(), value.serialize(ValueSerializer)?));
+            self.0
+                .push((key.to_string(), value.serialize(ValueSerializer)?));
             Ok(())
         }
 
@@ -591,7 +597,10 @@ pub(crate) mod test_serde {
                     self.pending_key = Some(s);
                     Ok(())
                 }
-                other => Err(ser::Error::custom(format!("expected string map key, got {:?}", other))),
+                other => Err(ser::Error::custom(format!(
+                    "expected string map key, got {:?}",
+                    other
+                ))),
             }
         }
 
@@ -716,7 +725,9 @@ pub(crate) mod test_serde {
             _variant: &'static str,
             _value: &T,
         ) -> Result<Value, CodecError> {
-            Err(ser::Error::custom("newtype variants unsupported in test codec"))
+            Err(ser::Error::custom(
+                "newtype variants unsupported in test codec",
+            ))
         }
 
         fn serialize_seq(self, len: Option<usize>) -> Result<SeqBuilder, CodecError> {
@@ -742,7 +753,9 @@ pub(crate) mod test_serde {
             _variant: &'static str,
             _len: usize,
         ) -> Result<Self::SerializeTupleVariant, CodecError> {
-            Err(ser::Error::custom("tuple variants unsupported in test codec"))
+            Err(ser::Error::custom(
+                "tuple variants unsupported in test codec",
+            ))
         }
 
         fn serialize_map(self, len: Option<usize>) -> Result<MapBuilder, CodecError> {
@@ -767,7 +780,9 @@ pub(crate) mod test_serde {
             _variant: &'static str,
             _len: usize,
         ) -> Result<Self::SerializeStructVariant, CodecError> {
-            Err(ser::Error::custom("struct variants unsupported in test codec"))
+            Err(ser::Error::custom(
+                "struct variants unsupported in test codec",
+            ))
         }
     }
 
@@ -814,7 +829,10 @@ pub(crate) mod test_serde {
             }
         }
 
-        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, CodecError> {
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, CodecError> {
             let v = self
                 .pending_value
                 .take()
@@ -902,14 +920,18 @@ pub(crate) mod test_serde {
                     _len: usize,
                     _visitor: V2,
                 ) -> Result<V2::Value, CodecError> {
-                    Err(de::Error::custom("tuple variants unsupported in test codec"))
+                    Err(de::Error::custom(
+                        "tuple variants unsupported in test codec",
+                    ))
                 }
                 fn struct_variant<V2: Visitor<'de>>(
                     self,
                     _fields: &'static [&'static str],
                     _visitor: V2,
                 ) -> Result<V2::Value, CodecError> {
-                    Err(de::Error::custom("struct variants unsupported in test codec"))
+                    Err(de::Error::custom(
+                        "struct variants unsupported in test codec",
+                    ))
                 }
             }
             match self {
@@ -1026,11 +1048,8 @@ mod tests {
         assert!(sphere.center.is_finite() && sphere.radius.is_finite());
         assert!((sphere.radius - 1.0).abs() < 1e-5);
 
-        let scaled = transform_bounding_sphere(
-            Mat4::from_scale(Vec3::splat(0.25)),
-            Vec3::ZERO,
-            4.0,
-        );
+        let scaled =
+            transform_bounding_sphere(Mat4::from_scale(Vec3::splat(0.25)), Vec3::ZERO, 4.0);
         assert!((scaled.radius - 1.0).abs() < 1e-5);
     }
 }

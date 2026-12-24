@@ -1,9 +1,13 @@
 // Copyright (C) 2016-2026 Chris Liebert
-//! Optional pure-Rust 3D model, scene, and texture container loaders.
+//! Optional pure-Rust model-format parsers, limited scene importers, and
+//! texture-container inspection.
 //!
 //! Each loader is gated behind an opt-in Cargo feature flag so default builds
 //! stay lean and free of unused dependencies. All enabled crates use permissive
 //! licenses compatible with `deny.toml` (`MIT`, `Apache-2.0`, `0BSD`).
+//! Most model-format APIs inspect metadata only. STL and 3MF create a
+//! [`crate::scene::Scene`]; see the API descriptions below and the asset-format
+//! support matrix for the precise coverage and known gaps.
 //!
 //! | Feature Flag | Crate | License | Format(s) |
 //! | :--- | :--- | :--- | :--- |
@@ -36,7 +40,10 @@
 ))]
 use std::path::Path;
 
-/// Returned list of optional pure-Rust format features compiled into this build.
+/// Return optional format names compiled into this build.
+///
+/// This lists the optional features declared in this module, not built-in OBJ
+/// or raster decoders, and does not include the optional SQLite loader.
 pub fn enabled_formats() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut out = Vec::new();
@@ -74,6 +81,9 @@ pub fn enabled_formats() -> Vec<&'static str> {
 }
 
 /// Summary metadata extracted from a glTF 2.0 (`.gltf` / `.glb`) asset.
+///
+/// These are document-level counts only. Parsing does not resolve external
+/// resources or create a renderable [`crate::scene::Scene`].
 #[cfg(feature = "format-gltf")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GltfSummary {
@@ -99,7 +109,10 @@ impl GltfSummary {
     }
 }
 
-/// Parse glTF 2.0 or binary GLB bytes into a [`GltfSummary`].
+/// Parse glTF 2.0 JSON or GLB bytes into a [`GltfSummary`].
+///
+/// This reports the document structure; it does not import geometry, buffers,
+/// or images into Quick3D.
 #[cfg(feature = "format-gltf")]
 pub fn inspect_gltf_slice(bytes: &[u8]) -> Result<GltfSummary, String> {
     let doc = gltf::Gltf::from_slice(bytes).map_err(|e| format!("glTF parse error: {}", e))?;
@@ -107,6 +120,8 @@ pub fn inspect_gltf_slice(bytes: &[u8]) -> Result<GltfSummary, String> {
 }
 
 /// Open a `.gltf` or `.glb` file from disk and inspect its structure.
+///
+/// This does not create a Quick3D scene or decode image payloads.
 #[cfg(feature = "format-gltf")]
 pub fn inspect_gltf_file(path: impl AsRef<Path>) -> Result<GltfSummary, String> {
     let doc = gltf::Gltf::open(path.as_ref()).map_err(|e| format!("glTF open error: {}", e))?;
@@ -123,7 +138,10 @@ pub struct FbxSummary {
     pub total_nodes: usize,
 }
 
-/// Parse binary FBX bytes via `fbxcel`'s pull parser and summarize node counts.
+/// Parse supported binary FBX 7.4 bytes via `fbxcel`'s pull parser.
+///
+/// Returns version and node counts only; no FBX objects are converted to a
+/// Quick3D scene. Unsupported parser variants return an error.
 #[cfg(feature = "format-fbx")]
 pub fn inspect_fbx_slice(bytes: &[u8]) -> Result<FbxSummary, String> {
     use fbxcel::pull_parser::any::AnyParser;
@@ -161,11 +179,16 @@ pub fn inspect_fbx_slice(bytes: &[u8]) -> Result<FbxSummary, String> {
                 total_nodes,
             })
         }
-        other => Err(format!("Unsupported FBX version: {:?}", other.fbx_version())),
+        other => Err(format!(
+            "Unsupported FBX version: {:?}",
+            other.fbx_version()
+        )),
     }
 }
 
 /// Read a binary `.fbx` file from disk and summarize its node counts.
+///
+/// This is an inspection API, not a scene importer.
 #[cfg(feature = "format-fbx")]
 pub fn inspect_fbx_file(path: impl AsRef<Path>) -> Result<FbxSummary, String> {
     let bytes = std::fs::read(path.as_ref()).map_err(|e| format!("FBX read error: {}", e))?;
@@ -204,15 +227,20 @@ impl DaeSummary {
 }
 
 /// Parse COLLADA XML text into a [`DaeSummary`].
+///
+/// This counts selected libraries but does not resolve external files or
+/// convert geometry/materials into a Quick3D scene.
 #[cfg(feature = "format-dae")]
 pub fn inspect_dae_str(xml: &str) -> Result<DaeSummary, String> {
     use std::str::FromStr;
-    let doc = dae_parser::Document::from_str(xml)
-        .map_err(|e| format!("COLLADA parse error: {:?}", e))?;
+    let doc =
+        dae_parser::Document::from_str(xml).map_err(|e| format!("COLLADA parse error: {:?}", e))?;
     Ok(DaeSummary::from_doc(&doc))
 }
 
 /// Load a `.dae` file from disk and summarize its libraries.
+///
+/// This is an inspection API, not a scene importer.
 #[cfg(feature = "format-dae")]
 pub fn inspect_dae_file(path: impl AsRef<Path>) -> Result<DaeSummary, String> {
     let doc = dae_parser::Document::from_file(path.as_ref())
@@ -228,7 +256,10 @@ pub struct UsdSummary {
     pub default_prim: Option<String>,
 }
 
-/// Parse a `.usda` text layer using pure-Rust `openusd`.
+/// Parse a USDA text layer using pure-Rust `openusd`.
+///
+/// Only root/default-prim metadata is returned; this does not compose layers or
+/// import prims into a Quick3D scene.
 #[cfg(feature = "format-usd")]
 pub fn inspect_usda_str(text: &str) -> Result<UsdSummary, String> {
     use openusd::sdf::{self, AbstractData};
@@ -250,6 +281,9 @@ pub fn inspect_usda_str(text: &str) -> Result<UsdSummary, String> {
 }
 
 /// Read a `.usda` file from disk using pure-Rust `openusd`.
+///
+/// Binary USD, USDZ packages, external references, and scene conversion are
+/// not handled by this helper.
 #[cfg(feature = "format-usd")]
 pub fn inspect_usda_file(path: impl AsRef<Path>) -> Result<UsdSummary, String> {
     let text =
@@ -258,6 +292,10 @@ pub fn inspect_usda_file(path: impl AsRef<Path>) -> Result<UsdSummary, String> {
 }
 
 /// Load an ASCII or binary STL stream into a [`crate::scene::Scene`].
+///
+/// Each triangle corner becomes a separate vertex, the file's facet normal is
+/// copied to all three corners, UVs are zero, and a single default material is
+/// assigned. STL color/material extensions are not imported.
 #[cfg(feature = "format-stl")]
 pub fn load_stl_scene<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
@@ -303,6 +341,9 @@ pub fn load_stl_scene<R: std::io::Read + std::io::Seek>(
 }
 
 /// Load an ASCII or binary `.stl` file from disk into a [`crate::scene::Scene`].
+///
+/// The mesh name is taken from the file stem. See [`load_stl_scene`] for the
+/// imported fields and omitted STL data.
 #[cfg(feature = "format-stl")]
 pub fn load_stl_file(path: impl AsRef<Path>) -> Result<crate::scene::Scene, String> {
     let p = path.as_ref();
@@ -325,6 +366,9 @@ pub struct PlySummary {
 }
 
 /// Parse an ASCII or binary PLY byte slice via `ply-rs-bw`.
+///
+/// Returns counts and encoding only. PLY payload properties and topology are
+/// not converted into a Quick3D scene.
 #[cfg(feature = "format-ply")]
 pub fn inspect_ply_slice(bytes: &[u8]) -> Result<PlySummary, String> {
     use ply_rs_bw::parser::Parser;
@@ -345,6 +389,8 @@ pub fn inspect_ply_slice(bytes: &[u8]) -> Result<PlySummary, String> {
 }
 
 /// Load a `.ply` file from disk and summarize its element counts.
+///
+/// This is an inspection API, not a scene importer.
 #[cfg(feature = "format-ply")]
 pub fn inspect_ply_file(path: impl AsRef<Path>) -> Result<PlySummary, String> {
     let bytes = std::fs::read(path.as_ref()).map_err(|e| format!("PLY read error: {}", e))?;
@@ -360,15 +406,17 @@ pub struct BlendSummary {
     pub materials: usize,
 }
 
-/// Inspect an uncompressed `.blend` file from disk via `blend`.
+/// Inspect a `.blend` file from disk via `blend`.
+///
+/// Counts OB/ME/MA datablocks in the file; it does not convert the active
+/// Blender scene, geometry, materials, textures, or animation.
 #[cfg(feature = "format-blend")]
 pub fn inspect_blend_file(path: impl AsRef<Path>) -> Result<BlendSummary, String> {
     let p = path.as_ref();
     if !p.is_file() {
         return Err(format!("Blend file not found: {}", p.display()));
     }
-    let b = blend::Blend::from_path(p)
-        .map_err(|e| format!("Blend parse error: {:?}", e))?;
+    let b = blend::Blend::from_path(p).map_err(|e| format!("Blend parse error: {:?}", e))?;
     Ok(BlendSummary {
         objects: b.instances_with_code(*b"OB").count(),
         meshes: b.instances_with_code(*b"ME").count(),
@@ -377,6 +425,10 @@ pub fn inspect_blend_file(path: impl AsRef<Path>) -> Result<BlendSummary, String
 }
 
 /// Load a 3MF (`.3mf`) reader into a [`crate::scene::Scene`].
+///
+/// Mesh resources and triangles are imported with generated flat-per-triangle
+/// normals and a single default material. Build/component transforms, units,
+/// colors, texture/material resources, and other metadata are not applied.
 #[cfg(feature = "format-3mf")]
 pub fn load_3mf_scene<R: std::io::Read + std::io::Seek>(
     reader: R,
@@ -434,13 +486,19 @@ pub fn load_3mf_scene<R: std::io::Read + std::io::Seek>(
         return Err("3MF archive contains no mesh geometry".to_string());
     }
     Ok(crate::scene::Scene {
-        materials: vec![crate::common::Material::new("3mf_default", [0.8, 0.8, 0.8], "")],
+        materials: vec![crate::common::Material::new(
+            "3mf_default",
+            [0.8, 0.8, 0.8],
+            "",
+        )],
         meshes,
         images: Vec::new(),
     })
 }
 
 /// Load a `.3mf` file from disk into a [`crate::scene::Scene`].
+///
+/// See [`load_3mf_scene`] for the subset of 3MF data imported.
 #[cfg(feature = "format-3mf")]
 pub fn load_3mf_file(path: impl AsRef<Path>) -> Result<crate::scene::Scene, String> {
     let file = std::fs::File::open(path.as_ref()).map_err(|e| format!("3MF open error: {}", e))?;
@@ -458,6 +516,9 @@ pub struct Ktx2Summary {
 }
 
 /// Parse and validate KTX2 container bytes via `ktx2`.
+///
+/// Reports header/mip metadata only; it does not decode, transcode, or upload
+/// any texture level.
 #[cfg(feature = "format-ktx2")]
 pub fn inspect_ktx2_slice(bytes: &[u8]) -> Result<Ktx2Summary, String> {
     let reader = ktx2::Reader::new(bytes).map_err(|e| format!("KTX2 parse error: {:?}", e))?;
@@ -471,7 +532,9 @@ pub fn inspect_ktx2_slice(bytes: &[u8]) -> Result<Ktx2Summary, String> {
     })
 }
 
-/// Read a `.ktx2` file from disk and validate its header and mip levels.
+/// Read a `.ktx2` file from disk and inspect its header and mip levels.
+///
+/// This does not provide texture decoding or GPU upload.
 #[cfg(feature = "format-ktx2")]
 pub fn inspect_ktx2_file(path: impl AsRef<Path>) -> Result<Ktx2Summary, String> {
     let bytes = std::fs::read(path.as_ref()).map_err(|e| format!("KTX2 read error: {}", e))?;
@@ -691,13 +754,29 @@ end_header\n\
         let mesh = threemf::model::Mesh {
             vertices: threemf::model::Vertices {
                 vertex: vec![
-                    threemf::model::Vertex { x: 0.0, y: 0.0, z: 0.0 },
-                    threemf::model::Vertex { x: 1.0, y: 0.0, z: 0.0 },
-                    threemf::model::Vertex { x: 0.0, y: 1.0, z: 0.0 },
+                    threemf::model::Vertex {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    threemf::model::Vertex {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    threemf::model::Vertex {
+                        x: 0.0,
+                        y: 1.0,
+                        z: 0.0,
+                    },
                 ],
             },
             triangles: threemf::model::Triangles {
-                triangle: vec![threemf::model::Triangle { v1: 0, v2: 1, v3: 2 }],
+                triangle: vec![threemf::model::Triangle {
+                    v1: 0,
+                    v2: 1,
+                    v3: 2,
+                }],
             },
         };
         threemf::write(&mut buf, mesh).expect("write synthetic 3MF");
@@ -747,7 +826,10 @@ end_header\n\
         let mut buf = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::WebP)
+            .write_to(
+                &mut std::io::Cursor::new(&mut buf),
+                image::ImageFormat::WebP,
+            )
             .expect("encode WebP");
         let decoded = crate::dbloader::decode_image_bytes("test.webp", &buf).expect("decode WebP");
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
@@ -773,7 +855,10 @@ end_header\n\
         let mut buf = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 50, 255]));
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Tiff)
+            .write_to(
+                &mut std::io::Cursor::new(&mut buf),
+                image::ImageFormat::Tiff,
+            )
             .expect("encode TIFF");
         let decoded = crate::dbloader::decode_image_bytes("test.tiff", &buf).expect("decode TIFF");
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
@@ -786,7 +871,10 @@ end_header\n\
         let mut buf = Vec::new();
         let img = image::Rgb32FImage::from_pixel(2, 2, image::Rgb([0.2, 0.4, 0.8]));
         image::DynamicImage::ImageRgb32F(img)
-            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::OpenExr)
+            .write_to(
+                &mut std::io::Cursor::new(&mut buf),
+                image::ImageFormat::OpenExr,
+            )
             .expect("encode EXR");
         let decoded = crate::dbloader::decode_image_bytes("test.exr", &buf).expect("decode EXR");
         assert_eq!((decoded.width(), decoded.height()), (2, 2));

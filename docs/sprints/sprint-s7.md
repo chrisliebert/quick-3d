@@ -5,8 +5,8 @@
 | Goal | Downloaded end-to-end asset format coverage and capability documentation |
 | Dates | 2026-12-23..2027-01-30 |
 | Capacity | 1 concurrent lanes |
-| Status | active |
-| Updated | 2026-12-23T21:37Z |
+| Status | completed |
+| Updated | 2026-12-23T23:51Z |
 
 ## Progress
 
@@ -24,8 +24,8 @@
 
 ## Concurrent Wave Plan
 
-- **Capacity:** 1 max lanes (1 active reservation(s), 0 dispatchable lane(s))
+- **Capacity:** 1 max lanes (0 active reservation(s), 0 dispatchable lane(s))
 
 ## Notes
 
-Cover each documented supported format with a downloaded fixture and explicit load/inspection assertions.
+All 61 backlog rows done; S7 wave had no dispatchable rows. Closeout passed: cargo check --examples, cargo test (44 unit + 5 scene roundtrip + 5 texture tests), backlog check --strict (0 issues).

@@ -106,19 +106,9 @@ public class Quick3DTests {
 		assertEquals(36, KeyCode.ESCAPE.swigValue());
 		assertEquals(148, KeyCode.YEN.swigValue());
 
-		Mouse mouse = new Mouse();
-		try {
-			mouse.setX(42);
-			mouse.setY(24);
-			assertEquals(42, mouse.getX());
-			assertEquals(24, mouse.getY());
-		} finally {
-			mouse.delete();
-		}
-
 		try (Camera camera = new Camera(640.0f, 480.0f)) {
 			assertFalse(camera.isDisposed());
-			assertNotNull(camera.getPointer());
+			assertTrue(camera.getPointer() != 0);
 			camera.moveBackward(8.0f);
 			camera.moveForward(1.0f);
 			camera.moveLeft(0.5f);
@@ -138,7 +128,7 @@ public class Quick3DTests {
 			Shader sourceShader = Shader.fromSource("void main(){}", "void main(){}", display)
 		) {
 			assertFalse(display.isDisposed());
-			assertNotNull(display.getPointer());
+			assertTrue(display.getPointer() != 0);
 			display.hide();
 
 			assertFalse(defaultShader.isDisposed());

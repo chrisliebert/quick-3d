@@ -119,10 +119,26 @@ impl OverlayBatch {
         let max_coord = half as f32 * step;
         for i in -half..=half {
             let offset = i as f32 * step;
-            let x_col = if i == 0 { [0.85, 0.25, 0.25, color[3]] } else { color };
-            let z_col = if i == 0 { [0.25, 0.45, 0.9, color[3]] } else { color };
-            self.push_depth_line(Vec3::new(-max_coord, 0.0, offset), Vec3::new(max_coord, 0.0, offset), x_col);
-            self.push_depth_line(Vec3::new(offset, 0.0, -max_coord), Vec3::new(offset, 0.0, max_coord), z_col);
+            let x_col = if i == 0 {
+                [0.85, 0.25, 0.25, color[3]]
+            } else {
+                color
+            };
+            let z_col = if i == 0 {
+                [0.25, 0.45, 0.9, color[3]]
+            } else {
+                color
+            };
+            self.push_depth_line(
+                Vec3::new(-max_coord, 0.0, offset),
+                Vec3::new(max_coord, 0.0, offset),
+                x_col,
+            );
+            self.push_depth_line(
+                Vec3::new(offset, 0.0, -max_coord),
+                Vec3::new(offset, 0.0, max_coord),
+                z_col,
+            );
         }
     }
 
@@ -448,8 +464,16 @@ impl ResolvedMaterial {
             map_flags: [
                 if self.albedo_slot.is_some() { 1.0 } else { 0.0 },
                 if self.normal_slot.is_some() { 1.0 } else { 0.0 },
-                if self.roughness_slot.is_some() { 1.0 } else { 0.0 },
-                if self.metallic_slot.is_some() { 1.0 } else { 0.0 },
+                if self.roughness_slot.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.metallic_slot.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         }
     }
@@ -710,7 +734,8 @@ fn plan_scene_texture_uploads(
 ) {
     let usage = collect_texture_color_spaces(&scene.materials);
     let mut texture_inputs: Vec<DecodedRgba> = Vec::with_capacity(decoded_images.len() + 1);
-    let mut texture_color_spaces: Vec<TextureColorSpace> = Vec::with_capacity(decoded_images.len() + 1);
+    let mut texture_color_spaces: Vec<TextureColorSpace> =
+        Vec::with_capacity(decoded_images.len() + 1);
     let mut texture_names: Vec<Option<String>> = Vec::with_capacity(decoded_images.len() + 1);
     let mut texture_by_key: HashMap<(String, TextureColorSpace), usize> =
         HashMap::with_capacity(decoded_images.len());
@@ -1172,11 +1197,21 @@ impl VulkanState {
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
-        let (swapchain, swapchain_format, swapchain_extent, swapchain_images) =
-            create_swapchain(&surface_loader, &swapchain_loader, physical_device, surface, win_w, win_h, vk::SwapchainKHR::null())?;
-        let swapchain_image_views = create_swapchain_image_views(&device, &swapchain_images, swapchain_format)?;
+        let (swapchain, swapchain_format, swapchain_extent, swapchain_images) = create_swapchain(
+            &surface_loader,
+            &swapchain_loader,
+            physical_device,
+            surface,
+            win_w,
+            win_h,
+            vk::SwapchainKHR::null(),
+        )?;
+        let swapchain_image_views =
+            create_swapchain_image_views(&device, &swapchain_images, swapchain_format)?;
 
-        let (msaa_color_image, msaa_color_memory, msaa_color_view) = if msaa_samples != vk::SampleCountFlags::TYPE_1 {
+        let (msaa_color_image, msaa_color_memory, msaa_color_view) = if msaa_samples
+            != vk::SampleCountFlags::TYPE_1
+        {
             let (img, mem, view) = create_image_and_view(
                 &instance,
                 physical_device,
@@ -1241,13 +1276,13 @@ impl VulkanState {
             unsafe { device.create_semaphore(&semaphore_info, None)? },
             unsafe { device.create_semaphore(&semaphore_info, None)? },
         ];
-        let in_flight_fences = [
-            unsafe { device.create_fence(&fence_info, None)? },
-            unsafe { device.create_fence(&fence_info, None)? },
-        ];
+        let in_flight_fences = [unsafe { device.create_fence(&fence_info, None)? }, unsafe {
+            device.create_fence(&fence_info, None)?
+        }];
         let mut render_finished_semaphores = Vec::with_capacity(swapchain_images.len());
         for _ in 0..swapchain_images.len() {
-            render_finished_semaphores.push(unsafe { device.create_semaphore(&semaphore_info, None)? });
+            render_finished_semaphores
+                .push(unsafe { device.create_semaphore(&semaphore_info, None)? });
         }
         let images_in_flight = vec![vk::Fence::null(); swapchain_images.len()];
 
@@ -1264,16 +1299,16 @@ impl VulkanState {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
-            let mapped = unsafe {
-                device.map_memory(mem, 0, ubo_size, vk::MemoryMapFlags::empty())?
-            } as *mut u8;
+            let mapped =
+                unsafe { device.map_memory(mem, 0, ubo_size, vk::MemoryMapFlags::empty())? }
+                    as *mut u8;
             frame_ubo_buffers[i] = buf;
             frame_ubo_memories[i] = mem;
             frame_ubo_mapped[i] = mapped;
         }
 
-        let pool_texture_cap =
-            (scene.images.len() as u32 + scene.materials.len() as u32 + 64).max(MIN_DESCRIPTOR_TEXTURES);
+        let pool_texture_cap = (scene.images.len() as u32 + scene.materials.len() as u32 + 64)
+            .max(MIN_DESCRIPTOR_TEXTURES);
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -1298,7 +1333,11 @@ impl VulkanState {
             .min_lod(0.0)
             .max_lod(16.0)
             .anisotropy_enable(anisotropy_enabled)
-            .max_anisotropy(if anisotropy_enabled { max_anisotropy } else { 1.0 });
+            .max_anisotropy(if anisotropy_enabled {
+                max_anisotropy
+            } else {
+                1.0
+            });
         let shared_sampler = unsafe { device.create_sampler(&sampler_info, None)? };
 
         // Shadow resources
@@ -1851,8 +1890,11 @@ impl VulkanState {
         self.swapchain_format = format;
         self.swapchain_extent = extent;
         self.swapchain_images = images;
-        self.swapchain_image_views =
-            create_swapchain_image_views(&self.device, &self.swapchain_images, self.swapchain_format)?;
+        self.swapchain_image_views = create_swapchain_image_views(
+            &self.device,
+            &self.swapchain_images,
+            self.swapchain_format,
+        )?;
 
         if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
             let (img, mem, view) = create_image_and_view(
@@ -1917,7 +1959,8 @@ impl VulkanState {
             unsafe {
                 self.device.destroy_pipeline(self.blend_pipeline, None);
                 self.device.destroy_pipeline(self.graphics_pipeline, None);
-                self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+                self.device
+                    .destroy_pipeline_layout(self.pipeline_layout, None);
             }
             let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
                 &self.device,
@@ -1979,7 +2022,9 @@ impl VulkanState {
         if needed_verts <= self.overlay_vertex_caps[frame] {
             return Ok(());
         }
-        let new_cap = needed_verts.next_power_of_two().max(INITIAL_OVERLAY_VERTEX_CAP);
+        let new_cap = needed_verts
+            .next_power_of_two()
+            .max(INITIAL_OVERLAY_VERTEX_CAP);
         let byte_size = (new_cap * std::mem::size_of::<OverlayVertex>()) as vk::DeviceSize;
         let (new_buf, new_mem) = create_buffer(
             &self.instance,
@@ -1995,10 +2040,13 @@ impl VulkanState {
         } as *mut u8;
         unsafe {
             if !self.overlay_vertex_mapped[frame].is_null() {
-                self.device.unmap_memory(self.overlay_vertex_memories[frame]);
+                self.device
+                    .unmap_memory(self.overlay_vertex_memories[frame]);
             }
-            self.device.destroy_buffer(self.overlay_vertex_buffers[frame], None);
-            self.device.free_memory(self.overlay_vertex_memories[frame], None);
+            self.device
+                .destroy_buffer(self.overlay_vertex_buffers[frame], None);
+            self.device
+                .free_memory(self.overlay_vertex_memories[frame], None);
         }
         self.overlay_vertex_buffers[frame] = new_buf;
         self.overlay_vertex_memories[frame] = new_mem;
@@ -2132,7 +2180,8 @@ impl VulkanState {
             pixels,
         )?;
         unsafe {
-            self.device.destroy_image_view(self.skybox_cubemap.view, None);
+            self.device
+                .destroy_image_view(self.skybox_cubemap.view, None);
             self.device.destroy_image(self.skybox_cubemap.image, None);
             self.device.free_memory(self.skybox_cubemap.memory, None);
         }
@@ -2444,8 +2493,11 @@ impl VulkanState {
         unsafe {
             self.device
                 .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.shadow_pipeline);
+            self.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.shadow_pipeline,
+            );
             self.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -2481,8 +2533,12 @@ impl VulkanState {
                 } else if !using_shared_buffers {
                     self.device
                         .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
-                    self.device
-                        .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.index_buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
                     using_shared_buffers = true;
                 }
                 let model = self.last_mesh_matrices[idx].to_cols_array_2d();
@@ -2506,8 +2562,14 @@ impl VulkanState {
                     .unwrap_or((self.default_instance_buffer, 1));
                 self.device
                     .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
-                self.device
-                    .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
+                self.device.cmd_draw_indexed(
+                    cmd,
+                    info.index_count,
+                    inst_count,
+                    info.first_index,
+                    0,
+                    0,
+                );
             }
 
             self.device.cmd_end_render_pass(cmd);
@@ -2703,7 +2765,12 @@ impl VulkanState {
             &camera.modelview_matrix,
             &camera.projection_matrix,
         );
-        cull_bvh.collect_visible_into(scene_graph, &frustum, &mut self.cull_scratch, &mut self.visible_meshes);
+        cull_bvh.collect_visible_into(
+            scene_graph,
+            &frustum,
+            &mut self.cull_scratch,
+            &mut self.visible_meshes,
+        );
         self.visible_meshes
             .sort_unstable_by_key(|&idx| mesh_infos[idx].texture_index);
 
@@ -2758,8 +2825,11 @@ impl VulkanState {
             self.device.cmd_set_viewport(cmd, 0, &[viewport]);
             self.device.cmd_set_scissor(cmd, 0, &[scissor]);
 
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.graphics_pipeline);
+            self.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.graphics_pipeline,
+            );
             let mut using_shared_buffers = true;
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
@@ -2805,8 +2875,12 @@ impl VulkanState {
                 } else if !using_shared_buffers {
                     self.device
                         .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
-                    self.device
-                        .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.index_buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
                     using_shared_buffers = true;
                 }
                 draw_calls += 1;
@@ -2819,7 +2893,12 @@ impl VulkanState {
                     .map(|m| m.descriptor_sets[frame])
                     .or_else(|| {
                         let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
-                        if self.textures.get(tex_idx).and_then(|t| t.as_ref()).is_none() {
+                        if self
+                            .textures
+                            .get(tex_idx)
+                            .and_then(|t| t.as_ref())
+                            .is_none()
+                        {
                             tex_idx = 0;
                         }
                         self.textures
@@ -2861,8 +2940,14 @@ impl VulkanState {
                     .unwrap_or((self.default_instance_buffer, 1));
                 self.device
                     .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
-                self.device
-                    .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
+                self.device.cmd_draw_indexed(
+                    cmd,
+                    info.index_count,
+                    inst_count,
+                    info.first_index,
+                    0,
+                    0,
+                );
             }
 
             // Draw skybox after opaque geometry so early-Z rejects occluded background fragments.
@@ -2903,14 +2988,8 @@ impl VulkanState {
                     0,
                     bytemuck::bytes_of(&sky_pc),
                 );
-                self.device.cmd_draw_indexed(
-                    cmd,
-                    SKYBOX_CUBE_INDICES.len() as u32,
-                    1,
-                    0,
-                    0,
-                    0,
-                );
+                self.device
+                    .cmd_draw_indexed(cmd, SKYBOX_CUBE_INDICES.len() as u32, 1, 0, 0, 0);
             }
 
             // Draw alpha-blended transparent meshes back-to-front after skybox.
@@ -2928,8 +3007,12 @@ impl VulkanState {
                     let info = &mesh_infos[mesh_idx];
                     if info.has_custom_buffers {
                         if let Some(Some(custom)) = self.custom_mesh_buffers.get(mesh_idx) {
-                            self.device
-                                .cmd_bind_vertex_buffers(cmd, 0, &[custom.vertex_buffer], &[0]);
+                            self.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[custom.vertex_buffer],
+                                &[0],
+                            );
                             self.device.cmd_bind_index_buffer(
                                 cmd,
                                 custom.index_buffer,
@@ -2960,7 +3043,12 @@ impl VulkanState {
                         .map(|m| m.descriptor_sets[frame])
                         .or_else(|| {
                             let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
-                            if self.textures.get(tex_idx).and_then(|t| t.as_ref()).is_none() {
+                            if self
+                                .textures
+                                .get(tex_idx)
+                                .and_then(|t| t.as_ref())
+                                .is_none()
+                            {
                                 tex_idx = 0;
                             }
                             self.textures
@@ -3001,8 +3089,14 @@ impl VulkanState {
                         .unwrap_or((self.default_instance_buffer, 1));
                     self.device
                         .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
-                    self.device
-                        .cmd_draw_indexed(cmd, info.index_count, inst_count, info.first_index, 0, 0);
+                    self.device.cmd_draw_indexed(
+                        cmd,
+                        info.index_count,
+                        inst_count,
+                        info.first_index,
+                        0,
+                        0,
+                    );
                 }
             }
 
@@ -3077,7 +3171,8 @@ impl Drop for VulkanState {
                     self.frame_ubo_mapped[i] = std::ptr::null_mut();
                 }
             }
-            self.device.destroy_framebuffer(self.shadow_framebuffer, None);
+            self.device
+                .destroy_framebuffer(self.shadow_framebuffer, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.shadow_pipeline_layout, None);
@@ -3095,21 +3190,29 @@ impl Drop for VulkanState {
                     self.device.unmap_memory(self.overlay_vertex_memories[i]);
                     self.overlay_vertex_mapped[i] = std::ptr::null_mut();
                 }
-                self.device.destroy_buffer(self.overlay_vertex_buffers[i], None);
-                self.device.free_memory(self.overlay_vertex_memories[i], None);
+                self.device
+                    .destroy_buffer(self.overlay_vertex_buffers[i], None);
+                self.device
+                    .free_memory(self.overlay_vertex_memories[i], None);
             }
-            self.device.destroy_pipeline(self.overlay_xray_tri_pipeline, None);
-            self.device.destroy_pipeline(self.overlay_xray_line_pipeline, None);
-            self.device.destroy_pipeline(self.overlay_depth_line_pipeline, None);
-            self.device.destroy_pipeline_layout(self.overlay_pipeline_layout, None);
+            self.device
+                .destroy_pipeline(self.overlay_xray_tri_pipeline, None);
+            self.device
+                .destroy_pipeline(self.overlay_xray_line_pipeline, None);
+            self.device
+                .destroy_pipeline(self.overlay_depth_line_pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.overlay_pipeline_layout, None);
 
             self.device.destroy_pipeline(self.skybox_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.skybox_pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.skybox_descriptor_set_layout, None);
-            self.device.destroy_sampler(self.skybox_cubemap.sampler, None);
-            self.device.destroy_image_view(self.skybox_cubemap.view, None);
+            self.device
+                .destroy_sampler(self.skybox_cubemap.sampler, None);
+            self.device
+                .destroy_image_view(self.skybox_cubemap.view, None);
             self.device.destroy_image(self.skybox_cubemap.image, None);
             self.device.free_memory(self.skybox_cubemap.memory, None);
             self.device.destroy_buffer(self.skybox_index_buffer, None);
@@ -3139,15 +3242,18 @@ impl Drop for VulkanState {
                 self.device.destroy_image(tex.image, None);
                 self.device.free_memory(tex.memory, None);
             }
-            self.device.destroy_image_view(self.default_normal_view, None);
+            self.device
+                .destroy_image_view(self.default_normal_view, None);
             self.device.destroy_image(self.default_normal_image, None);
             self.device.free_memory(self.default_normal_memory, None);
-            self.device.destroy_buffer(self.default_instance_buffer, None);
+            self.device
+                .destroy_buffer(self.default_instance_buffer, None);
             self.device.free_memory(self.default_instance_memory, None);
             self.device.destroy_buffer(self.default_material_ubo, None);
             self.device.free_memory(self.default_material_ubo_mem, None);
             self.device.destroy_sampler(self.shared_sampler, None);
-            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
 
             for i in 0..MAX_FRAMES_IN_FLIGHT {
                 self.device.destroy_buffer(self.frame_ubo_buffers[i], None);
@@ -3274,10 +3380,7 @@ pub fn fit_directional_shadow_matrix(
     );
 
     let clip = Mat4::from_cols_array(&[
-        1.0, 0.0, 0.0, 0.0,
-        0.0, -1.0, 0.0, 0.0,
-        0.0, 0.0, 0.5, 0.0,
-        0.0, 0.0, 0.5, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0,
     ]);
 
     clip * light_proj * light_view
@@ -3293,7 +3396,8 @@ impl RendererBackend for VulkanState {
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<bool, RendererError> {
-        match classify_swapchain_extent(self.swapchain_dirty, self.swapchain_extent, width, height) {
+        match classify_swapchain_extent(self.swapchain_dirty, self.swapchain_extent, width, height)
+        {
             SwapchainExtentAction::SkipZero => Ok(false),
             SwapchainExtentAction::Keep => Ok(true),
             SwapchainExtentAction::Recreate(w, h) => {
@@ -3590,8 +3694,7 @@ impl Renderer {
             let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
             let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
             let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
-            let is_blank_name =
-                tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
+            let is_blank_name = tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
             let tex_idx = if tex_name.is_empty() {
                 0
             } else {
@@ -3919,7 +4022,11 @@ impl Renderer {
         let graph = self.scene_graph.borrow();
         let bvh = self.cull_bvh.borrow();
         let hit = pick_scene_ray(&self.scene, &graph, &bvh, &ray)?;
-        let alive = self.mesh_infos.get(hit.mesh_index).map(|m| m.alive).unwrap_or(false);
+        let alive = self
+            .mesh_infos
+            .get(hit.mesh_index)
+            .map(|m| m.alive)
+            .unwrap_or(false);
         if !alive {
             return None;
         }
@@ -3998,11 +4105,14 @@ impl Renderer {
         color_space: TextureColorSpace,
     ) -> Result<TextureId, RendererError> {
         let (slot_idx, generation, reused) = self.texture_slots.alloc();
-        if let Err(err) = self
-            .backend
-            .borrow_mut()
-            .upload_texture_slot(slot_idx, reused, rgba, width, height, color_space)
-        {
+        if let Err(err) = self.backend.borrow_mut().upload_texture_slot(
+            slot_idx,
+            reused,
+            rgba,
+            width,
+            height,
+            color_space,
+        ) {
             let _ = self.texture_slots.free_slot(slot_idx as u32, generation);
             return Err(err);
         }
@@ -4080,7 +4190,10 @@ impl Renderer {
         }
     }
 
-    fn resolve_material_desc(&self, desc: &MaterialDesc) -> Result<ResolvedMaterial, RendererError> {
+    fn resolve_material_desc(
+        &self,
+        desc: &MaterialDesc,
+    ) -> Result<ResolvedMaterial, RendererError> {
         Ok(ResolvedMaterial {
             diffuse: desc.diffuse,
             albedo_slot: self.resolve_optional_texture_slot(desc.albedo_texture)?,
@@ -4235,7 +4348,10 @@ impl Renderer {
         self.set_mesh_material(id, material_id)
     }
 
-    fn resolve_texture_slot(&self, texture_id: Option<TextureId>) -> Result<(usize, bool), RendererError> {
+    fn resolve_texture_slot(
+        &self,
+        texture_id: Option<TextureId>,
+    ) -> Result<(usize, bool), RendererError> {
         match texture_id {
             None => Ok((0, false)),
             Some(tid) => {
@@ -4269,13 +4385,14 @@ impl Renderer {
         let mut backend = self.backend.borrow_mut();
         let normal_cols = compute_normal_matrix_cols(transform);
         let (slot_idx, generation, reused) = self.mesh_slots.alloc();
-        let index_count = match backend.upsert_mesh_slot(slot_idx, !reused, &mesh, transform, normal_cols) {
-            Ok(cnt) => cnt,
-            Err(err) => {
-                let _ = self.mesh_slots.free_slot(slot_idx as u32, generation);
-                return Err(err);
-            }
-        };
+        let index_count =
+            match backend.upsert_mesh_slot(slot_idx, !reused, &mesh, transform, normal_cols) {
+                Ok(cnt) => cnt,
+                Err(err) => {
+                    let _ = self.mesh_slots.free_slot(slot_idx as u32, generation);
+                    return Err(err);
+                }
+            };
         let info = MeshRenderInfo {
             first_index: 0,
             index_count,
@@ -4362,7 +4479,8 @@ impl Renderer {
 
         let mut graph = self.scene_graph.borrow_mut();
         let mut bvh = self.cull_bvh.borrow_mut();
-        if let Some(sphere) = graph.update_mesh_node(slot_idx, local_center, local_radius, transform)
+        if let Some(sphere) =
+            graph.update_mesh_node(slot_idx, local_center, local_radius, transform)
         {
             bvh.update_mesh_bounds(slot_idx, sphere);
         } else {
@@ -4644,7 +4762,14 @@ fn upload_device_local_buffer(
         vk::BufferUsageFlags::TRANSFER_DST | usage,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
-    copy_buffer(device, command_pool, graphics_queue, staging_buf, buffer, size)?;
+    copy_buffer(
+        device,
+        command_pool,
+        graphics_queue,
+        staging_buf,
+        buffer,
+        size,
+    )?;
     unsafe {
         device.destroy_buffer(staging_buf, None);
         device.free_memory(staging_mem, None);
@@ -4690,9 +4815,8 @@ fn create_swapchain(
     let caps = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
     };
-    let formats = unsafe {
-        surface_loader.get_physical_device_surface_formats(physical_device, surface)?
-    };
+    let formats =
+        unsafe { surface_loader.get_physical_device_surface_formats(physical_device, surface)? };
     if formats.is_empty() {
         return Err(RendererError::VulkanError(
             "surface reported zero supported Vulkan formats".to_string(),
@@ -4727,12 +4851,14 @@ fn create_swapchain(
         caps.current_extent
     } else {
         vk::Extent2D {
-            width: win_w
-                .max(1)
-                .clamp(caps.min_image_extent.width.max(1), caps.max_image_extent.width.max(1)),
-            height: win_h
-                .max(1)
-                .clamp(caps.min_image_extent.height.max(1), caps.max_image_extent.height.max(1)),
+            width: win_w.max(1).clamp(
+                caps.min_image_extent.width.max(1),
+                caps.max_image_extent.width.max(1),
+            ),
+            height: win_h.max(1).clamp(
+                caps.min_image_extent.height.max(1),
+                caps.max_image_extent.height.max(1),
+            ),
         }
     };
     extent.width = extent.width.max(1);
@@ -4810,7 +4936,8 @@ fn find_depth_format(
         vk::Format::D32_SFLOAT_S8_UINT,
         vk::Format::D24_UNORM_S8_UINT,
     ] {
-        let props = unsafe { instance.get_physical_device_format_properties(physical_device, format) };
+        let props =
+            unsafe { instance.get_physical_device_format_properties(physical_device, format) };
         if props
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
@@ -5186,14 +5313,14 @@ fn create_main_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
 
-    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(msaa_samples);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa_samples);
 
     let color_blend_opaque = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
         .blend_enable(false)];
-    let color_blending_opaque = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(&color_blend_opaque);
+    let color_blending_opaque =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_opaque);
 
     let color_blend_alpha = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
@@ -5204,8 +5331,8 @@ fn create_main_pipeline(
         .src_alpha_blend_factor(vk::BlendFactor::ONE)
         .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
         .alpha_blend_op(vk::BlendOp::ADD)];
-    let color_blending_alpha = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(&color_blend_alpha);
+    let color_blending_alpha =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_alpha);
 
     let depth_stencil_opaque = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
@@ -5486,14 +5613,15 @@ fn create_shadow_pipeline(
         unsafe { device.update_descriptor_sets(&write, &[]) };
     }
 
-    let (shadow_pipeline_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
-        device,
-        shadow_render_pass,
-        shadow_ds_layout,
-        shader,
-    )?;
+    let (shadow_pipeline_layout, shadow_pipeline) =
+        create_shadow_graphics_pipeline(device, shadow_render_pass, shadow_ds_layout, shader)?;
 
-    Ok((shadow_ds_layout, shadow_ds_sets, shadow_pipeline_layout, shadow_pipeline))
+    Ok((
+        shadow_ds_layout,
+        shadow_ds_sets,
+        shadow_pipeline_layout,
+        shadow_pipeline,
+    ))
 }
 
 fn create_skybox_descriptor_set_layout(
@@ -5816,8 +5944,12 @@ fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
             let (w, h) = rgba.dimensions();
             let size = *target_size.get_or_insert_with(|| w.max(h).max(1));
             if w != size || h != size {
-                let resized =
-                    image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Triangle);
+                let resized = image::imageops::resize(
+                    &rgba,
+                    size,
+                    size,
+                    image::imageops::FilterType::Triangle,
+                );
                 packed.extend_from_slice(resized.as_raw());
             } else {
                 packed.extend_from_slice(rgba.as_raw());
@@ -5852,8 +5984,8 @@ fn create_and_upload_cubemap_image(
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
     unsafe {
-        let ptr = device.map_memory(staging_mem, 0, image_size, vk::MemoryMapFlags::empty())?
-            as *mut u8;
+        let ptr =
+            device.map_memory(staging_mem, 0, image_size, vk::MemoryMapFlags::empty())? as *mut u8;
         std::ptr::copy_nonoverlapping(packed_faces_rgba.as_ptr(), ptr, packed_faces_rgba.len());
         device.unmap_memory(staging_mem);
     }
@@ -6094,7 +6226,10 @@ fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Opti
                 })
             }
             Err(e) => {
-                eprintln!("Warning: skipping unreadable texture '{}': {}", blob.name, e);
+                eprintln!(
+                    "Warning: skipping unreadable texture '{}': {}",
+                    blob.name, e
+                );
                 None
             }
         }
@@ -6280,15 +6415,7 @@ fn upload_raw_texture_images(
         unsafe { device.bind_image_memory(image, memory, 0)? };
 
         let cmd = begin_single_time_commands(device, command_pool)?;
-        record_texture_upload_and_mips(
-            device,
-            cmd,
-            staging_buf,
-            image,
-            tex.width,
-            tex.height,
-            1,
-        );
+        record_texture_upload_and_mips(device, cmd, staging_buf, image, tex.width, tex.height, 1);
         end_single_time_commands(device, command_pool, graphics_queue, cmd)?;
         unsafe {
             device.destroy_buffer(staging_buf, None);
@@ -6697,92 +6824,116 @@ fn record_texture_upload_and_mips(
 // C FFI exports
 // ---------------------------------------------------------------------------
 
+macro_rules! ffi_ref {
+    ($ty:ty, $kind:expr, $handle:expr) => {
+        crate::ffi_handles::get_ptr::<$ty>($handle, $kind).map(|ptr| unsafe { &*ptr })
+    };
+}
+
+macro_rules! ffi_mut {
+    ($ty:ty, $kind:expr, $handle:expr) => {
+        crate::ffi_handles::get_mut_ptr::<$ty>($handle, $kind).map(|ptr| unsafe { &mut *ptr })
+    };
+}
+
 #[cfg(feature = "sqlite")]
 #[no_mangle]
-pub extern "C" fn create_renderer_from_db_loader(
-    dbloader: *const DBLoader,
-    display: *const Display,
-) -> Box<Renderer> {
-    assert!(!dbloader.is_null(), "dbloader pointer must not be null");
-    assert!(!display.is_null(), "display pointer must not be null");
+pub extern "C" fn create_renderer_from_db_loader(dbloader: u64, display: u64) -> u64 {
+    let (Some(dbloader), Some(display)) = (
+        crate::ffi_handles::get_ptr::<DBLoader>(dbloader, crate::ffi_handles::DB_LOADER),
+        crate::ffi_handles::get_ptr::<Display>(display, crate::ffi_handles::DISPLAY),
+    ) else {
+        return 0;
+    };
     let dbloader = unsafe { &*dbloader };
     let display = unsafe { &*display };
     let scene = dbloader
         .load_scene()
         .expect("Unable to load scene from SQLite");
     let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    Box::new(renderer)
+    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
-pub extern "C" fn create_renderer_from_db_loader(
-    _dbloader: *const libc::c_void,
-    _display: *const Display,
-) -> Box<Renderer> {
+pub extern "C" fn create_renderer_from_db_loader(_dbloader: u64, _display: u64) -> u64 {
     panic!("The SQLite feature is not enabled");
 }
 
-fn renderer_from_scene_file<F>(
+unsafe fn renderer_from_scene_file<F>(
     file: *const libc::c_char,
-    display: *const Display,
+    display_handle: u64,
     kind: &str,
     load: F,
-) -> Box<Renderer>
+) -> u64
 where
     F: FnOnce(String) -> Result<Scene, crate::scene::SceneError>,
 {
-    assert!(!display.is_null(), "display pointer must not be null");
+    let Some(display) =
+        crate::ffi_handles::get_ptr::<Display>(display_handle, crate::ffi_handles::DISPLAY)
+    else {
+        return 0;
+    };
     let display = unsafe { &*display };
-    let filename = crate::cstr_to_string(file, "file");
+    let filename = unsafe { crate::cstr_to_string(file, "file") };
     let scene = load(filename.clone())
         .unwrap_or_else(|e| panic!("Unable to load {} {}: {:?}", kind, filename, e));
     let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    Box::new(renderer)
+    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
 }
 
 #[no_mangle]
-pub extern "C" fn create_renderer_from_compressed_binary(
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_compressed_binary(
     file: *const libc::c_char,
-    display: *const Display,
-) -> Box<Renderer> {
-    renderer_from_scene_file(
-        file,
-        display,
-        "compressed binary file",
-        Scene::from_compressed_binary_file,
-    )
+    display: u64,
+) -> u64 {
+    unsafe {
+        renderer_from_scene_file(
+            file,
+            display,
+            "compressed binary file",
+            Scene::from_compressed_binary_file,
+        )
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn create_renderer_from_binary(
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_binary(
     file: *const libc::c_char,
-    display: *const Display,
-) -> Box<Renderer> {
-    renderer_from_scene_file(file, display, "binary file", Scene::from_binary_file)
+    display: u64,
+) -> u64 {
+    unsafe { renderer_from_scene_file(file, display, "binary file", Scene::from_binary_file) }
 }
 
 /// `extern Renderer create_renderer_from_obj(const char* filename, Display display);`
 #[no_mangle]
-pub extern "C" fn create_renderer_from_obj(
-    file: *const libc::c_char,
-    display: *const Display,
-) -> Box<Renderer> {
-    renderer_from_scene_file(file, display, "OBJ file", Scene::from_obj_file)
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_obj(file: *const libc::c_char, display: u64) -> u64 {
+    unsafe { renderer_from_scene_file(file, display, "OBJ file", Scene::from_obj_file) }
 }
 
 /// `extern void renderer_set_skybox_enabled(Renderer renderer, bool enabled);`
 #[no_mangle]
-pub extern "C" fn renderer_set_skybox_enabled(renderer: *const Renderer, enabled: bool) {
-    if let Some(renderer) = unsafe { renderer.as_ref() } {
+pub extern "C" fn renderer_set_skybox_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
         renderer.set_skybox_enabled(enabled);
     }
 }
 
 /// `extern bool renderer_is_skybox_enabled(Renderer renderer);`
 #[no_mangle]
-pub extern "C" fn renderer_is_skybox_enabled(renderer: *const Renderer) -> bool {
-    unsafe { renderer.as_ref() }.is_some_and(Renderer::is_skybox_enabled)
+pub extern "C" fn renderer_is_skybox_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_skybox_enabled,
+    )
+    .unwrap_or(false)
 }
 
 #[inline]
@@ -6831,7 +6982,7 @@ fn decode_alpha_mode(alpha_mode: libc::c_int, alpha_cutoff: libc::c_float) -> Al
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_material_desc_from_ffi(
+unsafe fn build_material_desc_from_ffi(
     name: *const libc::c_char,
     diffuse_r: libc::c_float,
     diffuse_g: libc::c_float,
@@ -6857,7 +7008,7 @@ fn build_material_desc_from_ffi(
     let name_str = if name.is_null() {
         String::new()
     } else {
-        crate::cstr_to_string(name, "name")
+        unsafe { crate::cstr_to_string(name, "name") }
     };
     MaterialDesc {
         name: name_str,
@@ -6879,8 +7030,11 @@ fn build_material_desc_from_ffi(
 /// linear normal/roughness/metallic maps). Returns the texture slot index (`>= 0`) and
 /// writes its generation to `out_generation` if non-null, or returns `-1` on error.
 #[no_mangle]
-pub extern "C" fn renderer_upload_texture(
-    renderer: *mut Renderer,
+/// # Safety
+/// `name` must be a valid C string if non-null. `rgba` must reference `width * height * 4`
+/// readable bytes. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_upload_texture(
+    renderer: u64,
     name: *const libc::c_char,
     rgba: *const libc::c_void,
     width: libc::c_int,
@@ -6888,7 +7042,7 @@ pub extern "C" fn renderer_upload_texture(
     linear: bool,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return -1;
     };
     if rgba.is_null() || width <= 0 || height <= 0 {
@@ -6903,7 +7057,7 @@ pub extern "C" fn renderer_upload_texture(
     let name_str = if name.is_null() {
         String::new()
     } else {
-        crate::cstr_to_string(name, "name")
+        unsafe { crate::cstr_to_string(name, "name") }
     };
     let pixels = unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), byte_len) };
     let color_space = if linear {
@@ -6931,11 +7085,11 @@ pub extern "C" fn renderer_upload_texture(
 /// Remove a dynamically uploaded texture by generational handle. Returns `true` on success.
 #[no_mangle]
 pub extern "C" fn renderer_remove_texture(
-    renderer: *mut Renderer,
+    renderer: u64,
     index: libc::c_int,
     generation: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(id) = opt_texture_id(index, generation) else {
@@ -6949,8 +7103,10 @@ pub extern "C" fn renderer_remove_texture(
 /// Returns the material slot index (`>= 0`) and writes its generation to `out_generation`, or `-1` on error.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn renderer_add_material(
-    renderer: *mut Renderer,
+/// # Safety
+/// `name` must be a valid C string if non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_add_material(
+    renderer: u64,
     name: *const libc::c_char,
     diffuse_r: libc::c_float,
     diffuse_g: libc::c_float,
@@ -6974,32 +7130,34 @@ pub extern "C" fn renderer_add_material(
     metal_gen: libc::c_int,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return -1;
     };
-    let desc = build_material_desc_from_ffi(
-        name,
-        diffuse_r,
-        diffuse_g,
-        diffuse_b,
-        metallic_factor,
-        roughness_factor,
-        opacity,
-        alpha_mode,
-        alpha_cutoff,
-        uv_scale_x,
-        uv_scale_y,
-        uv_offset_x,
-        uv_offset_y,
-        albedo_idx,
-        albedo_gen,
-        normal_idx,
-        normal_gen,
-        rough_idx,
-        rough_gen,
-        metal_idx,
-        metal_gen,
-    );
+    let desc = unsafe {
+        build_material_desc_from_ffi(
+            name,
+            diffuse_r,
+            diffuse_g,
+            diffuse_b,
+            metallic_factor,
+            roughness_factor,
+            opacity,
+            alpha_mode,
+            alpha_cutoff,
+            uv_scale_x,
+            uv_scale_y,
+            uv_offset_x,
+            uv_offset_y,
+            albedo_idx,
+            albedo_gen,
+            normal_idx,
+            normal_gen,
+            rough_idx,
+            rough_gen,
+            metal_idx,
+            metal_gen,
+        )
+    };
     match renderer.add_material(desc) {
         Ok(id) => {
             if !out_generation.is_null() {
@@ -7014,8 +7172,10 @@ pub extern "C" fn renderer_add_material(
 /// Update an existing live PBR material in place. Returns `true` on success.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn renderer_update_material(
-    renderer: *mut Renderer,
+/// # Safety
+/// `name` must be a valid C string if non-null.
+pub unsafe extern "C" fn renderer_update_material(
+    renderer: u64,
     id_index: libc::c_int,
     id_generation: libc::c_int,
     name: *const libc::c_char,
@@ -7040,46 +7200,48 @@ pub extern "C" fn renderer_update_material(
     metal_idx: libc::c_int,
     metal_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(id) = opt_material_id(id_index, id_generation) else {
         return false;
     };
-    let desc = build_material_desc_from_ffi(
-        name,
-        diffuse_r,
-        diffuse_g,
-        diffuse_b,
-        metallic_factor,
-        roughness_factor,
-        opacity,
-        alpha_mode,
-        alpha_cutoff,
-        uv_scale_x,
-        uv_scale_y,
-        uv_offset_x,
-        uv_offset_y,
-        albedo_idx,
-        albedo_gen,
-        normal_idx,
-        normal_gen,
-        rough_idx,
-        rough_gen,
-        metal_idx,
-        metal_gen,
-    );
+    let desc = unsafe {
+        build_material_desc_from_ffi(
+            name,
+            diffuse_r,
+            diffuse_g,
+            diffuse_b,
+            metallic_factor,
+            roughness_factor,
+            opacity,
+            alpha_mode,
+            alpha_cutoff,
+            uv_scale_x,
+            uv_scale_y,
+            uv_offset_x,
+            uv_offset_y,
+            albedo_idx,
+            albedo_gen,
+            normal_idx,
+            normal_gen,
+            rough_idx,
+            rough_gen,
+            metal_idx,
+            metal_gen,
+        )
+    };
     renderer.update_material(id, desc).is_ok()
 }
 
 /// Remove a live PBR material by generational handle. Returns `true` on success.
 #[no_mangle]
 pub extern "C" fn renderer_remove_material(
-    renderer: *mut Renderer,
+    renderer: u64,
     index: libc::c_int,
     generation: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(id) = opt_material_id(index, generation) else {
@@ -7091,18 +7253,20 @@ pub extern "C" fn renderer_remove_material(
 /// Look up a live PBR material by name. Returns its slot index (`>= 0`) and writes
 /// its generation to `out_generation` if non-null, or returns `-1` if not found.
 #[no_mangle]
-pub extern "C" fn renderer_material_id_by_name(
-    renderer: *const Renderer,
+/// # Safety
+/// `name` must be a valid C string when non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_material_id_by_name(
+    renderer: u64,
     name: *const libc::c_char,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return -1;
     };
     if name.is_null() {
         return -1;
     }
-    let name_str = crate::cstr_to_string(name, "name");
+    let name_str = unsafe { crate::cstr_to_string(name, "name") };
     match renderer.material_id_by_name(&name_str) {
         Some(id) => {
             if !out_generation.is_null() {
@@ -7117,13 +7281,13 @@ pub extern "C" fn renderer_material_id_by_name(
 /// Assign a runtime PBR material to a live mesh. Pass `mat_index < 0` to clear.
 #[no_mangle]
 pub extern "C" fn renderer_set_mesh_material(
-    renderer: *mut Renderer,
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
     mat_index: libc::c_int,
     mat_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7136,18 +7300,20 @@ pub extern "C" fn renderer_set_mesh_material(
 /// Look up a live mesh by name. Returns its slot index (`>= 0`) and writes its
 /// generation to `out_generation` if non-null, or returns `-1` if not found.
 #[no_mangle]
-pub extern "C" fn renderer_mesh_id_by_name(
-    renderer: *const Renderer,
+/// # Safety
+/// `name` must be a valid C string when non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_mesh_id_by_name(
+    renderer: u64,
     name: *const libc::c_char,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return -1;
     };
     if name.is_null() {
         return -1;
     }
-    let name_str = crate::cstr_to_string(name, "name");
+    let name_str = unsafe { crate::cstr_to_string(name, "name") };
     match renderer.mesh_id_by_name(&name_str) {
         Some(id) => {
             if !out_generation.is_null() {
@@ -7161,13 +7327,15 @@ pub extern "C" fn renderer_mesh_id_by_name(
 
 /// Update a live mesh's transform from 16 column-major floats. Returns `true` on success.
 #[no_mangle]
-pub extern "C" fn renderer_set_mesh_transform(
-    renderer: *mut Renderer,
+/// # Safety
+/// `matrix_col_major` must point to 16 readable floats.
+pub unsafe extern "C" fn renderer_set_mesh_transform(
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
     matrix_col_major: *const libc::c_float,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7184,11 +7352,11 @@ pub extern "C" fn renderer_set_mesh_transform(
 /// Remove a live mesh by generational handle. Returns `true` on success.
 #[no_mangle]
 pub extern "C" fn renderer_remove_mesh(
-    renderer: *mut Renderer,
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7200,14 +7368,17 @@ pub extern "C" fn renderer_remove_mesh(
 /// Set hardware instancing transforms (`instance_count` × 16 column-major floats).
 /// Passing `instance_count == 0` clears custom instances. Returns `true` on success.
 #[no_mangle]
-pub extern "C" fn renderer_set_mesh_instances(
-    renderer: *mut Renderer,
+/// # Safety
+/// For positive `instance_count`, `matrices_col_major` must point to `instance_count * 16`
+/// readable floats.
+pub unsafe extern "C" fn renderer_set_mesh_instances(
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
     matrices_col_major: *const libc::c_float,
     instance_count: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7233,11 +7404,11 @@ pub extern "C" fn renderer_set_mesh_instances(
 /// Clear custom hardware instances from a live mesh. Returns `true` on success.
 #[no_mangle]
 pub extern "C" fn renderer_clear_mesh_instances(
-    renderer: *mut Renderer,
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_mut() }) else {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7249,11 +7420,11 @@ pub extern "C" fn renderer_clear_mesh_instances(
 /// Return the active instance count for a live mesh (`1` if non-instanced, `-1` if stale).
 #[no_mangle]
 pub extern "C" fn renderer_mesh_instance_count(
-    renderer: *const Renderer,
+    renderer: u64,
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return -1;
     };
     let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
@@ -7267,8 +7438,8 @@ pub extern "C" fn renderer_mesh_instance_count(
 
 /// Clear any active editor overlay batch.
 #[no_mangle]
-pub extern "C" fn renderer_clear_overlay(renderer: *const Renderer) {
-    if let Some(renderer) = unsafe { renderer.as_ref() } {
+pub extern "C" fn renderer_clear_overlay(renderer: u64) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
         renderer.clear_overlay();
     }
 }
@@ -7277,16 +7448,20 @@ pub extern "C" fn renderer_clear_overlay(renderer: *const Renderer) {
 /// Returns the hit mesh slot index (`>= 0`) and writes generation/distance to the optional
 /// out pointers, or returns `-1` on miss.
 #[no_mangle]
-pub extern "C" fn renderer_pick_ray(
-    renderer: *const Renderer,
-    camera: *const Camera,
+/// # Safety
+/// Each non-null output pointer must point to a writable value of its declared type.
+pub unsafe extern "C" fn renderer_pick_ray(
+    renderer: u64,
+    camera: u64,
     ndc_x: libc::c_float,
     ndc_y: libc::c_float,
     out_mesh_gen: *mut libc::c_int,
     out_distance: *mut libc::c_float,
 ) -> libc::c_int {
-    let (Some(renderer), Some(camera)) = (unsafe { renderer.as_ref() }, unsafe { camera.as_ref() })
-    else {
+    let (Some(renderer), Some(camera)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+    ) else {
         return -1;
     };
     match renderer.pick_ray(camera, ndc_x, ndc_y) {
@@ -7305,12 +7480,8 @@ pub extern "C" fn renderer_pick_ray(
 
 /// Resize the renderer swapchain/surface to `(width, height)`. Returns `true` if resized.
 #[no_mangle]
-pub extern "C" fn renderer_resize(
-    renderer: *const Renderer,
-    width: libc::c_int,
-    height: libc::c_int,
-) -> bool {
-    let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+pub extern "C" fn renderer_resize(renderer: u64, width: libc::c_int, height: libc::c_int) -> bool {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
         return false;
     };
     if width <= 0 || height <= 0 {
@@ -7324,16 +7495,16 @@ pub extern "C" fn renderer_resize(
 /// Render a frame using an explicit pixel extent `(width, height)`. Returns `true` on success.
 #[no_mangle]
 pub extern "C" fn renderer_render_with_extent(
-    renderer: *const Renderer,
-    shader: *const Shader,
-    camera: *const Camera,
+    renderer: u64,
+    shader: u64,
+    camera: u64,
     width: libc::c_int,
     height: libc::c_int,
 ) -> bool {
     let (Some(renderer), Some(shader), Some(camera)) = (
-        unsafe { renderer.as_ref() },
-        unsafe { shader.as_ref() },
-        unsafe { camera.as_ref() },
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
     ) else {
         return false;
     };
@@ -7346,28 +7517,20 @@ pub extern "C" fn renderer_render_with_extent(
 }
 
 #[no_mangle]
-pub extern "C" fn free_renderer(ptr: *mut Renderer) {
-    if !ptr.is_null() {
-        let box_ptr: Box<Renderer> = unsafe { Box::from_raw(ptr) };
-        drop(box_ptr);
-    }
+pub extern "C" fn free_renderer(handle: u64) {
+    crate::ffi_handles::remove::<Renderer>(handle, crate::ffi_handles::RENDERER);
 }
 
 #[no_mangle]
-pub extern "C" fn render(
-    renderer: *const Renderer,
-    shader: *const Shader,
-    camera: *const Camera,
-    display: *const Display,
-) {
-    assert!(!renderer.is_null(), "renderer pointer must not be null");
-    assert!(!shader.is_null(), "shader pointer must not be null");
-    assert!(!camera.is_null(), "camera pointer must not be null");
-    assert!(!display.is_null(), "display pointer must not be null");
-    let renderer = unsafe { &*renderer };
-    let shader = unsafe { &*shader };
-    let camera = unsafe { &*camera };
-    let display = unsafe { &*display };
+pub extern "C" fn render(renderer: u64, shader: u64, camera: u64, display: u64) {
+    let (Some(renderer), Some(shader), Some(camera), Some(display)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+        ffi_ref!(Display, crate::ffi_handles::DISPLAY, display),
+    ) else {
+        return;
+    };
     if let Err(e) = renderer.render(display, shader, camera) {
         panic!("Vulkan render failed: {:?}", e);
     }
