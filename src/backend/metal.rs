@@ -1566,7 +1566,10 @@ mod device_runtime_tests {
         assert_eq!(stats.visible_objects, 0);
         // The frame advanced the pipeline counter and staged a full uniform payload.
         assert_eq!(surface.pipeline().frame_index(), 1);
-        assert_eq!(surface.pipeline().uniform_payload_len(), 4 * 64 + 32);
+        assert_eq!(
+            surface.pipeline().uniform_payload_len(),
+            4 * 64 + 32 + 16 + 16 + 64
+        );
     }
 
     #[test]
