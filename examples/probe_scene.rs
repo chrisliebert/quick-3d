@@ -1,6 +1,8 @@
 // Temporary diagnostic probe: load a scene and print mesh bounds + first-frame stats.
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "test.bin.gz".into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "test.bin.gz".into());
     let scene = quick3d::scene::Scene::from_compressed_binary_file(path.clone())
         .unwrap_or_else(|e| panic!("load {path}: {e:?}"));
     println!("meshes: {}", scene.meshes.len());
@@ -22,7 +24,12 @@ fn main() {
             "  mesh[{i}] '{}' verts={} x:[{:.2},{:.2}] y:[{:.2},{:.2}] z:[{:.2},{:.2}]",
             m.name,
             verts.len(),
-            mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]
+            mn[0],
+            mx[0],
+            mn[1],
+            mx[1],
+            mn[2],
+            mx[2]
         );
     }
 }

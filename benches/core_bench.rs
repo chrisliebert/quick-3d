@@ -129,7 +129,10 @@ fn main() {
     bench("cull_bvh.update_mesh_bounds(1 mesh)", 5000, || {
         step += 0.01;
         let sphere = graph
-            .sync_mesh_matrix(0, Mat4::from_translation(Vec3::new(step.sin() * 5.0, 0.0, 0.0)))
+            .sync_mesh_matrix(
+                0,
+                Mat4::from_translation(Vec3::new(step.sin() * 5.0, 0.0, 0.0)),
+            )
             .expect("sync mesh 0");
         black_box(bvh.update_mesh_bounds(0, sphere));
     });

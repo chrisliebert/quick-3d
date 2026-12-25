@@ -35,6 +35,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
 | **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus downloaded asset format end-to-end coverage on Ubuntu and `wasm32-unknown-unknown` builds. |
 | **Apple Metal Backend** | Active (Lit + Skybox + Alpha) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new`, `from_window_handle`, and `from_raw_handles` on macOS): `CAMetalLayer`, triple-buffered command/uniform rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, runtime MSL shaders, and `CullBvh`/`RenderStats`; shadows, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
+| **Heightfield Terrain** | Supported (CPU) | Validated row-major height grid, indexed grid mesh (`to_mesh`/`mesh`), height/normal/ray queries matching the rendered triangulation, circular brush deformation (`Linear`/`Smooth` falloff), live bounds, and `Renderer::update_heightfield_mesh` upload. See the [Heightfield guide](docs/heightfield.md). |
 | **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
 ## Language Bindings (`ffi/`)
@@ -78,6 +79,10 @@ See [docs/android.md](docs/android.md) and the reference project under [docs/exa
 ### Rendering Backends (Vulkan / Metal / WASM)
 
 See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), the active native macOS Metal backend (`MetalSurface`, triple-buffered lit/depth/texture/alpha/skybox/culling parity + remaining shadow/MSAA/overlay/PBR items), the Vulkan-vs-Metal feature-parity matrix, and the `wasm32-unknown-unknown` quickstart.
+
+### Heightfield Terrain
+
+See [docs/heightfield.md](docs/heightfield.md) for the `quick3d::heightfield` API: construction and validation (`Heightfield::new`, `from_samples`, `HeightfieldError`), row-major sample and X/Z-plane coordinate conventions, `to_mesh`/`mesh` grid topology, `height_at`/`normal_at`/`ray_hit`/`raycast` queries that match the rendered triangulation, brush deformation (`deform_brush`, `apply_brush`, `deform_brush_with_falloff`, `HeightfieldBrushFalloff`), live `bounds`, performance limits, and the deferred physics, image-file decoding, and partial GPU upload features.
 
 ---
 

@@ -1,0 +1,34 @@
+You are **Lane <LANE_ID> (<STREAM> stream)** for quick-3d Sprint <SPRINT_ID>.
+Work unattended on this bounded queue only; the coordinator handles sprint rescans and slot refill.
+
+QUEUE (process strictly in order):
+1. <B-xxx> — <item summary>
+2. <B-yyy> — <item summary> (if queued in same stream)
+
+CONCURRENT STREAM PROTOCOL (all backlog mutations MUST go through scripts/backlog.py):
+1. Confirm or acquire your stream reservation:
+   python scripts\backlog.py reserve --stream <STREAM> --lane <LANE_ID> --scope "<FILE_SCOPE>" --agent <AGENT_NAME>
+   (Exit code 3 means another lane holds the stream or an overlapping scope — STOP and report blocked.)
+2. Verify row readiness and claim atomically before editing any file:
+   python scripts\backlog.py claim <B-xxx> --agent <AGENT_NAME> --lane <LANE_ID> --plan "<one-sentence approach + verification command>"
+3. Implement strictly within FILE SCOPE below. Re-read shared read-only references before depending on them.
+4. Run VERIFY commands and record the exact output.
+5. Close the row:
+   python scripts\backlog.py close <B-xxx> --agent <AGENT_NAME> --lane <LANE_ID> --notes "<what changed + exact verification summary>"
+6. If you cannot finish an item cleanly, revert broken partial edits in your scope and release the claim:
+   python scripts\backlog.py release <B-xxx> --agent <AGENT_NAME> --lane <LANE_ID>
+7. When your queue is done (or stopped), release your stream reservation:
+   python scripts\backlog.py release-reservation --stream <STREAM> --lane <LANE_ID>
+
+FILE SCOPE (yours only): <FILE_SCOPE>
+DO NOT TOUCH:
+- Other streams' files (outside FILE SCOPE)
+- docs/backlog.md, docs/sprints/*.md, docs/.backlog/* directly (only mutate via scripts/backlog.py)
+- Never run git commit, git push, or git reset
+
+VERIFY BEFORE CLOSING:
+- <lane-specific verification commands, e.g. `cargo check`, `cargo test`, `python scripts\backlog.py check`>
+- Do NOT run interactive-testing unless explicitly granted exclusive GUI window access.
+
+FINAL REPORT:
+Include lane ID, agent name, closed/released row IDs, modified files, exact verification commands with pass/fail counts, any newly discovered follow-on work (filed via `backlog.py add` if needed), and confirmation that your reservation is released.
