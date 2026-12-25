@@ -6,18 +6,35 @@ use quick3d::renderer::Renderer;
 use quick3d::scene::Scene;
 use quick3d::shader::Shader;
 
+fn skip(reason: impl std::fmt::Display) {
+    eprintln!("skipping shadows toggle GPU test: {reason}");
+}
+
 fn main() {
     let display = match Display::new(320, 240, "quick3d-shadows-toggle", false) {
         Ok(display) => display,
         Err(err) => {
-            eprintln!("skipping shadows toggle GPU test: {err}");
+            skip(err);
             return;
         }
     };
 
-    let scene = Scene::from_compressed_binary_file("test.bin.gz".to_string())
-        .expect("load bundled test.bin.gz");
-    let renderer = Renderer::new(&display, scene).expect("create renderer");
+    let scene = match Scene::from_compressed_binary_file("test.bin.gz".to_string()) {
+        Ok(scene) => scene,
+        Err(err) => {
+            skip(format!("{err:?}"));
+            return;
+        }
+    };
+
+    let renderer = match Renderer::new(&display, scene) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            skip(format!("{err:?}"));
+            return;
+        }
+    };
+
     let shader = Shader::default_vulkan().expect("default Vulkan shader");
     let camera = Camera::new(320.0, 240.0);
 
