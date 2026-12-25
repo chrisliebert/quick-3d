@@ -67,6 +67,8 @@ _FUNCTION_NAMES = (
     "create_renderer_from_db_loader",
     "renderer_set_skybox_enabled",
     "renderer_is_skybox_enabled",
+    "renderer_set_shadows_enabled",
+    "renderer_is_shadows_enabled",
     "renderer_set_reflections_enabled",
     "renderer_is_reflections_enabled",
     "renderer_upload_texture",
@@ -295,6 +297,8 @@ if not _try_load_swig_backend():
     _c_create_renderer_from_db_loader = _bind("create_renderer_from_db_loader", [ctypes.c_uint64, ctypes.c_uint64], ctypes.c_uint64)
     _c_renderer_set_skybox_enabled = _bind("renderer_set_skybox_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_skybox_enabled = _bind("renderer_is_skybox_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_shadows_enabled = _bind("renderer_set_shadows_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_shadows_enabled = _bind("renderer_is_shadows_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_set_reflections_enabled = _bind("renderer_set_reflections_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_reflections_enabled = _bind("renderer_is_reflections_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
@@ -493,6 +497,12 @@ if not _try_load_swig_backend():
 
     def renderer_is_skybox_enabled(renderer: int) -> bool:
         return bool(_c_renderer_is_skybox_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_shadows_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_shadows_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_shadows_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_shadows_enabled(_require_handle(renderer, "renderer")))
 
     def renderer_set_reflections_enabled(renderer: int, enabled: bool) -> None:
         _c_renderer_set_reflections_enabled(_require_handle(renderer, "renderer"), bool(enabled))

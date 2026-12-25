@@ -1087,6 +1087,7 @@ struct VulkanState {
     skybox_cubemap: VulkanCubemap,
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
+    shadows_enabled: bool,
 
     // Scene reflections (skybox environment + previous-frame SSR)
     reflections_enabled: bool,
@@ -2016,6 +2017,7 @@ impl VulkanState {
                 skybox_cubemap,
                 skybox_enabled: true,
                 skybox_has_cubemap,
+                shadows_enabled: true,
                 reflections_enabled: true,
                 reflections_history_valid: false,
                 swapchain_transfer_src,
@@ -3360,7 +3362,12 @@ impl VulkanState {
             projection: camera.projection_matrix,
             view: camera.modelview_matrix,
             light_space_matrix: light_space_matrix.to_cols_array_2d(),
-            light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
+            light_pos: [
+                light_pos.x,
+                light_pos.y,
+                light_pos.z,
+                if self.shadows_enabled { 1.0 } else { 0.0 },
+            ],
             camera_pos: extract_camera_world_pos(&camera.modelview_matrix),
             reflection_params: [
                 if self.reflections_enabled { 1.0 } else { 0.0 },
@@ -3387,8 +3394,10 @@ impl VulkanState {
             );
         }
 
-        let need_shadow_pass =
-            self.shadow_dirty || light_moved || self.last_light_space_matrix != light_space_matrix;
+        let need_shadow_pass = self.shadows_enabled
+            && (self.shadow_dirty
+                || light_moved
+                || self.last_light_space_matrix != light_space_matrix);
         if need_shadow_pass {
             self.last_light_pos = light_pos;
             self.last_light_space_matrix = light_space_matrix;
@@ -4132,6 +4141,19 @@ impl RendererBackend for VulkanState {
         self.skybox_enabled
     }
 
+    fn set_shadows_enabled(&mut self, enabled: bool) {
+        if self.shadows_enabled != enabled {
+            self.shadows_enabled = enabled;
+            if enabled {
+                self.shadow_dirty = true;
+            }
+        }
+    }
+
+    fn is_shadows_enabled(&self) -> bool {
+        self.shadows_enabled
+    }
+
     fn set_reflections_enabled(&mut self, enabled: bool) {
         self.reflections_enabled = enabled;
         if !enabled {
@@ -4662,6 +4684,17 @@ impl Renderer {
     /// Returns whether skybox rendering is currently enabled.
     pub fn is_skybox_enabled(&self) -> bool {
         self.backend.borrow().is_skybox_enabled()
+    }
+
+    /// Enable or disable directional shadow mapping.
+    /// Default is enabled. Toggling does not rebuild the renderer or re-upload the scene.
+    pub fn set_shadows_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_shadows_enabled(enabled);
+    }
+
+    /// Returns whether directional shadow mapping is currently enabled.
+    pub fn is_shadows_enabled(&self) -> bool {
+        self.backend.borrow().is_shadows_enabled()
     }
 
     /// Enable or disable scene reflections (skybox environment + screen-space hits).
@@ -7966,6 +7999,25 @@ pub extern "C" fn renderer_is_skybox_enabled(renderer: u64) -> bool {
         renderer,
         crate::ffi_handles::RENDERER,
         Renderer::is_skybox_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_shadows_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_shadows_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_shadows_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_shadows_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_shadows_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_shadows_enabled,
     )
     .unwrap_or(false)
 }

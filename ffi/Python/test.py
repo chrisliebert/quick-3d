@@ -40,6 +40,8 @@ EXPECTED_EXPORTS = (
     "create_renderer_from_db_loader",
     "renderer_set_skybox_enabled",
     "renderer_is_skybox_enabled",
+    "renderer_set_shadows_enabled",
+    "renderer_is_shadows_enabled",
     "renderer_set_reflections_enabled",
     "renderer_is_reflections_enabled",
     "renderer_upload_texture",
@@ -282,6 +284,12 @@ def verify_hidden_display_vulkan(scene_path: Path) -> None:
         q3d.renderer_set_skybox_enabled(renderer, False)
         assert q3d.renderer_is_skybox_enabled(renderer) is False
         q3d.renderer_set_skybox_enabled(renderer, True)
+        assert q3d.renderer_is_shadows_enabled(renderer) is True
+        q3d.renderer_set_shadows_enabled(renderer, False)
+        assert q3d.renderer_is_shadows_enabled(renderer) is False
+        q3d.render(renderer, shader, camera, display)
+        q3d.renderer_set_shadows_enabled(renderer, True)
+        q3d.render(renderer, shader, camera, display)
         assert q3d.renderer_is_reflections_enabled(renderer) is True
         q3d.renderer_set_reflections_enabled(renderer, False)
         assert q3d.renderer_is_reflections_enabled(renderer) is False

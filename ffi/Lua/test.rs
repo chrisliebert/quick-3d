@@ -198,8 +198,8 @@ mod tests {
         let declared = parse_declared_c_exports(&header_src);
         assert_eq!(
             declared.len(),
-            73,
-            "Expected 73 C ABI declarations in quick3d.h, found {}: {:?}",
+            75,
+            "Expected 75 C ABI declarations in quick3d.h, found {}: {:?}",
             declared.len(),
             declared
         );

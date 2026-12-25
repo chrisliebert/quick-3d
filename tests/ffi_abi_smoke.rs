@@ -325,6 +325,8 @@ fn java_wrapper_references_header_exports() {
         "create_renderer_from_obj",
         "renderer_set_skybox_enabled",
         "renderer_is_skybox_enabled",
+        "renderer_set_shadows_enabled",
+        "renderer_is_shadows_enabled",
         "renderer_set_reflections_enabled",
         "renderer_is_reflections_enabled",
         "free_renderer",

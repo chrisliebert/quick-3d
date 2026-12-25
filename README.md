@@ -26,7 +26,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | :--- | :---: | :--- |
 | **Vulkan 1.2 Renderer (`ash 0.38`)** | Supported | Indexed vertex/index buffers, triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), and `FrameUniforms` UBO (`set 0, binding 2`). |
 | **Skyboxes (Procedural & Cubemap)** | Supported | Built-in procedural Rayleigh/Mie daytime sky & smooth domain-warped cumulus clouds aligned with the sun direction, plus automatic cubemap loading from `textures/skybox/` or runtime upload via `Renderer::set_skybox_cubemap_faces`. |
-| **Directional Shadow Mapping** | Supported | Dedicated `D32_SFLOAT` (`2048×2048`) shadow depth pass with scene-anchored orthographic matrix and 16-sample Poisson disk PCF filtering. |
+| **Directional Shadow Mapping** | Supported | Dedicated `D32_SFLOAT` (`2048×2048`) shadow depth pass with scene-anchored orthographic matrix and 16-sample Poisson disk PCF filtering. Runtime toggle: `Renderer::set_shadows_enabled` / `Renderer::is_shadows_enabled` (default enabled). |
 | **Scene Reflections** | Supported | Smooth/metallic surfaces sample the active procedural or cubemap skybox and previous-frame screen-space scene color/depth. Runtime toggle: `Renderer::set_reflections_enabled` / `Renderer::is_reflections_enabled` (default enabled). Vulkan implements skybox + SSR; Metal samples the skybox/environment and exposes the same toggle. WASM compiles `RenderStats::reflections_pass_rendered` and treats the GPU path as a no-op. |
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
 | **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, PNG/JPEG/TGA/BMP decoding (`dbloader`), duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
@@ -122,6 +122,18 @@ By default, `Renderer` renders the built-in procedural daytime coastal skybox (`
    * `right`, `left`, `top`, `bottom`, `front`, `back`
    * `posx`, `negx`, `posy`, `negy`, `posz`, `negz`
 2. Or upload faces programmatically in Rust via `Renderer::set_skybox_cubemap_faces(&[&px, &nx, &py, &ny, &pz, &nz], size)` (and toggle with `Renderer::set_skybox_enabled` / `Renderer::use_procedural_skybox`).
+
+### Directional Shadows
+
+Toggle the shadow depth pass and lit-shader shadowing at runtime without recreating the renderer:
+
+```rust
+renderer.set_shadows_enabled(false);
+assert!(!renderer.is_shadows_enabled());
+renderer.set_shadows_enabled(true);
+```
+
+C ABI: `renderer_set_shadows_enabled` / `renderer_is_shadows_enabled`. `RenderStats::shadow_pass_rendered` is `false` while shadows are disabled.
 
 ### Scene Reflections
 
