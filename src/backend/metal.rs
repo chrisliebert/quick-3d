@@ -394,6 +394,9 @@ struct MetalFrameUniforms {
     /// Metal clip-space conversion (Y-flip + [-1,1]→[0,1] z remap) applied to
     /// the camera-space position. Mirrors the Vulkan vertex shader's flip.
     camera_space_matrix: [[f32; 4]; 4],
+    reflection_params: [f32; 4],
+    viewport: [f32; 4],
+    inv_view_proj: [[f32; 4]; 4],
 }
 
 /// The camera-space -> Metal clip-space conversion matrix (z remap only).
@@ -424,13 +427,25 @@ fn build_metal_frame_uniforms(
     light_pos: glam::Vec3,
     camera_pos: [f32; 4],
 ) -> MetalFrameUniforms {
+    let camera_space = metal_camera_space_matrix();
+    let view_proj = glam::Mat4::from_cols_array_2d(&camera_space)
+        * glam::Mat4::from_cols_array_2d(projection)
+        * glam::Mat4::from_cols_array_2d(view);
+    let inv_view_proj = if view_proj.determinant().abs() > 1e-12 {
+        view_proj.inverse()
+    } else {
+        glam::Mat4::IDENTITY
+    };
     MetalFrameUniforms {
         projection: *projection,
         view: *view,
         light_space_matrix: *light_space_matrix,
         light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
         camera_pos,
-        camera_space_matrix: metal_camera_space_matrix(),
+        camera_space_matrix: camera_space,
+        reflection_params: [1.0, 1.0, 0.0, 0.0],
+        viewport: [1.0, 1.0, 1.0, 1.0],
+        inv_view_proj: inv_view_proj.to_cols_array_2d(),
     }
 }
 
@@ -583,6 +598,8 @@ pub struct MetalSurface {
     cached_bounds: BoundingSphere,
     /// Whether the procedural skybox is active.
     skybox_enabled: bool,
+    /// Runtime scene-reflection toggle (skybox environment + SSR).
+    reflections_enabled: bool,
     /// Real Obj-C surface handle (None until the main-thread attach runs).
     layer: Option<RetainedLayer>,
     /// Real `id<MTLDevice>` (None → system default resolved on attach).
@@ -650,6 +667,7 @@ impl MetalSurface {
                 radius: 0.0,
             },
             skybox_enabled: false,
+            reflections_enabled: true,
             layer: None,
             device: None,
             pending_attach: true,
@@ -877,6 +895,18 @@ impl RendererBackend for MetalSurface {
         self.skybox_enabled
     }
 
+    fn set_reflections_enabled(&mut self, enabled: bool) {
+        self.reflections_enabled = enabled;
+        self.pipeline.reflections_enabled = enabled;
+        if !enabled {
+            self.pipeline.reflections_history_valid = false;
+        }
+    }
+
+    fn is_reflections_enabled(&self) -> bool {
+        self.reflections_enabled
+    }
+
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
         let expected = (size as usize) * (size as usize) * 4 * 6;
         if !packed_rgba.is_empty() && packed_rgba.len() != expected {
@@ -1087,13 +1117,30 @@ impl RendererBackend for MetalSurface {
         let light_space_matrix =
             crate::renderer::fit_directional_shadow_matrix(camera, &bounds, light_pos);
         let camera_pos = metal_extract_camera_world_pos(&camera.modelview_matrix);
-        let frame_uniforms = build_metal_frame_uniforms(
+        let mut frame_uniforms = build_metal_frame_uniforms(
             &camera.projection_matrix,
             &camera.modelview_matrix,
             &light_space_matrix.to_cols_array_2d(),
             light_pos,
             camera_pos,
         );
+        let vw = self.extent.0.max(1) as f32;
+        let vh = self.extent.1.max(1) as f32;
+        frame_uniforms.reflection_params = [
+            if self.reflections_enabled { 1.0 } else { 0.0 },
+            if self.skybox_enabled { 1.0 } else { 0.0 },
+            if self.pipeline.skybox_has_cubemap {
+                1.0
+            } else {
+                0.0
+            },
+            if self.pipeline.reflections_history_valid {
+                1.0
+            } else {
+                0.0
+            },
+        ];
+        frame_uniforms.viewport = [vw, vh, 1.0 / vw, 1.0 / vh];
         self.pipeline
             .set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
 
@@ -1289,6 +1336,7 @@ impl RendererBackend for MetalSurface {
             visible_triangles,
             cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
             shadow_pass_rendered: shadow_will_render,
+            reflections_pass_rendered: self.reflections_enabled,
             msaa_samples: self.pipeline.msaa_sample_count() as u32,
         })
     }
@@ -1354,8 +1402,12 @@ mod tests {
     fn test_metal_frame_uniform_layout_matches_msl() {
         // The CPU-side mirror of the MSL `FrameUniforms` struct is 4 matrices
         // (projection/view/lightSpace/cameraSpace, 256 bytes) + lightPos +
-        // cameraPos (32 bytes) = 288.
-        assert_eq!(std::mem::size_of::<MetalFrameUniforms>(), 4 * 64 + 32);
+        // cameraPos (32 bytes) + reflectionParams + viewport (32 bytes) +
+        // invViewProj (64 bytes) = 384.
+        assert_eq!(
+            std::mem::size_of::<MetalFrameUniforms>(),
+            4 * 64 + 32 + 16 + 16 + 64
+        );
         let uniforms = build_metal_frame_uniforms(
             &glam::Mat4::from_scale(glam::Vec3::splat(2.0)).to_cols_array_2d(),
             &[[0.0; 4]; 4],
@@ -1364,7 +1416,7 @@ mod tests {
             [4.0, 5.0, 6.0, 1.0],
         );
         let bytes = bytemuck::bytes_of(&uniforms);
-        assert_eq!(bytes.len(), 4 * 64 + 32);
+        assert_eq!(bytes.len(), 4 * 64 + 32 + 16 + 16 + 64);
         // light_pos (field 4) starts at byte 192 (after the 3 matrices).
         let light_bytes: &[u8] = bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 1.0]);
         assert_eq!(&bytes[192..192 + light_bytes.len()], light_bytes);
@@ -2210,6 +2262,8 @@ pub struct MetalCommandPipeline {
     skybox_cubemap_dims: Option<(u32, u32)>,
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
+    reflections_enabled: bool,
+    reflections_history_valid: bool,
     /// Active MSAA sample count selected for the Metal device (4, 2, or 1).
     msaa_samples: u64,
     /// Cached multisampled color attachment for `msaa_samples > 1`.
@@ -2377,6 +2431,8 @@ impl MetalCommandPipeline {
             skybox_cubemap_dims: None,
             skybox_enabled: false,
             skybox_has_cubemap: false,
+            reflections_enabled: true,
+            reflections_history_valid: false,
             msaa_samples,
             msaa_color_attachment: None,
             frame_depth_stencil: None,
@@ -3492,7 +3548,15 @@ impl MetalCommandPipeline {
             encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
             encoder.setFragmentSamplerState_atIndex(Some(&self.shadow_sampler), 1);
+            encoder.setFragmentSamplerState_atIndex(Some(&self.skybox_sampler), 2);
             encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 1);
+            let cube = self
+                .skybox_cubemap
+                .as_ref()
+                .unwrap_or(&self.skybox_default_cubemap);
+            encoder.setFragmentTexture_atIndex(Some(cube), 5);
+            encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
+            encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 7);
             encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
             encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
             encoder.setFragmentBuffer_offset_atIndex(Some(&mat_ring), 0, 5);
@@ -3531,7 +3595,15 @@ impl MetalCommandPipeline {
                         // Restore lit samplers & draw/material rings before blended draws.
                         encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
                         encoder.setFragmentSamplerState_atIndex(Some(&self.shadow_sampler), 1);
+                        encoder.setFragmentSamplerState_atIndex(Some(&self.skybox_sampler), 2);
                         encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 1);
+                        let cube = self
+                            .skybox_cubemap
+                            .as_ref()
+                            .unwrap_or(&self.skybox_default_cubemap);
+                        encoder.setFragmentTexture_atIndex(Some(cube), 5);
+                        encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
+                        encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 7);
                         encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
                         encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
                         encoder.setFragmentBuffer_offset_atIndex(Some(&mat_ring), 0, 5);

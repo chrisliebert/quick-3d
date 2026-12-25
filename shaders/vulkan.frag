@@ -17,6 +17,11 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 lightSpaceMatrix;
     vec4 lightPos;
     vec4 cameraPos;
+    // x = reflections enabled, y = skybox enabled, z = cubemap skybox, w = SSR history valid
+    vec4 reflectionParams;
+    // xy = viewport size, zw = inverse viewport size
+    vec4 viewport;
+    mat4 invViewProj;
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
@@ -31,6 +36,10 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     vec4 mapFlags;
 } matUbo;
+
+layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
+layout(set = 1, binding = 1) uniform sampler2D sceneHistoryColor;
+layout(set = 1, binding = 2) uniform sampler2D sceneHistoryDepth;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -108,6 +117,112 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+mat4 vulkanClipMatrix() {
+    return mat4(
+        1.0,  0.0, 0.0, 0.0,
+        0.0, -1.0, 0.0, 0.0,
+        0.0,  0.0, 0.5, 0.0,
+        0.0,  0.0, 0.5, 1.0
+    );
+}
+
+vec3 proceduralSky(vec3 dir, vec3 sunDir) {
+    float elev = clamp(dir.y, -1.0, 1.0);
+    float up = max(elev, 0.0);
+    vec3 zenithColor  = vec3(0.015, 0.120, 0.520);
+    vec3 midSkyColor  = vec3(0.095, 0.365, 0.830);
+    vec3 horizonColor = vec3(0.450, 0.735, 0.945);
+    vec3 seaHazeColor = vec3(0.220, 0.440, 0.630);
+    vec3 deepSeaColor = vec3(0.025, 0.095, 0.190);
+
+    vec3 sky = mix(horizonColor, midSkyColor, (up > 0.0) ? pow(up, 0.38) : 0.0);
+    sky = mix(sky, zenithColor, smoothstep(0.14, 0.90, up));
+    if (elev < 0.0) {
+        float down = clamp(-elev, 0.0, 1.0);
+        vec3 below = mix(horizonColor, seaHazeColor, smoothstep(0.0, 0.14, down));
+        below = mix(below, deepSeaColor, smoothstep(0.08, 0.65, down));
+        sky = below;
+    }
+
+    float sunDot = max(dot(dir, sunDir), 0.0);
+    float aboveHorizonFade = smoothstep(-0.08, 0.12, elev);
+    float mieHalo = (sunDot > 0.0) ? (pow(sunDot, 10.0) * 0.18 + pow(sunDot, 96.0) * 0.50) : 0.0;
+    float sunDisc = smoothstep(0.9988, 0.99965, sunDot) * 2.4;
+    sky += vec3(1.0, 0.92, 0.76) * (mieHalo + sunDisc) * aboveHorizonFade;
+    sky = sky / (vec3(1.0) + sky * 0.35);
+    return max(sky, vec3(0.0));
+}
+
+vec3 sampleEnvironment(vec3 R, vec3 sunDir) {
+    if (ubo.reflectionParams.y > 0.5 && ubo.reflectionParams.z > 0.5) {
+        return texture(skyboxCubemap, R).rgb;
+    }
+    if (ubo.reflectionParams.y > 0.5) {
+        return proceduralSky(R, sunDir);
+    }
+    float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(vec3(0.28, 0.25, 0.21), vec3(0.65, 0.80, 0.98), skyR);
+}
+
+bool projectWorldToUv(vec3 worldPos, out vec2 uv, out float depth) {
+    mat4 viewProj = vulkanClipMatrix() * ubo.projection * ubo.view;
+    vec4 clip = viewProj * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-5) {
+        return false;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    uv = ndc.xy * 0.5 + 0.5;
+    depth = ndc.z;
+    return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && depth >= 0.0 && depth <= 1.0;
+}
+
+vec3 reconstructWorld(vec2 uv, float depth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 world = ubo.invViewProj * clip;
+    return world.xyz / max(world.w, 1e-5);
+}
+
+vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
+    if (ubo.reflectionParams.w < 0.5) {
+        return fallback;
+    }
+
+    float stepLen = 0.18;
+    vec3 pos = origin + R * 0.08;
+    vec3 hitColor = fallback;
+    float hitWeight = 0.0;
+
+    for (int i = 0; i < 24; ++i) {
+        pos += R * stepLen;
+        stepLen *= 1.12;
+
+        vec2 uv;
+        float rayDepth;
+        if (!projectWorldToUv(pos, uv, rayDepth)) {
+            break;
+        }
+
+        float sceneDepth = texture(sceneHistoryDepth, uv).r;
+        if (sceneDepth >= 0.9995) {
+            continue;
+        }
+        if (rayDepth + 0.0015 < sceneDepth) {
+            continue;
+        }
+
+        vec3 scenePos = reconstructWorld(uv, sceneDepth);
+        float delta = length(pos - scenePos);
+        if (delta < 0.65 + float(i) * 0.04) {
+            vec2 edge = min(uv, 1.0 - uv);
+            float edgeFade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+            hitColor = texture(sceneHistoryColor, uv).rgb;
+            hitWeight = edgeFade;
+            break;
+        }
+    }
+    return mix(fallback, hitColor, hitWeight);
+}
+
 void main() {
     vec2 uv = fragTexCoord * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
     vec3 matColor = pcs.materialDiffuse.rgb;
@@ -181,17 +296,23 @@ void main() {
     vec3 groundColor = vec3(0.28, 0.25, 0.21);
     vec3 irradiance = mix(groundColor, skyColor, up);
     vec3 R = reflect(-V, N);
-    float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 envColor = mix(groundColor, vec3(0.65, 0.80, 0.98), skyR);
     vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
-    // Roughness-attenuated environment specular: smooth surfaces keep a sharper
-    // reflection lobe, rough surfaces fall back toward the diffuse irradiance.
-    float specPower = mix(512.0, 2.0, roughness);
-    float envSharpness = pow(clamp(dot(R, normalize(vec3(0.3, 0.8, 0.4))), 0.0, 1.0), specPower);
-    vec3 envReflection = mix(envColor * 0.35, envColor, envSharpness);
-    vec3 specIBL = F_ibl * envReflection * (1.0 - roughness * 0.85) * 0.45;
-    vec3 color = diffuseIBL + specIBL + Lo;
 
+    vec3 specIBL = vec3(0.0);
+    if (ubo.reflectionParams.x > 0.5) {
+        vec3 env = sampleEnvironment(R, L);
+        vec3 reflected = env;
+        // Screen-space scene hits replace the environment on smooth surfaces.
+        float ssrWeight = (1.0 - roughness) * (1.0 - roughness);
+        if (ssrWeight > 0.02) {
+            reflected = mix(env, traceScreenSpaceReflection(fragWorldPos, R, env), ssrWeight);
+        }
+        // Roughness widens the reflection toward the diffuse irradiance.
+        reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
+        specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
+    }
+
+    vec3 color = diffuseIBL + specIBL + Lo;
     outColor = vec4(color, outAlpha);
 }

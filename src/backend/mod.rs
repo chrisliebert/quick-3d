@@ -63,6 +63,8 @@ pub(crate) trait RendererBackend {
 
     fn set_skybox_enabled(&mut self, enabled: bool);
     fn is_skybox_enabled(&self) -> bool;
+    fn set_reflections_enabled(&mut self, enabled: bool);
+    fn is_reflections_enabled(&self) -> bool;
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError>;
     fn use_procedural_skybox(&mut self);
 
@@ -166,6 +168,10 @@ mod tests {
         }
         fn is_skybox_enabled(&self) -> bool {
             self.skybox
+        }
+        fn set_reflections_enabled(&mut self, _enabled: bool) {}
+        fn is_reflections_enabled(&self) -> bool {
+            true
         }
         fn set_skybox_cubemap(&mut self, _size: u32, _packed: &[u8]) -> Result<(), RendererError> {
             Ok(())

@@ -49,6 +49,8 @@ extern unsigned long long create_renderer_from_binary(const char* file, unsigned
 extern unsigned long long create_renderer_from_obj(const char* file, unsigned long long display);
 extern void renderer_set_skybox_enabled(unsigned long long renderer, bool enabled);
 extern bool renderer_is_skybox_enabled(unsigned long long renderer);
+extern void renderer_set_reflections_enabled(unsigned long long renderer, bool enabled);
+extern bool renderer_is_reflections_enabled(unsigned long long renderer);
 extern int renderer_upload_texture(unsigned long long renderer, const char* name, const void* rgba, int width, int height, bool linear, int* out_generation);
 extern bool renderer_remove_texture(unsigned long long renderer, int index, int generation);
 extern int renderer_add_material(unsigned long long renderer, const char* name, float diffuse_r, float diffuse_g, float diffuse_b, float metallic_factor, float roughness_factor, float opacity, int alpha_mode, float alpha_cutoff, float uv_scale_x, float uv_scale_y, float uv_offset_x, float uv_offset_y, int albedo_idx, int albedo_gen, int normal_idx, int normal_gen, int rough_idx, int rough_gen, int metal_idx, int metal_gen, int* out_generation);

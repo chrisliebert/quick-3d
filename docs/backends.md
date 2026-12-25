@@ -36,6 +36,7 @@ Key implementation details (all working today):
 * Triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), `D32_SFLOAT` shadow depth pass.
 * `FrameUniforms` UBO at `set 0, binding 2`; GLSL SPIR-V shaders under `shaders/`.
 * Procedural Rayleigh/Mie skybox plus cubemap skybox loading (`textures/skybox/`).
+* Scene reflections: skybox/environment sampling plus previous-frame SSR, toggled with `Renderer::set_reflections_enabled` (default enabled).
 * SIMD BVH frustum culling (`frustum_query 0.1.4` via `CullBvh`).
 
 See the [README](../README.md) for controls, asset formats, and shader recompilation.
@@ -80,9 +81,10 @@ What is implemented and running on screen today:
     position/normal, `packed_float2` texcoord) and `u32` index buffers
     (synthesizing sequential `0..n` indices for non-indexed meshes), plus
     per-instance `Mat4` buffers (`set_instances` / `buffer(1)`).
-  * 288-byte `MetalFrameUniforms` (`buffer(3)`: `projection`, `view`,
-    `lightSpaceMatrix`, `lightPos`, `cameraPos`, and `cameraSpaceMatrix` keeping
-    Y-up and remapping Z from `[-1, 1]` to `[0, 1]`) and `MetalDrawBlock`
+  * 384-byte `MetalFrameUniforms` (`buffer(3)`: `projection`, `view`,
+    `lightSpaceMatrix`, `lightPos`, `cameraPos`, `cameraSpaceMatrix` keeping
+    Y-up and remapping Z from `[-1, 1]` to `[0, 1]`, plus reflection params,
+    viewport, and inverse view-projection) and `MetalDrawBlock`
     (`buffer(4)`: `model`, `normalCols`, `diffuse`, plus packed alpha/cutout
     parameters in `normalCols[3]`).
 * **Zero-allocation frame planning & state deduplication**:
@@ -168,6 +170,7 @@ What is implemented and running on screen today:
 | Transparency (`AlphaMode::Mask` / `Blend`) | Supported | Supported | `discard_fragment()` cutout + back-to-front `lit_blend_pipeline_states` |
 | Procedural skybox | Supported | Supported | Rayleigh/Mie + domain-warped clouds (`quick3d_skybox`) with early-Z depth |
 | Cubemap skybox | Supported | Supported | Loads `textures/skybox/` or `Renderer::set_skybox_cubemap_faces` via `texturecube<half>` |
+| Scene reflections (skybox + SSR) | Supported | Partial | Vulkan: skybox/cubemap sampling + previous-frame SSR. Metal: skybox/environment sampling and the same runtime toggle; SSR history capture is still in progress. WASM: API/stats only |
 | Instanced draws | Supported | Supported | Per-instance `Mat4` buffer at `buffer(1)` + identity fallback |
 | SIMD BVH frustum culling (`CullBvh`) | Supported | Supported | Shared `SceneGraph` + `CullBvh` + `frustum_query` traversal |
 | `RenderStats` telemetry | Supported | Supported | `visible_objects`, `total_objects`, `culled_objects`, `draw_calls`, `visible_triangles`, `cpu_frame_ms` |

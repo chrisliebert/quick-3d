@@ -15,7 +15,8 @@ using namespace metal;
 
 // Mirrors renderer.rs `FrameUniforms` (projection, view, lightSpaceMatrix,
 // lightPos, cameraPos) plus the Metal-specific camera-space clip conversion
-// matrix. MSL matrices are column-major, matching `Mat4::to_cols_array_2d`.
+// matrix and reflection uniforms. MSL matrices are column-major, matching
+// `Mat4::to_cols_array_2d`.
 //
 // `VertexPbr` uses packed vectors (stride 48 bytes) to match Rust's
 // `#[repr(C)] VertexPbr` ([f32; 3], [f32; 3], [f32; 2], [f32; 4]) 1:1.
@@ -33,6 +34,9 @@ struct FrameUniforms {
     float4 lightPos;
     float4 cameraPos;
     float4x4 cameraSpaceMatrix;
+    float4 reflectionParams;
+    float4 viewport;
+    float4x4 invViewProj;
 };
 
 struct DrawBlock {
@@ -181,8 +185,12 @@ fragment half4 quick3d_lit_fragment(
     texture2d<float> normalTex [[texture(2)]],
     texture2d<float> roughnessTex [[texture(3)]],
     texture2d<float> metallicTex [[texture(4)]],
+    texturecube<float> skyboxCubemap [[texture(5)]],
+    texture2d<float> sceneHistoryColor [[texture(6)]],
+    texture2d<float> sceneHistoryDepth [[texture(7)]],
     sampler diffuseSampler [[sampler(0)]],
-    sampler shadowSampler [[sampler(1)]])
+    sampler shadowSampler [[sampler(1)]],
+    sampler skyboxSampler [[sampler(2)]])
 {
     float2 uv = in.uv * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
     float3 matColor = draw.diffuse.rgb;
@@ -254,14 +262,57 @@ fragment half4 quick3d_lit_fragment(
     float3 groundColor = float3(0.28, 0.25, 0.21);
     float3 irradiance = mix(groundColor, skyColor, up);
     float3 R = reflect(-V, N);
-    float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 envColor = mix(groundColor, float3(0.65, 0.80, 0.98), skyR);
     float3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     float3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
-    float specPower = mix(512.0, 2.0, roughness);
-    float envSharpness = pow(clamp(dot(R, normalize(float3(0.3, 0.8, 0.4))), 0.0, 1.0), specPower);
-    float3 envReflection = mix(envColor * 0.35, envColor, envSharpness);
-    float3 specIBL = F_ibl * envReflection * (1.0 - roughness * 0.85) * 0.45;
+    float3 specIBL = float3(0.0);
+    if (uniforms.reflectionParams.x > 0.5) {
+        float3 env;
+        if (uniforms.reflectionParams.y > 0.5 && uniforms.reflectionParams.z > 0.5) {
+            env = skyboxCubemap.sample(skyboxSampler, R).rgb;
+        } else if (uniforms.reflectionParams.y > 0.5) {
+            float elev = clamp(R.y, -1.0, 1.0);
+            float upR = max(elev, 0.0);
+            env = mix(float3(0.450, 0.735, 0.945), float3(0.095, 0.365, 0.830), pow(upR, 0.38));
+            env = mix(env, float3(0.015, 0.120, 0.520), smoothstep(0.14, 0.90, upR));
+            if (elev < 0.0) {
+                env = mix(float3(0.450, 0.735, 0.945), float3(0.025, 0.095, 0.190), clamp(-elev, 0.0, 1.0));
+            }
+        } else {
+            float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+            env = mix(groundColor, float3(0.65, 0.80, 0.98), skyR);
+        }
+        float3 reflected = env;
+        float ssrWeight = (1.0 - roughness) * (1.0 - roughness);
+        if (ssrWeight > 0.02 && uniforms.reflectionParams.w > 0.5) {
+            float stepLen = 0.18;
+            float3 pos = in.worldPos + R * 0.08;
+            float hitWeight = 0.0;
+            float3 hitColor = env;
+            float4x4 viewProj = uniforms.cameraSpaceMatrix * uniforms.projection * uniforms.view;
+            for (int i = 0; i < 24; ++i) {
+                pos += R * stepLen;
+                stepLen *= 1.12;
+                float4 clip = viewProj * float4(pos, 1.0);
+                if (clip.w <= 1e-5) { break; }
+                float3 ndc = clip.xyz / clip.w;
+                float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { break; }
+                float sceneDepth = sceneHistoryDepth.sample(diffuseSampler, uv).r;
+                if (sceneDepth >= 0.9995 || ndc.z + 0.0015 < sceneDepth) { continue; }
+                float4 world = uniforms.invViewProj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, sceneDepth, 1.0);
+                float3 scenePos = world.xyz / max(world.w, 1e-5);
+                if (length(pos - scenePos) < 0.65 + float(i) * 0.04) {
+                    float2 edge = min(uv, 1.0 - uv);
+                    hitWeight = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+                    hitColor = sceneHistoryColor.sample(diffuseSampler, uv).rgb;
+                    break;
+                }
+            }
+            reflected = mix(env, mix(env, hitColor, hitWeight), ssrWeight);
+        }
+        reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
+        specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
+    }
     float3 color = diffuseIBL + specIBL + Lo;
 
     return half4(half3(color), half(outAlpha));

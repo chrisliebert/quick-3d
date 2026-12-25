@@ -533,6 +533,8 @@ mod tests {
 
         crate::renderer::renderer_set_skybox_enabled(0, true);
         assert!(!crate::renderer::renderer_is_skybox_enabled(0));
+        crate::renderer::renderer_set_reflections_enabled(0, true);
+        assert!(!crate::renderer::renderer_is_reflections_enabled(0));
         crate::renderer::free_renderer(0);
         crate::camera::free_camera(0);
         crate::free_display(0);

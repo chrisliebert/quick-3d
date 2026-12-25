@@ -307,6 +307,17 @@ internal static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool renderer_is_skybox_enabled(ulong renderer);
 
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_reflections_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_reflections_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_reflections_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_reflections_enabled(ulong renderer);
+
     [LibraryImport(LibraryName, EntryPoint = "renderer_upload_texture", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int renderer_upload_texture(

@@ -32,7 +32,9 @@ fn rust_exports() -> BTreeSet<String> {
     let mut stack = vec![repo_root().join("src")];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        for entry in
+            fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
                 stack.push(path);
@@ -59,7 +61,11 @@ fn rust_exports() -> BTreeSet<String> {
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
-                        assert!(!name.is_empty(), "could not parse fn name in {}", path.display());
+                        assert!(
+                            !name.is_empty(),
+                            "could not parse fn name in {}",
+                            path.display()
+                        );
                         exports.insert(name);
                     }
                 }
@@ -100,7 +106,8 @@ fn header_set() -> BTreeSet<String> {
 }
 
 fn keycode_names(text: &str) -> Vec<String> {
-    text.split(',').map(|part| part.trim().trim_end_matches('}').trim().to_string())
+    text.split(',')
+        .map(|part| part.trim().trim_end_matches('}').trim().to_string())
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -114,10 +121,18 @@ fn c_header_declares_every_rust_export() {
     );
     let declared = header_exports();
     let declared_set: BTreeSet<String> = declared.iter().cloned().collect();
-    assert_eq!(declared.len(), declared_set.len(), "duplicate declarations in quick3d.h");
+    assert_eq!(
+        declared.len(),
+        declared_set.len(),
+        "duplicate declarations in quick3d.h"
+    );
 
     let exports = rust_exports();
-    assert!(exports.len() >= 70, "expected at least 70 #[no_mangle] exports, got {}", exports.len());
+    assert!(
+        exports.len() >= 70,
+        "expected at least 70 #[no_mangle] exports, got {}",
+        exports.len()
+    );
 
     let missing_from_source: Vec<_> = declared_set.difference(&exports).cloned().collect();
     assert!(
@@ -156,7 +171,11 @@ fn c_header_keycode_enum_matches_rust_and_python() {
     let rest = &header[enum_start + "typedef enum KeyCode {".len()..];
     let enum_end = rest.find("} KeyCode;").expect("KeyCode enum terminator");
     let header_names = keycode_names(&rest[..enum_end]);
-    assert_eq!(header_names.len(), 149, "expected 149 KeyCode variants in quick3d.h");
+    assert_eq!(
+        header_names.len(),
+        149,
+        "expected 149 KeyCode variants in quick3d.h"
+    );
     assert_eq!(header_names[0], "KEY1");
     assert_eq!(header_names.last().unwrap(), "YEN");
 
@@ -171,7 +190,10 @@ fn c_header_keycode_enum_matches_rust_and_python() {
         .map(|line| line.trim().trim_end_matches(',').to_string())
         .filter(|line| !line.is_empty() && !line.starts_with("//"))
         .collect();
-    assert_eq!(rust_names, header_names, "Rust KeyCode enum must match quick3d.h order");
+    assert_eq!(
+        rust_names, header_names,
+        "Rust KeyCode enum must match quick3d.h order"
+    );
 
     let python = read("ffi/Python/quick3dwrapper.py");
     let py_start = python
@@ -184,7 +206,10 @@ fn c_header_keycode_enum_matches_rust_and_python() {
         .map(|part| part.trim().trim_matches('"').to_string())
         .filter(|part| !part.is_empty())
         .collect();
-    assert_eq!(py_names, header_names, "Python KeyCode table must match quick3d.h");
+    assert_eq!(
+        py_names, header_names,
+        "Python KeyCode table must match quick3d.h"
+    );
 }
 
 #[test]
@@ -204,7 +229,8 @@ fn python_wrapper_binds_and_exports_every_header_function() {
         }
     }
     assert_eq!(
-        bound, header,
+        bound,
+        header,
         "Python _bind() targets must match quick3d.h exactly (missing: {:?}, extra: {:?})",
         header.difference(&bound).collect::<Vec<_>>(),
         bound.difference(&header).collect::<Vec<_>>()
@@ -232,7 +258,10 @@ fn python_wrapper_binds_and_exports_every_header_function() {
             listed.insert(name);
         }
     }
-    assert_eq!(listed, header, "Python _FUNCTION_NAMES must list every quick3d.h function");
+    assert_eq!(
+        listed, header,
+        "Python _FUNCTION_NAMES must list every quick3d.h function"
+    );
 }
 
 #[test]
@@ -243,7 +272,9 @@ fn java_wrapper_references_header_exports() {
     let mut files = Vec::new();
     let mut stack = vec![std::mem::take(&mut java_dir)];
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        for entry in
+            fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
                 stack.push(path);
@@ -252,7 +283,10 @@ fn java_wrapper_references_header_exports() {
             }
         }
     }
-    assert!(!files.is_empty(), "no Java sources found under ffi/Java/src");
+    assert!(
+        !files.is_empty(),
+        "no Java sources found under ffi/Java/src"
+    );
     for path in &files {
         let text = fs::read_to_string(path).expect("read Java source");
         let mut rest = text.as_str();
@@ -291,6 +325,8 @@ fn java_wrapper_references_header_exports() {
         "create_renderer_from_obj",
         "renderer_set_skybox_enabled",
         "renderer_is_skybox_enabled",
+        "renderer_set_reflections_enabled",
+        "renderer_is_reflections_enabled",
         "free_renderer",
         "render",
         "shader_default",
@@ -342,7 +378,10 @@ fn lua_wrapper_references_header_exports_and_loads_header() {
         }
     }
     let unknown: Vec<_> = referenced.difference(&header).cloned().collect();
-    assert!(unknown.is_empty(), "Lua wrapper references unknown functions: {unknown:?}");
+    assert!(
+        unknown.is_empty(),
+        "Lua wrapper references unknown functions: {unknown:?}"
+    );
     for required in [
         "create_camera",
         "camera_aim",
@@ -387,7 +426,10 @@ fn lua_wrapper_references_header_exports_and_loads_header() {
 fn ffi_camera_handles_reject_stale_use_and_ignore_double_free() {
     let handle = create_camera(800.0, 600.0);
     assert_ne!(handle, 0, "create_camera must return a nonzero handle");
-    assert!(handle < (1u64 << 53), "handles are 53-bit identifiers: {handle}");
+    assert!(
+        handle < (1u64 << 53),
+        "handles are 53-bit identifiers: {handle}"
+    );
 
     // Valid handle operations return the same handle.
     assert_eq!(camera_set_aspect(handle, 640.0, 480.0), handle);
@@ -397,7 +439,11 @@ fn ffi_camera_handles_reject_stale_use_and_ignore_double_free() {
     free_camera(handle);
 
     // Stale handle after free is rejected with the documented zero return.
-    assert_eq!(camera_aim(handle, 0.1, 0.2), 0, "stale handle must be rejected");
+    assert_eq!(
+        camera_aim(handle, 0.1, 0.2),
+        0,
+        "stale handle must be rejected"
+    );
     assert_eq!(camera_set_aspect(handle, 640.0, 480.0), 0);
     assert_eq!(camera_move_forward(handle, 1.0), 0);
 
@@ -408,7 +454,10 @@ fn ffi_camera_handles_reject_stale_use_and_ignore_double_free() {
     // A fresh handle must not alias the stale one.
     let replacement = create_camera(800.0, 600.0);
     assert_ne!(replacement, 0);
-    assert_ne!(replacement, handle, "handle generation must advance after free");
+    assert_ne!(
+        replacement, handle,
+        "handle generation must advance after free"
+    );
     assert_eq!(camera_aim(replacement, 1.0, 1.0), replacement);
     free_camera(replacement);
 }
@@ -416,7 +465,11 @@ fn ffi_camera_handles_reject_stale_use_and_ignore_double_free() {
 #[test]
 fn ffi_invalid_and_zero_handles_are_rejected_safely() {
     for invalid in [0u64, 1, u64::MAX, 0xDEAD_BEEF, (1u64 << 53) | 7] {
-        assert_eq!(camera_aim(invalid, 1.0, 1.0), 0, "invalid handle {invalid} must return 0");
+        assert_eq!(
+            camera_aim(invalid, 1.0, 1.0),
+            0,
+            "invalid handle {invalid} must return 0"
+        );
         assert_eq!(camera_set_aspect(invalid, 640.0, 480.0), 0);
         assert_eq!(camera_move_forward(invalid, 1.0), 0);
         free_camera(invalid);
@@ -431,7 +484,11 @@ fn ffi_invalid_and_zero_handles_are_rejected_safely() {
     assert_eq!(camera_aim(first, 1.0, 1.0), first);
     assert_eq!(camera_aim(second, 1.0, 1.0), second);
     free_camera(first);
-    assert_eq!(camera_aim(second, 1.0, 1.0), second, "freeing one handle must not invalidate another");
+    assert_eq!(
+        camera_aim(second, 1.0, 1.0),
+        second,
+        "freeing one handle must not invalidate another"
+    );
     assert_eq!(camera_aim(first, 0.0, 0.0), 0);
     free_camera(second);
 }

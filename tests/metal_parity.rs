@@ -484,6 +484,7 @@ fn render_stats_is_publicly_constructible_and_default() {
         visible_triangles: 1234,
         cpu_frame_ms: 1.5,
         shadow_pass_rendered: true,
+        reflections_pass_rendered: true,
         msaa_samples: 4,
     };
     assert_eq!(

@@ -11,7 +11,8 @@
 //   * the renderer's public normal-matrix computation that feeds the MSL
 //     DrawBlock `normalCols` payload (buffer 5);
 //   * the MSL FrameUniforms layout contract (4 matrices + lightPos +
-//     cameraPos) verified byte-for-byte against a glam Mat4 reference.
+//     cameraPos + reflectionParams + viewport + invViewProj) verified
+//     byte-for-byte against a glam Mat4 reference.
 
 #![cfg(target_os = "macos")]
 
@@ -257,7 +258,8 @@ fn mul_mat4_w0(m: &[[f32; 4]; 4], x: f32, y: f32, z: f32) -> Vec3 {
 // ---------------------------------------------------------------------------
 // MSL FrameUniforms payload layout contract: the CPU mirror of the MSL struct
 // must be exactly 4 matrices (projection/view/lightSpace/cameraSpace = 256
-// bytes) + lightPos + cameraPos (32 bytes) = 288, with column-major Mat4
+// bytes) + lightPos + cameraPos (32 bytes) + reflectionParams + viewport
+// (32 bytes) + invViewProj (64 bytes) = 384, with column-major Mat4
 // layout matching glam's to_cols_array_2d convention.
 // ---------------------------------------------------------------------------
 
@@ -291,16 +293,20 @@ fn frame_uniforms_payload_layout_and_matrix_order() {
     assert_eq!(cs[3][2], 0.5);
     assert_eq!(cs[3][3], 1.0);
 
-    // Full payload contract: 4 matrices + lightPos + cameraPos = 288 bytes,
-    // matching the MSL FrameUniforms struct and the staged uniform length the
-    // Metal pipeline reports after the first frame.
+    // Full payload contract: 4 matrices + lightPos + cameraPos +
+    // reflectionParams + viewport + invViewProj = 384 bytes, matching the MSL
+    // FrameUniforms struct and the staged uniform length the Metal pipeline
+    // reports after the first frame.
     assert_eq!(
         field_len(&projection)
             + field_len(&view)
             + field_len(&light_space)
             + field_len(&cs)
             + 16
-            + 16,
-        288
+            + 16
+            + 16
+            + 16
+            + 64,
+        384
     );
 }

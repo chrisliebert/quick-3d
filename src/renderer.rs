@@ -206,6 +206,11 @@ struct FrameUniforms {
     light_space_matrix: [[f32; 4]; 4],
     light_pos: [f32; 4],
     camera_pos: [f32; 4],
+    /// x = reflections enabled, y = skybox enabled, z = cubemap skybox, w = SSR history valid
+    reflection_params: [f32; 4],
+    /// xy = viewport size, zw = inverse viewport size
+    viewport: [f32; 4],
+    inv_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -237,6 +242,28 @@ fn extract_camera_world_pos(view: &[[f32; 4]; 4]) -> [f32; 4] {
         [p.x, p.y, p.z, 1.0]
     } else {
         [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Vulkan clip conversion used by `shaders/vulkan.vert` (Y flip + Z remap).
+pub(crate) fn vulkan_clip_matrix() -> Mat4 {
+    Mat4::from_cols(
+        glam::Vec4::X,
+        -glam::Vec4::Y,
+        glam::Vec4::new(0.0, 0.0, 0.5, 0.0),
+        glam::Vec4::new(0.0, 0.0, 0.5, 1.0),
+    )
+}
+
+/// Inverse of the Vulkan view-projection used to reconstruct world positions for SSR.
+pub(crate) fn reflection_inv_view_proj(projection: &[[f32; 4]; 4], view: &[[f32; 4]; 4]) -> Mat4 {
+    let view_proj = vulkan_clip_matrix()
+        * Mat4::from_cols_array_2d(projection)
+        * Mat4::from_cols_array_2d(view);
+    if view_proj.determinant().abs() > 1e-12 {
+        view_proj.inverse()
+    } else {
+        Mat4::IDENTITY
     }
 }
 
@@ -892,6 +919,7 @@ impl Default for RenderStats {
             visible_triangles: 0,
             cpu_frame_ms: 0.0,
             shadow_pass_rendered: false,
+            reflections_pass_rendered: false,
             msaa_samples: 0,
         }
     }
@@ -906,6 +934,7 @@ pub struct RenderStats {
     pub visible_triangles: usize,
     pub cpu_frame_ms: f64,
     pub shadow_pass_rendered: bool,
+    pub reflections_pass_rendered: bool,
     pub msaa_samples: u32,
 }
 
@@ -979,6 +1008,7 @@ struct VulkanState {
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
+    overlay_framebuffers: Vec<vk::Framebuffer>,
 
     msaa_samples: vk::SampleCountFlags,
     msaa_color_image: Option<vk::Image>,
@@ -991,6 +1021,7 @@ struct VulkanState {
     depth_view: vk::ImageView,
 
     render_pass: vk::RenderPass,
+    overlay_render_pass: vk::RenderPass,
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     graphics_pipeline: vk::Pipeline,
@@ -1056,6 +1087,25 @@ struct VulkanState {
     skybox_cubemap: VulkanCubemap,
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
+
+    // Scene reflections (skybox environment + previous-frame SSR)
+    reflections_enabled: bool,
+    reflections_history_valid: bool,
+    swapchain_transfer_src: bool,
+    reflection_descriptor_set_layout: vk::DescriptorSetLayout,
+    reflection_descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    reflection_color_sampler: vk::Sampler,
+    reflection_depth_sampler: vk::Sampler,
+    reflection_history_color: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_color_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_color_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_depth: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_depth_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_depth_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    reflection_history_layout_ready: [bool; MAX_FRAMES_IN_FLIGHT],
+    ssr_depth_resolve_image: Option<vk::Image>,
+    ssr_depth_resolve_memory: Option<vk::DeviceMemory>,
+    ssr_depth_resolve_view: Option<vk::ImageView>,
 
     // Editor overlay resources (grid, selection wireframes, always-on-top gizmos)
     overlay_pipeline_layout: vk::PipelineLayout,
@@ -1198,7 +1248,13 @@ impl VulkanState {
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
-        let (swapchain, swapchain_format, swapchain_extent, swapchain_images) = create_swapchain(
+        let (
+            swapchain,
+            swapchain_format,
+            swapchain_extent,
+            swapchain_images,
+            swapchain_transfer_src,
+        ) = create_swapchain(
             &surface_loader,
             &swapchain_loader,
             physical_device,
@@ -1210,23 +1266,22 @@ impl VulkanState {
         let swapchain_image_views =
             create_swapchain_image_views(&device, &swapchain_images, swapchain_format)?;
 
-        let (msaa_color_image, msaa_color_memory, msaa_color_view) = if msaa_samples
-            != vk::SampleCountFlags::TYPE_1
-        {
-            let (img, mem, view) = create_image_and_view(
-                &instance,
-                physical_device,
-                &device,
-                swapchain_extent,
-                swapchain_format,
-                msaa_samples,
-                vk::ImageUsageFlags::TRANSIENT_ATTACHMENT | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                vk::ImageAspectFlags::COLOR,
-            )?;
-            (Some(img), Some(mem), Some(view))
-        } else {
-            (None, None, None)
-        };
+        let (msaa_color_image, msaa_color_memory, msaa_color_view) =
+            if msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                let (img, mem, view) = create_image_and_view(
+                    &instance,
+                    physical_device,
+                    &device,
+                    swapchain_extent,
+                    swapchain_format,
+                    msaa_samples,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                (Some(img), Some(mem), Some(view))
+            } else {
+                (None, None, None)
+            };
 
         let depth_format = find_depth_format(&instance, physical_device)?;
         let (depth_image, depth_memory, depth_view) = create_depth_resources(
@@ -1236,25 +1291,63 @@ impl VulkanState {
             swapchain_extent,
             depth_format,
             msaa_samples,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            if msaa_samples == vk::SampleCountFlags::TYPE_1 {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            },
         )?;
+
+        let (ssr_depth_resolve_image, ssr_depth_resolve_memory, ssr_depth_resolve_view) =
+            if msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                let (img, mem, view) = create_depth_resources(
+                    &instance,
+                    physical_device,
+                    &device,
+                    swapchain_extent,
+                    depth_format,
+                    vk::SampleCountFlags::TYPE_1,
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                (Some(img), Some(mem), Some(view))
+            } else {
+                (None, None, None)
+            };
 
         let render_pass =
             create_main_render_pass(&device, swapchain_format, depth_format, msaa_samples)?;
+        let overlay_render_pass =
+            create_overlay_render_pass(&device, swapchain_format, depth_format, msaa_samples)?;
         let framebuffers = create_framebuffers(
             &device,
             render_pass,
             &swapchain_image_views,
             msaa_color_view,
             depth_view,
+            ssr_depth_resolve_view,
+            swapchain_extent,
+        )?;
+        let overlay_framebuffers = create_framebuffers(
+            &device,
+            overlay_render_pass,
+            &swapchain_image_views,
+            msaa_color_view,
+            depth_view,
+            ssr_depth_resolve_view,
             swapchain_extent,
         )?;
 
         let descriptor_set_layout = create_main_descriptor_set_layout(&device)?;
+        let reflection_descriptor_set_layout = create_reflection_descriptor_set_layout(&device)?;
         let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
             &device,
             render_pass,
             descriptor_set_layout,
+            reflection_descriptor_set_layout,
             msaa_samples,
             shader,
         )?;
@@ -1424,7 +1517,7 @@ impl VulkanState {
             overlay_depth_line_pipeline,
             overlay_xray_line_pipeline,
             overlay_xray_tri_pipeline,
-        ) = create_overlay_pipelines(&device, render_pass, msaa_samples)?;
+        ) = create_overlay_pipelines(&device, overlay_render_pass, msaa_samples)?;
         let overlay_byte_cap =
             (INITIAL_OVERLAY_VERTEX_CAP * std::mem::size_of::<OverlayVertex>()) as vk::DeviceSize;
         let mut overlay_vertex_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -1464,6 +1557,135 @@ impl VulkanState {
             skybox_size,
             &skybox_pixels,
         )?;
+
+        let reflection_color_sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .min_lod(0.0)
+                    .max_lod(0.0),
+                None,
+            )?
+        };
+        let reflection_depth_sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::NEAREST)
+                    .min_filter(vk::Filter::NEAREST)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .min_lod(0.0)
+                    .max_lod(0.0),
+                None,
+            )?
+        };
+        let reflection_ds_layouts = [reflection_descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
+        let reflection_ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&reflection_ds_layouts);
+        let reflection_ds_vec = unsafe { device.allocate_descriptor_sets(&reflection_ds_alloc)? };
+        let reflection_descriptor_sets = [reflection_ds_vec[0], reflection_ds_vec[1]];
+
+        let mut reflection_history_color = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut reflection_history_color_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut reflection_history_color_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut reflection_history_depth = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut reflection_history_depth_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut reflection_history_depth_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (color, color_mem, color_view) = create_image_and_view(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+                swapchain_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let (depth, depth_mem, depth_view) = create_depth_resources(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+                depth_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            reflection_history_color[i] = color;
+            reflection_history_color_memory[i] = color_mem;
+            reflection_history_color_view[i] = color_view;
+            reflection_history_depth[i] = depth;
+            reflection_history_depth_memory[i] = depth_mem;
+            reflection_history_depth_view[i] = depth_view;
+        }
+        write_reflection_descriptor_sets(
+            &device,
+            &reflection_descriptor_sets,
+            skybox_cubemap.view,
+            skybox_cubemap.sampler,
+            &reflection_history_color_view,
+            &reflection_history_depth_view,
+            reflection_color_sampler,
+            reflection_depth_sampler,
+        );
+        {
+            let cmd = begin_single_time_commands(&device, command_pool)?;
+            let mut barriers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * 2);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(reflection_history_color[i])
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                );
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(reflection_history_depth[i])
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                );
+            }
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+            }
+            end_single_time_commands(&device, command_pool, graphics_queue, cmd)?;
+        }
 
         // Upload unified PBR vertex (with tangents) and index buffers (1-element placeholder when empty).
         let mut all_vertices: Vec<VertexPbr> = Vec::with_capacity(total_verts.max(1));
@@ -1727,6 +1949,7 @@ impl VulkanState {
                 swapchain_images,
                 swapchain_image_views,
                 framebuffers,
+                overlay_framebuffers,
                 msaa_samples,
                 msaa_color_image,
                 msaa_color_memory,
@@ -1736,6 +1959,7 @@ impl VulkanState {
                 depth_memory,
                 depth_view,
                 render_pass,
+                overlay_render_pass,
                 descriptor_set_layout,
                 pipeline_layout,
                 graphics_pipeline,
@@ -1792,6 +2016,23 @@ impl VulkanState {
                 skybox_cubemap,
                 skybox_enabled: true,
                 skybox_has_cubemap,
+                reflections_enabled: true,
+                reflections_history_valid: false,
+                swapchain_transfer_src,
+                reflection_descriptor_set_layout,
+                reflection_descriptor_sets,
+                reflection_color_sampler,
+                reflection_depth_sampler,
+                reflection_history_color,
+                reflection_history_color_memory,
+                reflection_history_color_view,
+                reflection_history_depth,
+                reflection_history_depth_memory,
+                reflection_history_depth_view,
+                reflection_history_layout_ready: [true; MAX_FRAMES_IN_FLIGHT],
+                ssr_depth_resolve_image,
+                ssr_depth_resolve_memory,
+                ssr_depth_resolve_view,
                 overlay_pipeline_layout,
                 overlay_depth_line_pipeline,
                 overlay_xray_line_pipeline,
@@ -1841,6 +2082,9 @@ impl VulkanState {
             for &fb in &self.framebuffers {
                 self.device.destroy_framebuffer(fb, None);
             }
+            for &fb in &self.overlay_framebuffers {
+                self.device.destroy_framebuffer(fb, None);
+            }
             for &iv in &self.swapchain_image_views {
                 self.device.destroy_image_view(iv, None);
             }
@@ -1856,10 +2100,20 @@ impl VulkanState {
             self.device.destroy_image_view(self.depth_view, None);
             self.device.destroy_image(self.depth_image, None);
             self.device.free_memory(self.depth_memory, None);
+            if let Some(view) = self.ssr_depth_resolve_view.take() {
+                self.device.destroy_image_view(view, None);
+            }
+            if let Some(img) = self.ssr_depth_resolve_image.take() {
+                self.device.destroy_image(img, None);
+            }
+            if let Some(mem) = self.ssr_depth_resolve_memory.take() {
+                self.device.free_memory(mem, None);
+            }
         }
+        self.destroy_reflection_history();
 
         let old_swapchain = self.swapchain;
-        let (swapchain, format, extent, images) = create_swapchain(
+        let (swapchain, format, extent, images, transfer_src) = create_swapchain(
             &self.surface_loader,
             &self.swapchain_loader,
             self.physical_device,
@@ -1891,6 +2145,8 @@ impl VulkanState {
         self.swapchain_format = format;
         self.swapchain_extent = extent;
         self.swapchain_images = images;
+        self.swapchain_transfer_src = transfer_src;
+        self.reflections_history_valid = false;
         self.swapchain_image_views = create_swapchain_image_views(
             &self.device,
             &self.swapchain_images,
@@ -1905,7 +2161,7 @@ impl VulkanState {
                 self.swapchain_extent,
                 self.swapchain_format,
                 self.msaa_samples,
-                vk::ImageUsageFlags::TRANSIENT_ATTACHMENT | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 vk::ImageAspectFlags::COLOR,
             )?;
             self.msaa_color_image = Some(img);
@@ -1920,19 +2176,54 @@ impl VulkanState {
             self.swapchain_extent,
             self.depth_format,
             self.msaa_samples,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            if self.msaa_samples == vk::SampleCountFlags::TYPE_1 {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            },
         )?;
         self.depth_image = depth_image;
         self.depth_memory = depth_memory;
         self.depth_view = depth_view;
+        self.destroy_reflection_history();
+        if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+            let (img, mem, view) = create_depth_resources(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.swapchain_extent,
+                self.depth_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            self.ssr_depth_resolve_image = Some(img);
+            self.ssr_depth_resolve_memory = Some(mem);
+            self.ssr_depth_resolve_view = Some(view);
+        }
+        self.create_reflection_history()?;
         self.framebuffers = create_framebuffers(
             &self.device,
             self.render_pass,
             &self.swapchain_image_views,
             self.msaa_color_view,
             self.depth_view,
+            self.ssr_depth_resolve_view,
             self.swapchain_extent,
         )?;
+        self.overlay_framebuffers = create_framebuffers(
+            &self.device,
+            self.overlay_render_pass,
+            &self.swapchain_image_views,
+            self.msaa_color_view,
+            self.depth_view,
+            self.ssr_depth_resolve_view,
+            self.swapchain_extent,
+        )?;
+        self.write_reflection_descriptors();
 
         Ok(true)
     }
@@ -1967,6 +2258,7 @@ impl VulkanState {
                 &self.device,
                 self.render_pass,
                 self.descriptor_set_layout,
+                self.reflection_descriptor_set_layout,
                 self.msaa_samples,
                 shader,
             )?;
@@ -2198,7 +2490,338 @@ impl VulkanState {
         );
         self.skybox_has_cubemap = true;
         self.skybox_enabled = true;
+        self.write_reflection_descriptors();
         Ok(())
+    }
+
+    fn destroy_reflection_history(&mut self) {
+        unsafe {
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                if self.reflection_history_color_view[i] != vk::ImageView::null() {
+                    self.device
+                        .destroy_image_view(self.reflection_history_color_view[i], None);
+                    self.reflection_history_color_view[i] = vk::ImageView::null();
+                }
+                if self.reflection_history_color[i] != vk::Image::null() {
+                    self.device
+                        .destroy_image(self.reflection_history_color[i], None);
+                    self.reflection_history_color[i] = vk::Image::null();
+                }
+                if self.reflection_history_color_memory[i] != vk::DeviceMemory::null() {
+                    self.device
+                        .free_memory(self.reflection_history_color_memory[i], None);
+                    self.reflection_history_color_memory[i] = vk::DeviceMemory::null();
+                }
+                if self.reflection_history_depth_view[i] != vk::ImageView::null() {
+                    self.device
+                        .destroy_image_view(self.reflection_history_depth_view[i], None);
+                    self.reflection_history_depth_view[i] = vk::ImageView::null();
+                }
+                if self.reflection_history_depth[i] != vk::Image::null() {
+                    self.device
+                        .destroy_image(self.reflection_history_depth[i], None);
+                    self.reflection_history_depth[i] = vk::Image::null();
+                }
+                if self.reflection_history_depth_memory[i] != vk::DeviceMemory::null() {
+                    self.device
+                        .free_memory(self.reflection_history_depth_memory[i], None);
+                    self.reflection_history_depth_memory[i] = vk::DeviceMemory::null();
+                }
+                self.reflection_history_layout_ready[i] = false;
+            }
+        }
+        self.reflections_history_valid = false;
+    }
+
+    fn create_reflection_history(&mut self) -> Result<(), RendererError> {
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (color, color_mem, color_view) = create_image_and_view(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.swapchain_extent,
+                self.swapchain_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let (depth, depth_mem, depth_view) = create_depth_resources(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.swapchain_extent,
+                self.depth_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            self.reflection_history_color[i] = color;
+            self.reflection_history_color_memory[i] = color_mem;
+            self.reflection_history_color_view[i] = color_view;
+            self.reflection_history_depth[i] = depth;
+            self.reflection_history_depth_memory[i] = depth_mem;
+            self.reflection_history_depth_view[i] = depth_view;
+            self.reflection_history_layout_ready[i] = false;
+        }
+        let cmd = begin_single_time_commands(&self.device, self.command_pool)?;
+        let mut barriers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * 2);
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.reflection_history_color[i])
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            );
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.reflection_history_depth[i])
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            );
+            self.reflection_history_layout_ready[i] = true;
+        }
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+        }
+        end_single_time_commands(&self.device, self.command_pool, self.graphics_queue, cmd)?;
+        Ok(())
+    }
+
+    fn write_reflection_descriptors(&self) {
+        if self.reflection_history_color_view[0] == vk::ImageView::null() {
+            return;
+        }
+        write_reflection_descriptor_sets(
+            &self.device,
+            &self.reflection_descriptor_sets,
+            self.skybox_cubemap.view,
+            self.skybox_cubemap.sampler,
+            &self.reflection_history_color_view,
+            &self.reflection_history_depth_view,
+            self.reflection_color_sampler,
+            self.reflection_depth_sampler,
+        );
+    }
+
+    fn capture_reflection_history(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        image_index: u32,
+    ) {
+        if !self.reflections_enabled || !self.swapchain_transfer_src {
+            return;
+        }
+        let extent = self.swapchain_extent;
+        let color_src = self.swapchain_images[image_index as usize];
+        let depth_src = if let Some(img) = self.ssr_depth_resolve_image {
+            img
+        } else {
+            self.depth_image
+        };
+        let color_dst = self.reflection_history_color[frame];
+        let depth_dst = self.reflection_history_depth[frame];
+        let history_old = if self.reflection_history_layout_ready[frame] {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+
+        let color_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let depth_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        let barriers = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_src)
+                .subresource_range(color_range)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(depth_src)
+                .subresource_range(depth_range)
+                .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(history_old)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_dst)
+                .subresource_range(color_range)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(history_old)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(depth_dst)
+                .subresource_range(depth_range)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+        ];
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+            let color_copy = [vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image(
+                cmd,
+                color_src,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                color_dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &color_copy,
+            );
+            let depth_copy = [vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image(
+                cmd,
+                depth_src,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                depth_dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &depth_copy,
+            );
+            let restore = [
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_src)
+                    .subresource_range(color_range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(depth_src)
+                    .subresource_range(depth_range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_dst)
+                    .subresource_range(color_range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(depth_dst)
+                    .subresource_range(depth_range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            ];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &restore,
+            );
+        }
+        self.reflection_history_layout_ready[frame] = true;
+        self.reflections_history_valid = true;
     }
 
     fn flush_retired_for_frame(&mut self, frame: usize) {
@@ -2731,12 +3354,30 @@ impl VulkanState {
         let light_moved = self.last_light_pos.distance(light_pos) > 0.001;
         let light_space_matrix = fit_directional_shadow_matrix(camera, &scene_bounds, light_pos);
 
+        let vw = self.swapchain_extent.width.max(1) as f32;
+        let vh = self.swapchain_extent.height.max(1) as f32;
         let uniforms = FrameUniforms {
             projection: camera.projection_matrix,
             view: camera.modelview_matrix,
             light_space_matrix: light_space_matrix.to_cols_array_2d(),
             light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
             camera_pos: extract_camera_world_pos(&camera.modelview_matrix),
+            reflection_params: [
+                if self.reflections_enabled { 1.0 } else { 0.0 },
+                if self.skybox_enabled { 1.0 } else { 0.0 },
+                if self.skybox_has_cubemap { 1.0 } else { 0.0 },
+                if self.reflections_history_valid && self.swapchain_transfer_src {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            viewport: [vw, vh, 1.0 / vw, 1.0 / vh],
+            inv_view_proj: reflection_inv_view_proj(
+                &camera.projection_matrix,
+                &camera.modelview_matrix,
+            )
+            .to_cols_array_2d(),
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -2826,6 +3467,14 @@ impl VulkanState {
             self.device.cmd_set_viewport(cmd, 0, &[viewport]);
             self.device.cmd_set_scissor(cmd, 0, &[scissor]);
 
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                1,
+                &[self.reflection_descriptor_sets[frame]],
+                &[],
+            );
             self.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -2914,7 +3563,15 @@ impl VulkanState {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.pipeline_layout,
                             0,
-                            &[ds],
+                            &[ds, self.reflection_descriptor_sets[frame]],
+                            &[],
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline_layout,
+                            1,
+                            &[self.reflection_descriptor_sets[frame]],
                             &[],
                         );
                         last_bound_ds = Some(ds);
@@ -3002,6 +3659,14 @@ impl VulkanState {
                     vk::PipelineBindPoint::GRAPHICS,
                     self.blend_pipeline,
                 );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    1,
+                    &[self.reflection_descriptor_sets[frame]],
+                    &[],
+                );
                 let mut using_shared_t = false;
                 let mut last_bound_ds_t: Option<vk::DescriptorSet> = None;
                 for &(_, mesh_idx) in &self.transparent_scratch {
@@ -3064,7 +3729,7 @@ impl VulkanState {
                                 vk::PipelineBindPoint::GRAPHICS,
                                 self.pipeline_layout,
                                 0,
-                                &[ds],
+                                &[ds, self.reflection_descriptor_sets[frame]],
                                 &[],
                             );
                             last_bound_ds_t = Some(ds);
@@ -3101,9 +3766,23 @@ impl VulkanState {
                 }
             }
 
-            self.record_overlay_pass(cmd, frame, camera, scene, mesh_infos)?;
-
             self.device.cmd_end_render_pass(cmd);
+            self.capture_reflection_history(cmd, frame, image_index);
+            if !self.overlay_batch.is_empty() || !self.selected_mesh_indices.is_empty() {
+                let overlay_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.overlay_render_pass)
+                    .framebuffer(self.overlay_framebuffers[image_index as usize])
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.swapchain_extent,
+                    });
+                self.device
+                    .cmd_begin_render_pass(cmd, &overlay_begin, vk::SubpassContents::INLINE);
+                self.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                self.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                self.record_overlay_pass(cmd, frame, camera, scene, mesh_infos)?;
+                self.device.cmd_end_render_pass(cmd);
+            }
             self.device.end_command_buffer(cmd)?;
         }
 
@@ -3157,6 +3836,7 @@ impl VulkanState {
             visible_triangles: visible_indices / 3,
             cpu_frame_ms,
             shadow_pass_rendered: need_shadow_pass,
+            reflections_pass_rendered: self.reflections_enabled,
             msaa_samples: self.msaa_samples.as_raw(),
         })
     }
@@ -3278,6 +3958,9 @@ impl Drop for VulkanState {
             for &fb in &self.framebuffers {
                 self.device.destroy_framebuffer(fb, None);
             }
+            for &fb in &self.overlay_framebuffers {
+                self.device.destroy_framebuffer(fb, None);
+            }
             for &iv in &self.swapchain_image_views {
                 self.device.destroy_image_view(iv, None);
             }
@@ -3293,6 +3976,22 @@ impl Drop for VulkanState {
             self.device.destroy_image_view(self.depth_view, None);
             self.device.destroy_image(self.depth_image, None);
             self.device.free_memory(self.depth_memory, None);
+            if let Some(view) = self.ssr_depth_resolve_view.take() {
+                self.device.destroy_image_view(view, None);
+            }
+            if let Some(img) = self.ssr_depth_resolve_image.take() {
+                self.device.destroy_image(img, None);
+            }
+            if let Some(mem) = self.ssr_depth_resolve_memory.take() {
+                self.device.free_memory(mem, None);
+            }
+            self.destroy_reflection_history();
+            self.device
+                .destroy_sampler(self.reflection_color_sampler, None);
+            self.device
+                .destroy_sampler(self.reflection_depth_sampler, None);
+            self.device
+                .destroy_descriptor_set_layout(self.reflection_descriptor_set_layout, None);
 
             self.device.destroy_pipeline(self.blend_pipeline, None);
             self.device.destroy_pipeline(self.graphics_pipeline, None);
@@ -3300,6 +3999,8 @@ impl Drop for VulkanState {
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.device
+                .destroy_render_pass(self.overlay_render_pass, None);
             self.device.destroy_render_pass(self.render_pass, None);
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain, None);
@@ -3429,6 +4130,17 @@ impl RendererBackend for VulkanState {
 
     fn is_skybox_enabled(&self) -> bool {
         self.skybox_enabled
+    }
+
+    fn set_reflections_enabled(&mut self, enabled: bool) {
+        self.reflections_enabled = enabled;
+        if !enabled {
+            self.reflections_history_valid = false;
+        }
+    }
+
+    fn is_reflections_enabled(&self) -> bool {
+        self.reflections_enabled
     }
 
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
@@ -3950,6 +4662,17 @@ impl Renderer {
     /// Returns whether skybox rendering is currently enabled.
     pub fn is_skybox_enabled(&self) -> bool {
         self.backend.borrow().is_skybox_enabled()
+    }
+
+    /// Enable or disable scene reflections (skybox environment + screen-space hits).
+    /// Default is enabled. Toggling does not rebuild the renderer or re-upload the scene.
+    pub fn set_reflections_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_reflections_enabled(enabled);
+    }
+
+    /// Returns whether scene reflections are currently enabled.
+    pub fn is_reflections_enabled(&self) -> bool {
+        self.backend.borrow().is_reflections_enabled()
     }
 
     /// Upload 6 square RGBA8 cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) for skybox rendering.
@@ -4823,7 +5546,16 @@ fn create_swapchain(
     win_w: u32,
     win_h: u32,
     old_swapchain: vk::SwapchainKHR,
-) -> Result<(vk::SwapchainKHR, vk::Format, vk::Extent2D, Vec<vk::Image>), RendererError> {
+) -> Result<
+    (
+        vk::SwapchainKHR,
+        vk::Format,
+        vk::Extent2D,
+        Vec<vk::Image>,
+        bool,
+    ),
+    RendererError,
+> {
     let caps = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
     };
@@ -4896,6 +5628,14 @@ fn create_swapchain(
         image_count = caps.max_image_count;
     }
 
+    let transfer_src = caps
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let mut image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    if transfer_src {
+        image_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+
     let info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(image_count)
@@ -4903,7 +5643,7 @@ fn create_swapchain(
         .image_color_space(chosen_format.color_space)
         .image_extent(extent)
         .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .image_usage(image_usage)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(caps.current_transform)
         .composite_alpha(composite_alpha)
@@ -4913,7 +5653,13 @@ fn create_swapchain(
 
     let swapchain = unsafe { swapchain_loader.create_swapchain(&info, None)? };
     let images = unsafe { swapchain_loader.get_swapchain_images(swapchain)? };
-    Ok((swapchain, chosen_format.format, extent, images))
+    Ok((
+        swapchain,
+        chosen_format.format,
+        extent,
+        images,
+        transfer_src,
+    ))
 }
 
 fn create_swapchain_image_views(
@@ -5039,6 +5785,75 @@ fn create_depth_resources(
     )
 }
 
+fn create_reflection_descriptor_set_layout(
+    device: &ash::Device,
+) -> Result<vk::DescriptorSetLayout, RendererError> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    ];
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    Ok(unsafe { device.create_descriptor_set_layout(&info, None)? })
+}
+
+fn write_reflection_descriptor_sets(
+    device: &ash::Device,
+    descriptor_sets: &[vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    cubemap_view: vk::ImageView,
+    cubemap_sampler: vk::Sampler,
+    color_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    depth_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    color_sampler: vk::Sampler,
+    depth_sampler: vk::Sampler,
+) {
+    for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let prev = (i + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT;
+        let cube_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(cubemap_view)
+            .sampler(cubemap_sampler)];
+        let color_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(color_views[prev])
+            .sampler(color_sampler)];
+        let depth_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(depth_views[prev])
+            .sampler(depth_sampler)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&cube_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&color_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&depth_info),
+        ];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+}
+
 fn create_main_render_pass(
     device: &ash::Device,
     color_format: vk::Format,
@@ -5052,7 +5867,7 @@ fn create_main_render_pass(
     let depth_ref = vk::AttachmentReference::default()
         .attachment(1)
         .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    let resolve_ref = [vk::AttachmentReference::default()
+    let _resolve_ref = [vk::AttachmentReference::default()
         .attachment(2)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
 
@@ -5074,25 +5889,25 @@ fn create_main_render_pass(
 
     if use_msaa {
         let attachments = [
-            vk::AttachmentDescription::default()
+            vk::AttachmentDescription2::default()
                 .format(color_format)
                 .samples(msaa_samples)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-            vk::AttachmentDescription::default()
+            vk::AttachmentDescription2::default()
                 .format(depth_format)
                 .samples(msaa_samples)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-            vk::AttachmentDescription::default()
+            vk::AttachmentDescription2::default()
                 .format(color_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -5101,17 +5916,61 @@ fn create_main_render_pass(
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            vk::AttachmentDescription2::default()
+                .format(depth_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
-        let subpasses = [vk::SubpassDescription::default()
+        let color_ref2 = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::COLOR)];
+        let depth_ref2 = vk::AttachmentReference2::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::DEPTH);
+        let resolve_ref2 = [vk::AttachmentReference2::default()
+            .attachment(2)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::COLOR)];
+        let depth_resolve_ref = vk::AttachmentReference2::default()
+            .attachment(3)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::DEPTH);
+        let mut depth_resolve = vk::SubpassDescriptionDepthStencilResolve::default()
+            .depth_resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO)
+            .depth_stencil_resolve_attachment(&depth_resolve_ref);
+        let subpasses = [vk::SubpassDescription2::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&color_ref)
-            .depth_stencil_attachment(&depth_ref)
-            .resolve_attachments(&resolve_ref)];
-        let info = vk::RenderPassCreateInfo::default()
+            .color_attachments(&color_ref2)
+            .depth_stencil_attachment(&depth_ref2)
+            .resolve_attachments(&resolve_ref2)
+            .push_next(&mut depth_resolve)];
+        let dependencies2 = [vk::SubpassDependency2::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
+        let info = vk::RenderPassCreateInfo2::default()
             .attachments(&attachments)
             .subpasses(&subpasses)
-            .dependencies(&dependencies);
-        Ok(unsafe { device.create_render_pass(&info, None)? })
+            .dependencies(&dependencies2);
+        Ok(unsafe { device.create_render_pass2(&info, None)? })
     } else {
         let attachments = [
             vk::AttachmentDescription::default()
@@ -5127,10 +5986,166 @@ fn create_main_render_pass(
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)
+            .depth_stencil_attachment(&depth_ref)];
+        let info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        Ok(unsafe { device.create_render_pass(&info, None)? })
+    }
+}
+
+fn create_overlay_render_pass(
+    device: &ash::Device,
+    color_format: vk::Format,
+    depth_format: vk::Format,
+    msaa_samples: vk::SampleCountFlags,
+) -> Result<vk::RenderPass, RendererError> {
+    let use_msaa = msaa_samples != vk::SampleCountFlags::TYPE_1;
+    let color_ref = [vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+    let depth_ref = vk::AttachmentReference::default()
+        .attachment(1)
+        .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let dependencies = [vk::SubpassDependency::default()
+        .src_subpass(vk::SUBPASS_EXTERNAL)
+        .dst_subpass(0)
+        .src_stage_mask(
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::TRANSFER,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+        )
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_READ)
+        .dst_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        )];
+
+    if use_msaa {
+        let attachments = [
+            vk::AttachmentDescription2::default()
+                .format(color_format)
+                .samples(msaa_samples)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription2::default()
+                .format(depth_format)
+                .samples(msaa_samples)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription2::default()
+                .format(color_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            vk::AttachmentDescription2::default()
+                .format(depth_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let color_ref2 = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::COLOR)];
+        let depth_ref2 = vk::AttachmentReference2::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::DEPTH);
+        let resolve_ref2 = [vk::AttachmentReference2::default()
+            .attachment(2)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::COLOR)];
+        let depth_resolve_ref = vk::AttachmentReference2::default()
+            .attachment(3)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::DEPTH);
+        let mut depth_resolve = vk::SubpassDescriptionDepthStencilResolve::default()
+            .depth_resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO)
+            .depth_stencil_resolve_attachment(&depth_resolve_ref);
+        let subpasses = [vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref2)
+            .depth_stencil_attachment(&depth_ref2)
+            .resolve_attachments(&resolve_ref2)
+            .push_next(&mut depth_resolve)];
+        let dependencies2 = [vk::SubpassDependency2::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::TRANSFER,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_READ,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
+        let info = vk::RenderPassCreateInfo2::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies2);
+        Ok(unsafe { device.create_render_pass2(&info, None)? })
+    } else {
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(color_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            vk::AttachmentDescription::default()
+                .format(depth_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let subpasses = [vk::SubpassDescription::default()
@@ -5151,12 +6166,18 @@ fn create_framebuffers(
     swapchain_views: &[vk::ImageView],
     msaa_color_view: Option<vk::ImageView>,
     depth_view: vk::ImageView,
+    depth_resolve_view: Option<vk::ImageView>,
     extent: vk::Extent2D,
 ) -> Result<Vec<vk::Framebuffer>, RendererError> {
     let mut fbs = Vec::with_capacity(swapchain_views.len());
     for &sv in swapchain_views {
         let fb = if let Some(msaa_cv) = msaa_color_view {
-            let attachments = [msaa_cv, depth_view, sv];
+            let resolve_view = depth_resolve_view.ok_or_else(|| {
+                RendererError::VulkanError(
+                    "MSAA framebuffer requires a resolved depth view for SSR".to_string(),
+                )
+            })?;
+            let attachments = [msaa_cv, depth_view, sv, resolve_view];
             let info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&attachments)
@@ -5235,6 +6256,7 @@ fn create_main_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
     descriptor_set_layout: vk::DescriptorSetLayout,
+    reflection_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
     shader: &Shader,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
@@ -5355,7 +6377,7 @@ fn create_main_pipeline(
         .depth_write_enable(false)
         .depth_compare_op(vk::CompareOp::LESS);
 
-    let set_layouts = [descriptor_set_layout];
+    let set_layouts = [descriptor_set_layout, reflection_set_layout];
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
@@ -6948,6 +7970,25 @@ pub extern "C" fn renderer_is_skybox_enabled(renderer: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// `extern void renderer_set_reflections_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_reflections_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_reflections_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_reflections_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_reflections_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_reflections_enabled,
+    )
+    .unwrap_or(false)
+}
+
 #[inline]
 fn opt_texture_id(index: libc::c_int, generation: libc::c_int) -> Option<TextureId> {
     if index < 0 || generation < 0 {
@@ -7674,7 +8715,15 @@ mod tests {
     #[test]
     fn test_pbr_uniforms_and_camera_pos_extraction() {
         assert_eq!(std::mem::size_of::<MaterialUniforms>(), 48);
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 224);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 320);
+        let camera =
+            crate::camera::Camera::look_at(1280.0, 720.0, Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO);
+        let inv = reflection_inv_view_proj(&camera.projection_matrix, &camera.modelview_matrix);
+        let view_proj = vulkan_clip_matrix()
+            * Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * Mat4::from_cols_array_2d(&camera.modelview_matrix);
+        let reconstructed = view_proj * inv;
+        assert!((reconstructed.w_axis.w - 1.0).abs() < 1e-3);
         let view = Mat4::look_at_rh(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO, Vec3::Y);
         let cam_pos = extract_camera_world_pos(&view.to_cols_array_2d());
         assert!((cam_pos[0] - 3.0).abs() < 1e-4);
