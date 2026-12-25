@@ -96,6 +96,14 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_skybox_enabled(requireOpen());
 	}
 
+	public void setReflectionsEnabled(boolean enabled) {
+		quick3dwrapper.renderer_set_reflections_enabled(requireOpen(), enabled);
+	}
+
+	public boolean isReflectionsEnabled() {
+		return quick3dwrapper.renderer_is_reflections_enabled(requireOpen());
+	}
+
 	private long requireOpen() {
 		if (data == 0) {
 			throw new IllegalStateException("Renderer has already been disposed");

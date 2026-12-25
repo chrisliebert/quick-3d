@@ -388,6 +388,12 @@ public sealed class Renderer : IDisposable
         set => NativeMethods.renderer_set_skybox_enabled(Handle, value);
     }
 
+    public bool ReflectionsEnabled
+    {
+        get => NativeMethods.renderer_is_reflections_enabled(Handle);
+        set => NativeMethods.renderer_set_reflections_enabled(Handle, value);
+    }
+
     public unsafe ResourceId? UploadTexture(
         string name,
         ReadOnlySpan<byte> rgba,

@@ -60,7 +60,9 @@ fn lib_gates_wasm_renderer_module_behind_wasm32() {
     let lines: Vec<&str> = lib.lines().collect();
     let window = &lines[wasm_mod.saturating_sub(4)..wasm_mod];
     assert!(
-        window.iter().any(|line| line.contains("#[cfg(target_arch = \"wasm32\")]")),
+        window
+            .iter()
+            .any(|line| line.contains("#[cfg(target_arch = \"wasm32\")]")),
         "renderer_wasm must be gated to wasm32 builds: {window:?}"
     );
 }
@@ -119,6 +121,7 @@ fn renderer_wasm_exposes_wasm_safe_api_names() {
         "pub struct OverlayVertex",
         "pub struct OverlayBatch",
         "pub struct RenderStats",
+        "pub reflections_pass_rendered: bool",
         "pub enum RendererError",
         "pub fn fit_directional_shadow_matrix",
         "pub enum TextureColorSpace",
@@ -148,7 +151,9 @@ fn camera_public_api_is_available_to_wasm_builds() {
     for (label, idx) in [("Camera::new", new_pos), ("Camera::set_aspect", aspect_pos)] {
         let window = &lines[idx.saturating_sub(2)..idx];
         assert!(
-            !window.iter().any(|line| line.contains("not(target_arch = \"wasm32\")")),
+            !window
+                .iter()
+                .any(|line| line.contains("not(target_arch = \"wasm32\")")),
             "{label} must stay available to wasm32 builds"
         );
     }
@@ -157,11 +162,14 @@ fn camera_public_api_is_available_to_wasm_builds() {
 #[test]
 fn wasm_workflow_builds_library_and_example_for_wasm32() {
     let workflow = read(".github/workflows/wasm.yml");
-    assert!(workflow.contains("cargo check --lib --target wasm32-unknown-unknown --no-default-features"));
+    assert!(workflow
+        .contains("cargo check --lib --target wasm32-unknown-unknown --no-default-features"));
     assert!(workflow.contains(
         "cargo build --example wasm_triangle --release --target wasm32-unknown-unknown --features wasm-export --no-default-features"
     ));
-    assert!(workflow.contains("wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_triangle.wasm"));
+    assert!(workflow.contains(
+        "wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_triangle.wasm"
+    ));
 }
 
 #[test]

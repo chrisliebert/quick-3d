@@ -188,6 +188,7 @@ pub struct RenderStats {
     pub visible_triangles: usize,
     pub cpu_frame_ms: f64,
     pub shadow_pass_rendered: bool,
+    pub reflections_pass_rendered: bool,
     pub msaa_samples: u32,
 }
 

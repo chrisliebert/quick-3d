@@ -49,6 +49,9 @@ struct FrameUniformsPayload {
     light_pos: [f32; 4],
     camera_pos: [f32; 4],
     camera_space_matrix: [[f32; 4]; 4],
+    reflection_params: [f32; 4],
+    viewport: [f32; 4],
+    inv_view_proj: [[f32; 4]; 4],
 }
 
 /// Mirrors `DrawBlock` in `src/backend/metal_shaders.rs` (`quick3d_lit`).
@@ -95,6 +98,14 @@ impl FrameUniformsPayload {
             [0.0, 0.0, 0.5, 0.0],
             [0.0, 0.0, 0.5, 1.0],
         ];
+        let view_proj = Mat4::from_cols_array_2d(&camera_space_matrix)
+            * Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * view_mat;
+        let inv_view_proj = if view_proj.determinant().abs() > 1e-12 {
+            view_proj.inverse().to_cols_array_2d()
+        } else {
+            Mat4::IDENTITY.to_cols_array_2d()
+        };
         Self {
             projection: camera.projection_matrix,
             view: camera.modelview_matrix,
@@ -102,6 +113,9 @@ impl FrameUniformsPayload {
             light_pos: [light_pos.x, light_pos.y, light_pos.z, 1.0],
             camera_pos: cam_world,
             camera_space_matrix,
+            reflection_params: [1.0, 1.0, 0.0, 0.0],
+            viewport: [W as f32, H as f32, 1.0 / W as f32, 1.0 / H as f32],
+            inv_view_proj,
         }
     }
 }
@@ -302,7 +316,7 @@ impl OffscreenMetalHarness {
         winding: MTLWinding,
         cull_mode: MTLCullMode,
     ) -> Vec<u8> {
-        assert_eq!(std::mem::size_of::<FrameUniformsPayload>(), 288);
+        assert_eq!(std::mem::size_of::<FrameUniformsPayload>(), 384);
         let frame_ubo = self.upload_shared_bytes(bytemuck::bytes_of(uniforms));
 
         let mut prepared = Vec::with_capacity(draws.len());
