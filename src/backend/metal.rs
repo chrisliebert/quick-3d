@@ -598,6 +598,8 @@ pub struct MetalSurface {
     cached_bounds: BoundingSphere,
     /// Whether the procedural skybox is active.
     skybox_enabled: bool,
+    /// Runtime directional-shadow toggle.
+    shadows_enabled: bool,
     /// Runtime scene-reflection toggle (skybox environment + SSR).
     reflections_enabled: bool,
     /// Real Obj-C surface handle (None until the main-thread attach runs).
@@ -667,6 +669,7 @@ impl MetalSurface {
                 radius: 0.0,
             },
             skybox_enabled: false,
+            shadows_enabled: true,
             reflections_enabled: true,
             layer: None,
             device: None,
@@ -893,6 +896,20 @@ impl RendererBackend for MetalSurface {
 
     fn is_skybox_enabled(&self) -> bool {
         self.skybox_enabled
+    }
+
+    fn set_shadows_enabled(&mut self, enabled: bool) {
+        if self.shadows_enabled != enabled {
+            self.shadows_enabled = enabled;
+            self.pipeline.shadows_enabled = enabled;
+            if enabled {
+                self.pipeline.shadow_dirty = true;
+            }
+        }
+    }
+
+    fn is_shadows_enabled(&self) -> bool {
+        self.shadows_enabled
     }
 
     fn set_reflections_enabled(&mut self, enabled: bool) {
@@ -1140,6 +1157,7 @@ impl RendererBackend for MetalSurface {
                 0.0
             },
         ];
+        frame_uniforms.light_pos[3] = if self.shadows_enabled { 1.0 } else { 0.0 };
         frame_uniforms.viewport = [vw, vh, 1.0 / vw, 1.0 / vh];
         self.pipeline
             .set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
@@ -1311,7 +1329,8 @@ impl RendererBackend for MetalSurface {
             visible_triangles += slot.index_count / 3;
         }
         self.pipeline.skybox_enabled = self.skybox_enabled;
-        let shadow_will_render = self.pipeline.shadow_dirty && self.layer.is_some();
+        let shadow_will_render =
+            self.shadows_enabled && self.pipeline.shadow_dirty && self.layer.is_some();
         self.pipeline.prepare_overlay_vertices(camera, scene);
 
         // On-screen presentation (B-052): triple-buffered non-blocking encode +
@@ -1369,6 +1388,11 @@ mod tests {
         assert!(surface.is_pending_attach());
         assert!(surface.layer_ptr().is_null());
         assert!(surface.device_ptr().is_null());
+        assert!(surface.is_shadows_enabled());
+        surface.set_shadows_enabled(false);
+        assert!(!surface.is_shadows_enabled());
+        surface.set_shadows_enabled(true);
+        assert!(surface.is_shadows_enabled());
     }
 
     #[test]
@@ -2265,6 +2289,7 @@ pub struct MetalCommandPipeline {
     skybox_cubemap_dims: Option<(u32, u32)>,
     skybox_enabled: bool,
     skybox_has_cubemap: bool,
+    shadows_enabled: bool,
     reflections_enabled: bool,
     reflections_history_valid: bool,
     /// Active MSAA sample count selected for the Metal device (4, 2, or 1).
@@ -2434,6 +2459,7 @@ impl MetalCommandPipeline {
             skybox_cubemap_dims: None,
             skybox_enabled: false,
             skybox_has_cubemap: false,
+            shadows_enabled: true,
             reflections_enabled: true,
             reflections_history_valid: false,
             msaa_samples,
@@ -3793,7 +3819,7 @@ impl MetalCommandPipeline {
             RendererError::VulkanError("MTLCommandBuffer creation failed".to_string())
         })?;
 
-        if self.shadow_dirty {
+        if self.shadows_enabled && self.shadow_dirty {
             let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
             let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
             let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;

@@ -63,6 +63,8 @@ pub(crate) trait RendererBackend {
 
     fn set_skybox_enabled(&mut self, enabled: bool);
     fn is_skybox_enabled(&self) -> bool;
+    fn set_shadows_enabled(&mut self, enabled: bool);
+    fn is_shadows_enabled(&self) -> bool;
     fn set_reflections_enabled(&mut self, enabled: bool);
     fn is_reflections_enabled(&self) -> bool;
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError>;
@@ -136,6 +138,8 @@ mod tests {
     struct StubBackend {
         extent: (u32, u32),
         skybox: bool,
+        shadows: bool,
+        reflections: bool,
         bounds: BoundingSphere,
         instances: usize,
         overlays: usize,
@@ -169,9 +173,17 @@ mod tests {
         fn is_skybox_enabled(&self) -> bool {
             self.skybox
         }
-        fn set_reflections_enabled(&mut self, _enabled: bool) {}
+        fn set_shadows_enabled(&mut self, enabled: bool) {
+            self.shadows = enabled;
+        }
+        fn is_shadows_enabled(&self) -> bool {
+            self.shadows
+        }
+        fn set_reflections_enabled(&mut self, enabled: bool) {
+            self.reflections = enabled;
+        }
         fn is_reflections_enabled(&self) -> bool {
-            true
+            self.reflections
         }
         fn set_skybox_cubemap(&mut self, _size: u32, _packed: &[u8]) -> Result<(), RendererError> {
             Ok(())
@@ -261,6 +273,8 @@ mod tests {
         let mut backend: Box<dyn RendererBackend> = Box::new(StubBackend {
             extent: (800, 600),
             skybox: true,
+            shadows: true,
+            reflections: true,
             bounds: BoundingSphere {
                 center: glam::Vec3::ZERO,
                 radius: 1.0,
@@ -277,6 +291,14 @@ mod tests {
         assert!(!backend.is_skybox_enabled());
         backend.use_procedural_skybox();
         assert!(backend.is_skybox_enabled());
+        assert!(backend.is_shadows_enabled());
+        backend.set_shadows_enabled(false);
+        assert!(!backend.is_shadows_enabled());
+        backend.set_shadows_enabled(true);
+        assert!(backend.is_shadows_enabled());
+        assert!(backend.is_reflections_enabled());
+        backend.set_reflections_enabled(false);
+        assert!(!backend.is_reflections_enabled());
         backend.set_mesh_instances(0, &[Mat4::IDENTITY; 4]).unwrap();
         assert_eq!(backend.mesh_instance_count(0), 4);
     }

@@ -33,7 +33,7 @@ cargo run --example example test.bin.gz
 
 Key implementation details (all working today):
 
-* Triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), `D32_SFLOAT` shadow depth pass.
+* Triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), `D32_SFLOAT` shadow depth pass, toggled with `Renderer::set_shadows_enabled` (default enabled).
 * `FrameUniforms` UBO at `set 0, binding 2`; GLSL SPIR-V shaders under `shaders/`.
 * Procedural Rayleigh/Mie skybox plus cubemap skybox loading (`textures/skybox/`).
 * Scene reflections: skybox/environment sampling plus previous-frame SSR, toggled with `Renderer::set_reflections_enabled` (default enabled).

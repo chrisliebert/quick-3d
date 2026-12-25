@@ -252,7 +252,9 @@ fragment half4 quick3d_lit_fragment(
 
     float3 kD = (float3(1.0) - F) * (1.0 - metallic);
     float NdotL = max(dot(N, L), 0.0);
-    float shadow = shadowCalculation(in.lightSpacePos, N, L, shadowMap, shadowSampler);
+    float shadow = (uniforms.lightPos.w > 0.5)
+        ? shadowCalculation(in.lightSpacePos, N, L, shadowMap, shadowSampler)
+        : 0.0;
 
     float3 sunRadiance = float3(2.45, 2.38, 2.25);
     float3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;

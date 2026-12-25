@@ -284,7 +284,7 @@ void main() {
 
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     float NdotL = max(dot(N, L), 0.0);
-    float shadow = shadowCalculation(fragPosLightSpace, N, L);
+    float shadow = (ubo.lightPos.w > 0.5) ? shadowCalculation(fragPosLightSpace, N, L) : 0.0;
 
     // Direct sun radiance
     vec3 sunRadiance = vec3(2.45, 2.38, 2.25);

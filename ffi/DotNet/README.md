@@ -4,7 +4,7 @@ Modern P/Invoke bindings for the `quick-3d` C11 ABI (`quick3d.h` v0.2.0), target
 
 ## Layout
 
-- `Quick3D/` — class library using source-generated `[LibraryImport("quick3d")]` declarations covering all 73 `extern` functions and 149 `KeyCode` variants, `NativeLibrary.SetDllImportResolver`, and `IDisposable` wrappers (`Display`, `Camera`, `Renderer`, `Shader`, `EventBuffer`, `ConsoleReader`, `DbLoader`, `Quick3DUtil`).
+- `Quick3D/` — class library using source-generated `[LibraryImport("quick3d")]` declarations covering all 75 `extern` functions and 149 `KeyCode` variants, `NativeLibrary.SetDllImportResolver`, and `IDisposable` wrappers (`Display`, `Camera`, `Renderer`, `Shader`, `EventBuffer`, `ConsoleReader`, `DbLoader`, `Quick3DUtil`).
 - `Example/` — interactive viewer with `--smoke` and `--help` support.
 - `Quick3D.Tests/` — standalone offline test runner (`--headless` and full hidden-display GPU mode) including live `quick3d.h` ABI drift checks.
 

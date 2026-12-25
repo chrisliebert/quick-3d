@@ -111,6 +111,14 @@ name = "asset_formats_e2e"
 path = "tests/asset_formats_e2e.rs"
 required-features = ["asset-format-e2e"]
 
+# winit requires the process main thread on Windows, so this GPU check cannot
+# run under the default libtest harness.
+[[test]]
+name = "shadows_toggle"
+path = "tests/shadows_toggle.rs"
+harness = false
+required-features = ["native-gpu"]
+
 # WASM export example (B-044): builds with `cargo build --lib --target
 # wasm32-unknown-unknown --no-default-features` plus the wasm feature set.
 [[example]]

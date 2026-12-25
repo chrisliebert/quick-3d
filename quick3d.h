@@ -49,6 +49,8 @@ extern unsigned long long create_renderer_from_binary(const char* file, unsigned
 extern unsigned long long create_renderer_from_obj(const char* file, unsigned long long display);
 extern void renderer_set_skybox_enabled(unsigned long long renderer, bool enabled);
 extern bool renderer_is_skybox_enabled(unsigned long long renderer);
+extern void renderer_set_shadows_enabled(unsigned long long renderer, bool enabled);
+extern bool renderer_is_shadows_enabled(unsigned long long renderer);
 extern void renderer_set_reflections_enabled(unsigned long long renderer, bool enabled);
 extern bool renderer_is_reflections_enabled(unsigned long long renderer);
 extern int renderer_upload_texture(unsigned long long renderer, const char* name, const void* rgba, int width, int height, bool linear, int* out_generation);

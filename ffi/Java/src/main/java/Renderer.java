@@ -96,6 +96,14 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_skybox_enabled(requireOpen());
 	}
 
+	public void setShadowsEnabled(boolean enabled) {
+		quick3dwrapper.renderer_set_shadows_enabled(requireOpen(), enabled);
+	}
+
+	public boolean isShadowsEnabled() {
+		return quick3dwrapper.renderer_is_shadows_enabled(requireOpen());
+	}
+
 	public void setReflectionsEnabled(boolean enabled) {
 		quick3dwrapper.renderer_set_reflections_enabled(requireOpen(), enabled);
 	}

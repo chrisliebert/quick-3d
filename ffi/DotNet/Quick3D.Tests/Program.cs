@@ -75,7 +75,7 @@ internal static class Program
             Assert(m.Success, $"Could not parse function name from: {s}");
             externNames.Add(m.Groups[1].Value);
         }
-        Assert(externNames.Count == 73, $"Expected 73 externs in quick3d.h, found {externNames.Count}");
+        Assert(externNames.Count == 75, $"Expected 75 externs in quick3d.h, found {externNames.Count}");
 
         var nativeMethodsType = typeof(Display).Assembly.GetType("Quick3D.NativeMethods")
             ?? throw new InvalidOperationException("Quick3D.NativeMethods type not found");
