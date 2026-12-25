@@ -55,16 +55,17 @@ fn default_scene() -> quick3d::scene::Scene {
 
 fn camera_frustum(pos: Vec3, target: Vec3) -> Frustum {
     let camera = Camera::look_at(1280.0, 720.0, pos, target);
-    Frustum::from_modelview_and_projection_2d(
-        &camera.modelview_matrix,
-        &camera.projection_matrix,
-    )
+    Frustum::from_modelview_and_projection_2d(&camera.modelview_matrix, &camera.projection_matrix)
 }
 
 /// Build a scene graph with `count` unit-quad meshes arranged along the X axis,
 /// one root node per mesh, and a BVH built the same way the Metal frame path
 /// builds it (leaf size 16).
-fn grid_scene(count: usize, spacing: f32, x_offset: f32) -> (quick3d::scene::Scene, SceneGraph, CullBvh) {
+fn grid_scene(
+    count: usize,
+    spacing: f32,
+    x_offset: f32,
+) -> (quick3d::scene::Scene, SceneGraph, CullBvh) {
     let mut scene = default_scene();
     let mut graph = SceneGraph::new();
     for i in 0..count {
@@ -106,7 +107,10 @@ fn all_in_frustum_meshes_report_zero_culled() {
         ..RenderStats::default()
     };
     assert_eq!(stats.culled_objects, 0);
-    assert_eq!(stats.total_objects - stats.culled_objects, stats.visible_objects);
+    assert_eq!(
+        stats.total_objects - stats.culled_objects,
+        stats.visible_objects
+    );
 }
 
 #[test]
@@ -144,8 +148,14 @@ fn hierarchical_visibility_propagates_to_child_meshes_before_culling() {
     // exactly the hierarchical mask `set_node_visibility` snapshots per frame
     // before the Metal encoder collects visible draws.
     let mut scene = default_scene();
-    scene.meshes.push(quad_mesh("child_a", Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0))));
-    scene.meshes.push(quad_mesh("child_b", Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0))));
+    scene.meshes.push(quad_mesh(
+        "child_a",
+        Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+    ));
+    scene.meshes.push(quad_mesh(
+        "child_b",
+        Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+    ));
     let mut graph = SceneGraph::new();
     let mut root = quick3d::scenegraph::SceneGraphNode::new("root");
     root.local_translation = Vec3::new(5.0, 0.0, 0.0);
@@ -202,7 +212,10 @@ fn normal_matrix_cols_widening_matches_expected_transform() {
     let scaled = Mat4::from_scale(Vec3::splat(2.0));
     let cols = compute_normal_matrix_cols_public(scaled);
     let len = (cols[0][0] * cols[0][0] + cols[1][0] * cols[1][0] + cols[2][0] * cols[2][0]).sqrt();
-    assert!((len - 0.5).abs() < 1e-6, "expected 1/2 scale normal, got len {len}");
+    assert!(
+        (len - 0.5).abs() < 1e-6,
+        "expected 1/2 scale normal, got len {len}"
+    );
 
     // The B-052 Metal widening copies the [[f32;4];3] normal matrix into a
     // column-major 4x4 with row 3 / column 3 identity — verify the public

@@ -24,7 +24,9 @@ use objc2_metal::{
 };
 use quick3d::camera::Camera;
 use quick3d::common::{generate_pbr_vertices, Vertex8f32, VertexPbr};
-use quick3d::renderer::{compute_normal_matrix_cols_public, OverlayBatch, OverlayVertex, Renderer, TextureColorSpace};
+use quick3d::renderer::{
+    compute_normal_matrix_cols_public, OverlayBatch, OverlayVertex, Renderer, TextureColorSpace,
+};
 use quick3d::scene::Scene;
 use quick3d::scenegraph::SceneGraph;
 use quick3d::MetalSurface;
@@ -191,7 +193,9 @@ impl OffscreenMetalHarness {
         };
         shadow_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         shadow_desc.setStorageMode(MTLStorageMode::Private);
-        let shadow_tex = device.newTextureWithDescriptor(&shadow_desc).expect("shadow_tex");
+        let shadow_tex = device
+            .newTextureWithDescriptor(&shadow_desc)
+            .expect("shadow_tex");
 
         let sampler_desc = MTLSamplerDescriptor::new();
         sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -268,10 +272,7 @@ impl OffscreenMetalHarness {
         tex
     }
 
-    fn upload_shared_bytes(
-        &self,
-        bytes: &[u8],
-    ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+    fn upload_shared_bytes(&self, bytes: &[u8]) -> Retained<ProtocolObject<dyn MTLBuffer>> {
         let len = bytes.len().max(1);
         let buf = self
             .surface
@@ -345,7 +346,10 @@ impl OffscreenMetalHarness {
         let pso = pipe
             .build_lit_pipeline(MTLPixelFormat::BGRA8Unorm, 1)
             .expect("build_lit_pipeline");
-        let depth_state = pipe.depth_stencil_state().expect("depth_stencil_state").clone();
+        let depth_state = pipe
+            .depth_stencil_state()
+            .expect("depth_stencil_state")
+            .clone();
 
         let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
         let color_att = MTLRenderPassColorAttachmentDescriptor::new();
@@ -382,7 +386,9 @@ impl OffscreenMetalHarness {
             encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
             encoder.setFragmentSamplerState_atIndex(Some(&self.shadow_sampler), 1);
             encoder.setFragmentTexture_atIndex(Some(&self.shadow_tex), 1);
-            for (vbuf, ibuf, index_count, inst_buf, inst_count, block_buf, mat_buf, tex_opt) in &prepared {
+            for (vbuf, ibuf, index_count, inst_buf, inst_count, block_buf, mat_buf, tex_opt) in
+                &prepared
+            {
                 if *index_count == 0 {
                     continue;
                 }
@@ -409,7 +415,9 @@ impl OffscreenMetalHarness {
         }
 
         let byte_count = (self.width * self.height * 4) as usize;
-        let readback = pipe.create_shared_buffer(byte_count).expect("readback buffer");
+        let readback = pipe
+            .create_shared_buffer(byte_count)
+            .expect("readback buffer");
         unsafe {
             let blit = cmd.blitCommandEncoder().expect("blit encoder");
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -453,10 +461,26 @@ fn pixel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn quad_xy(min_x: f32, max_x: f32, min_y: f32, max_y: f32, z: f32) -> ([Vertex8f32; 4], [u32; 6]) {
     let n = [0.0, 0.0, 1.0];
     let verts = [
-        Vertex8f32 { position: [min_x, min_y, z], normal: n, texcoord: [0.0, 0.0] },
-        Vertex8f32 { position: [max_x, min_y, z], normal: n, texcoord: [1.0, 0.0] },
-        Vertex8f32 { position: [max_x, max_y, z], normal: n, texcoord: [1.0, 1.0] },
-        Vertex8f32 { position: [min_x, max_y, z], normal: n, texcoord: [0.0, 1.0] },
+        Vertex8f32 {
+            position: [min_x, min_y, z],
+            normal: n,
+            texcoord: [0.0, 0.0],
+        },
+        Vertex8f32 {
+            position: [max_x, min_y, z],
+            normal: n,
+            texcoord: [1.0, 0.0],
+        },
+        Vertex8f32 {
+            position: [max_x, max_y, z],
+            normal: n,
+            texcoord: [1.0, 1.0],
+        },
+        Vertex8f32 {
+            position: [min_x, max_y, z],
+            normal: n,
+            texcoord: [0.0, 1.0],
+        },
     ];
     (verts, [0, 1, 2, 0, 2, 3])
 }
@@ -491,19 +515,13 @@ fn depth_attachment_occludes_far_mesh_in_both_draw_orders() {
     // yield identical occlusion regardless of submission order.
     let near_first = harness.render_and_readback(
         &uniforms,
-        &[
-            DrawSpec { ..near_draw },
-            DrawSpec { ..far_draw },
-        ],
+        &[DrawSpec { ..near_draw }, DrawSpec { ..far_draw }],
         MTLWinding::CounterClockwise,
         MTLCullMode::None,
     );
     let far_first = harness.render_and_readback(
         &uniforms,
-        &[
-            DrawSpec { ..far_draw },
-            DrawSpec { ..near_draw },
-        ],
+        &[DrawSpec { ..far_draw }, DrawSpec { ..near_draw }],
         MTLWinding::CounterClockwise,
         MTLCullMode::None,
     );
@@ -597,17 +615,19 @@ fn texture_sampling_uv_flip_and_diffuse_fallback_match_vulkan() {
 
     // 2x2 RGBA8 texture: row 0 = [Red, Green], row 1 = [Blue, Yellow].
     let quadrant_rgba: Vec<u8> = [
-        255, 0, 0, 255,   0, 255, 0, 255,
-        0, 0, 255, 255,   255, 255, 0, 255,
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
     ]
     .to_vec();
 
     // Verify public MetalCommandPipeline texture roundtrip & slot validation.
     {
         let pipe = harness.surface.pipeline_mut();
-        let readback = pipe.roundtrip_rgba(2, 2, &quadrant_rgba).expect("roundtrip_rgba");
+        let readback = pipe
+            .roundtrip_rgba(2, 2, &quadrant_rgba)
+            .expect("roundtrip_rgba");
         assert_eq!(readback, quadrant_rgba);
-        pipe.upload_texture_slot(1, &quadrant_rgba, 2, 2).expect("upload_texture_slot");
+        pipe.upload_texture_slot(1, &quadrant_rgba, 2, 2)
+            .expect("upload_texture_slot");
         assert!(pipe.upload_texture_slot(2, &[0u8; 3], 2, 2).is_err());
         pipe.remove_texture_slot(1);
     }
@@ -634,10 +654,22 @@ fn texture_sampling_uv_flip_and_diffuse_fallback_match_vulkan() {
     let tr = pixel(&textured, W, 46, 17);
     let bl = pixel(&textured, W, 17, 46);
     let br = pixel(&textured, W, 46, 46);
-    assert!(tl[0] > 180 && tl[1] < 20 && tl[2] < 20, "top-left expected red, got {tl:?}");
-    assert!(tr[1] > 180 && tr[0] < 20 && tr[2] < 20, "top-right expected green, got {tr:?}");
-    assert!(bl[2] > 180 && bl[0] < 20 && bl[1] < 20, "bottom-left expected blue, got {bl:?}");
-    assert!(br[0] > 180 && br[1] > 180 && br[2] < 20, "bottom-right expected yellow, got {br:?}");
+    assert!(
+        tl[0] > 180 && tl[1] < 20 && tl[2] < 20,
+        "top-left expected red, got {tl:?}"
+    );
+    assert!(
+        tr[1] > 180 && tr[0] < 20 && tr[2] < 20,
+        "top-right expected green, got {tr:?}"
+    );
+    assert!(
+        bl[2] > 180 && bl[0] < 20 && bl[1] < 20,
+        "bottom-left expected blue, got {bl:?}"
+    );
+    assert!(
+        br[0] > 180 && br[1] > 180 && br[2] < 20,
+        "bottom-right expected yellow, got {br:?}"
+    );
 
     // 2) hasCustomTexture = 0.0: bound texture must be ignored in favor of draw.diffuse.rgb.
     let flat_cyan = harness.render_and_readback(
@@ -692,17 +724,43 @@ fn vertex_stride_32_and_non_indexed_mesh_upload_render_cleanly() {
     // Non-indexed diamond (2 triangles = 6 sequential Vertex8f32 entries).
     let n = [0.0, 0.0, 1.0];
     let verts = [
-        Vertex8f32 { position: [-0.8, 0.0, -4.0], normal: n, texcoord: [0.0, 0.5] },
-        Vertex8f32 { position: [ 0.8, 0.0, -4.0], normal: n, texcoord: [1.0, 0.5] },
-        Vertex8f32 { position: [ 0.0, 0.8, -4.0], normal: n, texcoord: [0.5, 1.0] },
-        Vertex8f32 { position: [-0.8, 0.0, -4.0], normal: n, texcoord: [0.0, 0.5] },
-        Vertex8f32 { position: [ 0.0,-0.8, -4.0], normal: n, texcoord: [0.5, 0.0] },
-        Vertex8f32 { position: [ 0.8, 0.0, -4.0], normal: n, texcoord: [1.0, 0.5] },
+        Vertex8f32 {
+            position: [-0.8, 0.0, -4.0],
+            normal: n,
+            texcoord: [0.0, 0.5],
+        },
+        Vertex8f32 {
+            position: [0.8, 0.0, -4.0],
+            normal: n,
+            texcoord: [1.0, 0.5],
+        },
+        Vertex8f32 {
+            position: [0.0, 0.8, -4.0],
+            normal: n,
+            texcoord: [0.5, 1.0],
+        },
+        Vertex8f32 {
+            position: [-0.8, 0.0, -4.0],
+            normal: n,
+            texcoord: [0.0, 0.5],
+        },
+        Vertex8f32 {
+            position: [0.0, -0.8, -4.0],
+            normal: n,
+            texcoord: [0.5, 0.0],
+        },
+        Vertex8f32 {
+            position: [0.8, 0.0, -4.0],
+            normal: n,
+            texcoord: [1.0, 0.5],
+        },
     ];
 
     {
         let pipe = harness.surface.pipeline_mut();
-        let tris = pipe.upsert_mesh(0, &verts, &[]).expect("non-indexed upsert");
+        let tris = pipe
+            .upsert_mesh(0, &verts, &[])
+            .expect("non-indexed upsert");
         assert_eq!(tris, 2);
         let slot = pipe.mesh_slot(0).expect("mesh_slot");
         assert_eq!(slot.vertex_bytes, 6 * std::mem::size_of::<VertexPbr>());
@@ -741,15 +799,39 @@ fn winding_and_cull_mode_match_vulkan_no_cull_with_ccw_front_face() {
     let n = [0.0, 0.0, 1.0];
     // Left triangle: CCW in camera view.
     let ccw_verts = [
-        Vertex8f32 { position: [-1.4, -0.5, -4.0], normal: n, texcoord: [0.0, 0.0] },
-        Vertex8f32 { position: [-0.3, -0.5, -4.0], normal: n, texcoord: [1.0, 0.0] },
-        Vertex8f32 { position: [-0.85, 0.6, -4.0], normal: n, texcoord: [0.5, 1.0] },
+        Vertex8f32 {
+            position: [-1.4, -0.5, -4.0],
+            normal: n,
+            texcoord: [0.0, 0.0],
+        },
+        Vertex8f32 {
+            position: [-0.3, -0.5, -4.0],
+            normal: n,
+            texcoord: [1.0, 0.0],
+        },
+        Vertex8f32 {
+            position: [-0.85, 0.6, -4.0],
+            normal: n,
+            texcoord: [0.5, 1.0],
+        },
     ];
     // Right triangle: CW (reversed) in camera view.
     let cw_verts = [
-        Vertex8f32 { position: [0.3, -0.5, -4.0], normal: n, texcoord: [0.0, 0.0] },
-        Vertex8f32 { position: [0.85, 0.6, -4.0], normal: n, texcoord: [0.5, 1.0] },
-        Vertex8f32 { position: [1.4, -0.5, -4.0], normal: n, texcoord: [1.0, 0.0] },
+        Vertex8f32 {
+            position: [0.3, -0.5, -4.0],
+            normal: n,
+            texcoord: [0.0, 0.0],
+        },
+        Vertex8f32 {
+            position: [0.85, 0.6, -4.0],
+            normal: n,
+            texcoord: [0.5, 1.0],
+        },
+        Vertex8f32 {
+            position: [1.4, -0.5, -4.0],
+            normal: n,
+            texcoord: [1.0, 0.0],
+        },
     ];
 
     let draws = [
@@ -852,9 +934,18 @@ fn instancing_and_surface_extent_resize_behave_consistently() {
     let left = pixel(&px, W, 16, 32);
     let center = pixel(&px, W, 32, 32);
     let right = pixel(&px, W, 48, 32);
-    assert!(left[2] > 150 && left[1] > 120, "left instance missing: {left:?}");
-    assert_eq!(center, CLEAR_BYTES, "origin gap between instances should stay clear");
-    assert!(right[2] > 150 && right[1] > 120, "right instance missing: {right:?}");
+    assert!(
+        left[2] > 150 && left[1] > 120,
+        "left instance missing: {left:?}"
+    );
+    assert_eq!(
+        center, CLEAR_BYTES,
+        "origin gap between instances should stay clear"
+    );
+    assert!(
+        right[2] > 150 && right[1] > 120,
+        "right instance missing: {right:?}"
+    );
 }
 
 #[test]
@@ -937,8 +1028,14 @@ fn pbr_shadow_overlay_pipelines_and_canvas_constructor_parity() {
     let neutral_normal = [128u8, 128, 255, 255];
     pipe.upload_texture_slot_with_color_space(10, &neutral_normal, 1, 1, TextureColorSpace::Linear)
         .expect("linear normal upload");
-    pipe.upload_texture_slot_with_color_space(11, &[255u8, 128, 64, 255], 1, 1, TextureColorSpace::Srgb)
-        .expect("srgb albedo upload");
+    pipe.upload_texture_slot_with_color_space(
+        11,
+        &[255u8, 128, 64, 255],
+        1,
+        1,
+        TextureColorSpace::Srgb,
+    )
+    .expect("srgb albedo upload");
 
     // Verify OverlayBatch wires cleanly onto MetalSurface.
     let mut batch = OverlayBatch::new();

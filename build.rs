@@ -12,9 +12,7 @@ fn generate_quick3d_header() {
 
     // Extract KeyCode verbatim from the full pass because key_pressed/key_released
     // intentionally accept libc::c_int in Rust to avoid UB on invalid enum values.
-    let full_opts = genbind::HeaderOptions::new()
-        .raw(true)
-        .features(["sqlite"]);
+    let full_opts = genbind::HeaderOptions::new().raw(true).features(["sqlite"]);
     let (full_decls, deps) =
         genbind::try_get_c_declarations_with_options_and_deps(&lib_rs, &full_opts)
             .expect("genbind failed to parse src/lib.rs (full pass)");

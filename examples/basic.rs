@@ -124,7 +124,10 @@ fn main() {
 
     'running: loop {
         let now = Instant::now();
-        let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.0001, 0.05);
+        let dt = now
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .clamp(0.0001, 0.05);
         last_frame = now;
 
         for event in display.poll_events() {

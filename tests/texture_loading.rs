@@ -176,25 +176,23 @@ fn encode_tga(width: u16, height: u16, bpp: u8, rgba_top_down: &[[u8; 4]]) -> Ve
 #[test]
 fn png_rgb_and_rgba_preserve_channels_and_alpha() {
     let rgb_pixels = [
-        255, 0, 0,   // red
-        0, 255, 0,   // green
-        0, 0, 255,   // blue
+        255, 0, 0, // red
+        0, 255, 0, // green
+        0, 0, 255, // blue
         128, 64, 32, // brown
     ];
     let rgb_png = encode_png(2, 2, 2, &rgb_pixels);
     let rgb_img = decode_image_bytes("albedo_rgb.png", &rgb_png).expect("decode RGB PNG");
     assert_eq!(rgb_img.color().has_alpha(), false);
-    assert_eq!(rgb_img.to_rgba8().as_raw(), &[
-        255, 0, 0, 255,
-        0, 255, 0, 255,
-        0, 0, 255, 255,
-        128, 64, 32, 255,
-    ]);
+    assert_eq!(
+        rgb_img.to_rgba8().as_raw(),
+        &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 128, 64, 32, 255,]
+    );
 
     let rgba_pixels = [
-        255, 0, 0, 0,     // fully transparent
-        0, 255, 0, 64,    // semi-transparent
-        0, 0, 255, 192,   // mostly opaque
+        255, 0, 0, 0, // fully transparent
+        0, 255, 0, 64, // semi-transparent
+        0, 0, 255, 192, // mostly opaque
         128, 64, 32, 255, // fully opaque
     ];
     let rgba_png = encode_png(2, 2, 6, &rgba_pixels);
@@ -218,21 +216,17 @@ fn bmp_24_and_32_bit_decode_correctly() {
 
     let bmp24 = encode_bmp(2, 2, 24, &pixels);
     let decoded24 = decode_image_bytes("tile_rgb.bmp", &bmp24).expect("decode 24-bit BMP");
-    assert_eq!(decoded24.to_rgba8().as_raw(), &[
-        200, 50, 10, 255,
-        10, 200, 50, 255,
-        50, 10, 200, 255,
-        255, 255, 255, 255,
-    ]);
+    assert_eq!(
+        decoded24.to_rgba8().as_raw(),
+        &[200, 50, 10, 255, 10, 200, 50, 255, 50, 10, 200, 255, 255, 255, 255, 255,]
+    );
 
     let bmp32 = encode_bmp(2, 2, 32, &pixels);
     let decoded32 = decode_image_bytes("tile_rgba.BMP", &bmp32).expect("decode 32-bit BMP");
-    assert_eq!(decoded32.to_rgba8().as_raw(), &[
-        200, 50, 10, 0,
-        10, 200, 50, 127,
-        50, 10, 200, 200,
-        255, 255, 255, 255,
-    ]);
+    assert_eq!(
+        decoded32.to_rgba8().as_raw(),
+        &[200, 50, 10, 0, 10, 200, 50, 127, 50, 10, 200, 200, 255, 255, 255, 255,]
+    );
 }
 
 #[test]
@@ -246,21 +240,17 @@ fn tga_24_and_32_bit_decode_via_extension() {
 
     let tga24 = encode_tga(2, 2, 24, &pixels);
     let decoded24 = decode_image_bytes("decal_rgb.tga", &tga24).expect("decode 24-bit TGA");
-    assert_eq!(decoded24.to_rgba8().as_raw(), &[
-        255, 16, 32, 255,
-        16, 255, 64, 255,
-        32, 64, 255, 255,
-        0, 0, 0, 255,
-    ]);
+    assert_eq!(
+        decoded24.to_rgba8().as_raw(),
+        &[255, 16, 32, 255, 16, 255, 64, 255, 32, 64, 255, 255, 0, 0, 0, 255,]
+    );
 
     let tga32 = encode_tga(2, 2, 32, &pixels);
     let decoded32 = decode_image_bytes("decal_rgba.TGA", &tga32).expect("decode 32-bit TGA");
-    assert_eq!(decoded32.to_rgba8().as_raw(), &[
-        255, 16, 32, 0,
-        16, 255, 64, 128,
-        32, 64, 255, 240,
-        0, 0, 0, 255,
-    ]);
+    assert_eq!(
+        decoded32.to_rgba8().as_raw(),
+        &[255, 16, 32, 0, 16, 255, 64, 128, 32, 64, 255, 240, 0, 0, 0, 255,]
+    );
 }
 
 #[test]

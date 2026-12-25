@@ -181,7 +181,8 @@ mod tests {
     fn handles_are_thread_local() {
         const CAMERA: u8 = 2;
         let handle = insert(CAMERA, String::from("owner-thread"));
-        let other_thread = std::thread::spawn(move || with::<String, _>(handle, CAMERA, String::len));
+        let other_thread =
+            std::thread::spawn(move || with::<String, _>(handle, CAMERA, String::len));
         assert_eq!(other_thread.join().unwrap(), None);
         remove::<String>(handle, CAMERA);
     }

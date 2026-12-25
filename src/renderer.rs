@@ -24,6 +24,7 @@ use crate::common::{
 use crate::dbloader::DBLoader;
 use crate::dbloader::{decode_image_blob, decode_image_bytes};
 use crate::display::{Display, DisplayRendererGuard};
+use crate::heightfield::Heightfield;
 use crate::scene::Scene;
 use crate::scenegraph::{pick_scene_ray, CullBvh, CullScratch, Ray, RayHit, SceneGraph};
 use crate::shader::{Shader, ShaderError};
@@ -4346,6 +4347,17 @@ impl Renderer {
     ) -> Result<(), RendererError> {
         self.update_mesh(id, mesh, None, [0.8, 0.8, 0.8])?;
         self.set_mesh_material(id, material_id)
+    }
+
+    /// Replace a live mesh with the current generated geometry of a Heightfield.
+    pub fn update_heightfield_mesh(
+        &mut self,
+        id: MeshId,
+        heightfield: &Heightfield,
+        texture_id: Option<TextureId>,
+        material_diffuse: [f32; 3],
+    ) -> Result<(), RendererError> {
+        self.update_mesh(id, heightfield.mesh(), texture_id, material_diffuse)
     }
 
     fn resolve_texture_slot(

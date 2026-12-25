@@ -12,11 +12,16 @@
 
 use std::cell::RefCell;
 
-use glam::{Mat4, Quat, Vec3};
 use frustum_query::frustum::Frustum;
+use glam::{Mat4, Quat, Vec3};
 use quick3d::camera::Camera;
-use quick3d::common::{calculate_bounding_sphere, transform_bounding_sphere, BoundingSphere, Material, Mesh, Vertex8f32};
-use quick3d::renderer::{fit_directional_shadow_matrix, OverlayBatch, RenderStats, skybox_cube_geometry};
+use quick3d::common::{
+    calculate_bounding_sphere, transform_bounding_sphere, BoundingSphere, Material, Mesh,
+    Vertex8f32,
+};
+use quick3d::renderer::{
+    fit_directional_shadow_matrix, skybox_cube_geometry, OverlayBatch, RenderStats,
+};
 use quick3d::scenegraph::{
     pick_scene_ray, ray_sphere_intersect, ray_triangle_intersect, CullBvh, Ray, SceneGraph,
 };
@@ -54,10 +59,7 @@ fn default_scene() -> quick3d::scene::Scene {
 // the renderer extracts its culling frustum (modelview x projection).
 fn camera_frustum(pos: Vec3, target: Vec3) -> Frustum {
     let camera = Camera::look_at(1280.0, 720.0, pos, target);
-    Frustum::from_modelview_and_projection_2d(
-        &camera.modelview_matrix,
-        &camera.projection_matrix,
-    )
+    Frustum::from_modelview_and_projection_2d(&camera.modelview_matrix, &camera.projection_matrix)
 }
 
 // ---------------------------------------------------------------------------
@@ -108,7 +110,12 @@ fn world_transform_composition_and_propagation() {
 
     // Scale propagates multiplicatively through the dirty-cascade:
     // root scale 2 * child scale 0.5 = 1.
-    graph.set_local_trs(root, Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY, Vec3::splat(2.0));
+    graph.set_local_trs(
+        root,
+        Vec3::new(1.0, 2.0, 3.0),
+        Quat::IDENTITY,
+        Vec3::splat(2.0),
+    );
     graph.set_local_trs(
         child,
         Vec3::new(1.0, 0.0, 0.0),
@@ -180,7 +187,10 @@ fn sync_mesh_matrix_updates_world_sphere_incrementally() {
         .unwrap();
     assert!((scaled.radius - 2.0 * std::f32::consts::SQRT_2).abs() < EPS);
     let rotated = graph
-        .sync_mesh_matrix(0, Mat4::from_rotation_y(0.75) * Mat4::from_scale(Vec3::splat(2.0)))
+        .sync_mesh_matrix(
+            0,
+            Mat4::from_rotation_y(0.75) * Mat4::from_scale(Vec3::splat(2.0)),
+        )
         .unwrap();
     assert!((rotated.radius - scaled.radius).abs() < EPS);
 
@@ -210,9 +220,7 @@ fn remove_mesh_node_leaves_inert_node_and_updates_lookups() {
 
 #[test]
 fn bounding_sphere_helpers_match_expected_geometry() {
-    let sphere = calculate_bounding_sphere(
-        &quad_mesh("q", Mat4::IDENTITY).vertices,
-    );
+    let sphere = calculate_bounding_sphere(&quad_mesh("q", Mat4::IDENTITY).vertices);
     assert!(sphere.center.length() < EPS, "unit quad is origin-centered");
     // Farthest vertex distance from origin is sqrt(3) for a 2x2 quad (diagonal).
     assert!(sphere.radius >= 1.0 && sphere.radius <= std::f32::consts::SQRT_2 + EPS);
@@ -226,11 +234,8 @@ fn bounding_sphere_helpers_match_expected_geometry() {
     assert!((world.radius - 2.0 * sphere.radius).abs() < EPS);
 
     // A degenerate (zero-scale) transform collapses the radius but must stay finite.
-    let collapsed = transform_bounding_sphere(
-        Mat4::from_scale(Vec3::ZERO),
-        Vec3::new(1.0, 1.0, 1.0),
-        5.0,
-    );
+    let collapsed =
+        transform_bounding_sphere(Mat4::from_scale(Vec3::ZERO), Vec3::new(1.0, 1.0, 1.0), 5.0);
     assert!(collapsed.center.length_squared().is_finite());
     assert!(collapsed.radius.is_finite() && collapsed.radius >= 0.0);
 }
@@ -276,12 +281,7 @@ fn bvh_frustum_culling_matches_brute_force() {
         .filter_map(|(id, node)| node.mesh_index.map(|mi| (mi, id)))
         .filter(|&(_, id)| {
             let s = graph.world_bounding_sphere(id);
-            frustum.sphere_intersecting(
-                &s.center.x,
-                &s.center.y,
-                &s.center.z,
-                &s.radius,
-            )
+            frustum.sphere_intersecting(&s.center.x, &s.center.y, &s.center.z, &s.radius)
         })
         .map(|(mi, _)| mi)
         .collect();
@@ -317,13 +317,22 @@ fn bvh_incremental_refit_culls_moved_meshes() {
     // visible set without rebuilding the BVH.
     let mut bvh_mut = bvh;
     assert!(bvh_mut.update_mesh_bounds(0, moved));
-    assert!(!bvh_mut.is_dirty(), "successful incremental update clears dirty");
+    assert!(
+        !bvh_mut.is_dirty(),
+        "successful incremental update clears dirty"
+    );
     let visible = bvh_mut.collect_visible(&graph, &frustum);
     assert_eq!(visible.len(), 3, "moved mesh must be culled after refit");
     assert!(!visible.contains(&0));
 
     // Updating an unknown mesh index flags the BVH dirty instead of panicking.
-    assert!(!bvh_mut.update_mesh_bounds(99, BoundingSphere { center: Vec3::ZERO, radius: 1.0 }));
+    assert!(!bvh_mut.update_mesh_bounds(
+        99,
+        BoundingSphere {
+            center: Vec3::ZERO,
+            radius: 1.0
+        }
+    ));
     assert!(bvh_mut.is_dirty());
 }
 
@@ -365,13 +374,8 @@ fn ray_triangle_and_sphere_intersect_agree_with_geometry() {
     .is_none());
 
     // Ray from (0,0,5) toward -Z hits a unit sphere at the origin at t = 4.
-    let t_sphere = ray_sphere_intersect(
-        Vec3::new(0.0, 0.0, 5.0),
-        Vec3::NEG_Z,
-        Vec3::ZERO,
-        1.0,
-    )
-    .expect("sphere hit");
+    let t_sphere = ray_sphere_intersect(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0)
+        .expect("sphere hit");
     assert!((t_sphere - 4.0).abs() < EPS);
     // An origin outside the sphere firing away from it misses entirely.
     assert!(ray_sphere_intersect(Vec3::new(5.0, 0.0, 0.0), Vec3::X, Vec3::ZERO, 1.0).is_none());
@@ -383,7 +387,10 @@ fn pick_scene_ray_hits_nearest_mesh_and_transforms_normals() {
     // Two quads stacked along -Z facing the camera. The local quad lies in the
     // XZ plane, so rotate 90deg about X to stand it up in the XY plane; the
     // camera looks down -Z and must hit the near one first.
-    let face_camera = |z: f32| Mat4::from_translation(Vec3::new(0.0, 0.0, z)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let face_camera = |z: f32| {
+        Mat4::from_translation(Vec3::new(0.0, 0.0, z))
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+    };
     scene.meshes = vec![
         quad_mesh("near", face_camera(-2.0)),
         quad_mesh("far", face_camera(-5.0)),
@@ -479,7 +486,10 @@ fn render_stats_is_publicly_constructible_and_default() {
         shadow_pass_rendered: true,
         msaa_samples: 4,
     };
-    assert_eq!(stats.total_objects - stats.culled_objects, stats.visible_objects);
+    assert_eq!(
+        stats.total_objects - stats.culled_objects,
+        stats.visible_objects
+    );
     stats.visible_objects = 0;
     assert_eq!(stats.visible_objects, 0);
 }
@@ -530,12 +540,9 @@ fn skybox_geometry_is_unit_cube_with_consistent_indices() {
     assert_eq!(vertices.len(), 8);
     assert_eq!(indices.len(), 36);
     // Every vertex of the unit cube sits at +/-1 on each axis.
-    assert!(vertices
-        .iter()
-        .all(|v| v.iter().all(|c| c.abs() == 1.0)));
+    assert!(vertices.iter().all(|v| v.iter().all(|c| c.abs() == 1.0)));
     // All indices reference valid vertices.
     assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
     // Every axis-aligned face uses the two extremes of one axis: 6 faces * 6 verts.
     assert_eq!(indices.len() / 6, 6);
 }
-
