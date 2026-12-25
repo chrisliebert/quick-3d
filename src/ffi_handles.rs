@@ -183,6 +183,7 @@ mod tests {
         let handle = insert(CAMERA, String::from("owner-thread"));
         let other_thread =
             std::thread::spawn(move || with::<String, _>(handle, CAMERA, String::len));
+        let other_thread = std::thread::spawn(move || with::<String, _>(handle, CAMERA, String::len));
         assert_eq!(other_thread.join().unwrap(), None);
         remove::<String>(handle, CAMERA);
     }
