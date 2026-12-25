@@ -6,7 +6,7 @@
 | Dates | unscheduled |
 | Capacity | 1 concurrent lanes |
 | Status | active |
-| Updated | 2026-12-24T00:18Z |
+| Updated | 2026-12-25T05:02Z |
 
 ## Progress
 
@@ -26,7 +26,7 @@
 
 ## Concurrent Wave Plan
 
-- **Capacity:** 1 max lanes (1 active reservation(s), 0 dispatchable lane(s))
+- **Capacity:** 1 max lanes (0 active reservation(s), 0 dispatchable lane(s))
 
 ## Notes
 
