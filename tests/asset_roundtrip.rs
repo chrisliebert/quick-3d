@@ -35,6 +35,11 @@
 //! Feature gates: the STL, PLY and 3MF hops need `format-stl`, `format-ply`
 //! and `format-3mf` respectively; with none of them enabled only the native
 //! binary test runs.
+//!
+//! The `downloaded_*` tests need fixtures from `models/formats` (ignored by
+//! git; fetched by `python scripts/test_format_assets.py`). When a fixture is
+//! absent they print a skip line and pass, so plain `cargo test` stays green
+//! in CI; the `asset-format-e2e` job exercises the fixture-backed path.
 
 #[cfg(any(feature = "format-stl", feature = "format-ply", feature = "format-3mf"))]
 use glam::Mat4;
@@ -129,14 +134,12 @@ fn assert_geometry_matches(expected: &Scene, actual: &Scene) {
     );
 }
 
-fn fixture(name: &str) -> PathBuf {
+/// Return the path to a downloaded fixture, or `None` when the fixture has
+/// not been fetched (`python scripts/test_format_assets.py` downloads them;
+/// CI only fetches fixtures for the dedicated e2e job).
+fn optional_fixture(name: &str) -> Option<PathBuf> {
     let path = Path::new("models").join("formats").join(name);
-    assert!(
-        path.is_file(),
-        "missing downloaded fixture {} (run python scripts/test_format_assets.py)",
-        path.display()
-    );
-    path
+    path.is_file().then_some(path)
 }
 
 #[cfg(any(feature = "format-stl", feature = "format-ply", feature = "format-3mf"))]
@@ -381,7 +384,12 @@ fn three_mf_roundtrip_preserves_mesh_count_and_names() {
 #[cfg(any(feature = "format-stl", feature = "format-ply", feature = "format-3mf"))]
 #[test]
 fn downloaded_obj_survives_every_export_import_hop() {
-    let source = quick3d::objloader::load_obj_scene(fixture("cube.obj")).expect("OBJ should load");
+    let Some(source) = optional_fixture("cube.obj")
+        .map(|path| quick3d::objloader::load_obj_scene(&path).expect("OBJ should load"))
+    else {
+        eprintln!("skipping: models/formats fixtures not downloaded");
+        return;
+    };
     for format in all_formats() {
         let roundtripped = hop(&source, format);
         assert_geometry_matches(&source, &roundtripped);
@@ -393,7 +401,12 @@ fn downloaded_obj_survives_every_export_import_hop() {
 #[cfg(feature = "format-stl")]
 #[test]
 fn downloaded_stl_survives_every_export_import_hop() {
-    let source = quick3d::formats::load_stl_file(fixture("pr2_head_pan.stl")).expect("STL load");
+    let Some(source) = optional_fixture("pr2_head_pan.stl")
+        .map(|path| quick3d::formats::load_stl_file(&path).expect("STL load"))
+    else {
+        eprintln!("skipping: models/formats fixtures not downloaded");
+        return;
+    };
     for format in all_formats() {
         let roundtripped = hop(&source, format);
         assert_geometry_matches(&source, &roundtripped);
@@ -403,7 +416,12 @@ fn downloaded_stl_survives_every_export_import_hop() {
 #[cfg(all(feature = "format-stl", feature = "format-3mf"))]
 #[test]
 fn downloaded_3mf_survives_every_export_import_hop() {
-    let source = quick3d::formats::load_3mf_file(fixture("cube_gears.3mf")).expect("3MF load");
+    let Some(source) = optional_fixture("cube_gears.3mf")
+        .map(|path| quick3d::formats::load_3mf_file(&path).expect("3MF load"))
+    else {
+        eprintln!("skipping: models/formats fixtures not downloaded");
+        return;
+    };
     for format in all_formats() {
         let roundtripped = hop(&source, format);
         assert_geometry_matches(&source, &roundtripped);
@@ -414,7 +432,15 @@ fn downloaded_3mf_survives_every_export_import_hop() {
 
 #[test]
 fn native_binary_formats_preserve_what_their_wire_format_allows() {
-    let source = quick3d::objloader::load_obj_scene(fixture("cube.obj")).expect("OBJ should load");
+    // Skip quietly when the downloaded fixtures are absent (plain `cargo
+    // test` in CI does not fetch them); the dedicated e2e job covers the
+    // fixture-backed path.
+    let Some(source) = optional_fixture("cube.obj")
+        .map(|path| quick3d::objloader::load_obj_scene(&path).expect("OBJ should load"))
+    else {
+        eprintln!("skipping: models/formats fixtures not downloaded");
+        return;
+    };
 
     // Legacy big-endian `.bin`/`.bin.gz`: stores vertices but not indices, so
     // only the vertex stream is guaranteed to survive.
