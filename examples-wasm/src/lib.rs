@@ -41,7 +41,10 @@ pub fn describe_scene() -> String {
     // crate is constructed here so the export pulls in quick-3d code.
     let _camera = quick3d::camera::Camera::new(640.0, 480.0);
     let v = glam::vec3(1.0, 2.0, 3.0);
-    format!("quick-3d wasm example: glam vector length = {:.3}", v.length())
+    format!(
+        "quick-3d wasm example: glam vector length = {:.3}",
+        v.length()
+    )
 }
 
 /// Attach to a `<canvas id="...">` element and draw a triangle with WebGL2.
@@ -76,7 +79,11 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     vertex_array.copy_from(&vertex_bytes);
     let array_buffer: js_sys::ArrayBuffer = vertex_array.buffer().unchecked_into();
     let view = web_sys::WebGl2RenderingContext::ARRAY_BUFFER;
-    gl.buffer_data_with_array_buffer_view(view, &array_buffer, web_sys::WebGl2RenderingContext::STATIC_DRAW);
+    gl.buffer_data_with_array_buffer_view(
+        view,
+        &array_buffer,
+        web_sys::WebGl2RenderingContext::STATIC_DRAW,
+    );
 
     let position_attr = gl.get_attrib_location(&program, "a_position");
     gl.enable_vertex_attrib_array(position_attr as u32);
@@ -102,13 +109,17 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
 }
 
 fn build_program(gl: &web_sys::WebGl2RenderingContext) -> Result<web_sys::WebGlProgram, JsValue> {
-    let compile = |gl: &web_sys::WebGl2RenderingContext, kind, src: &str| -> Result<web_sys::WebGlShader, JsValue> {
+    let compile = |gl: &web_sys::WebGl2RenderingContext,
+                   kind,
+                   src: &str|
+     -> Result<web_sys::WebGlShader, JsValue> {
         let shader = gl
             .create_shader(kind)
             .ok_or_else(|| JsValue::from_str("create_shader failed"))?;
         gl.shader_source(&shader, src);
         gl.compile_shader(&shader);
-        if gl.get_shader_parameter(&shader, web_sys::WebGl2RenderingContext::COMPILE_STATUS)
+        if gl
+            .get_shader_parameter(&shader, web_sys::WebGl2RenderingContext::COMPILE_STATUS)
             .as_bool()
             == Some(true)
         {
@@ -120,14 +131,19 @@ fn build_program(gl: &web_sys::WebGl2RenderingContext) -> Result<web_sys::WebGlP
         }
     };
     let vert = compile(gl, web_sys::WebGl2RenderingContext::VERTEX_SHADER, VERT_SRC)?;
-    let frag = compile(gl, web_sys::WebGl2RenderingContext::FRAGMENT_SHADER, FRAG_SRC)?;
+    let frag = compile(
+        gl,
+        web_sys::WebGl2RenderingContext::FRAGMENT_SHADER,
+        FRAG_SRC,
+    )?;
     let program = gl
         .create_program()
         .ok_or_else(|| JsValue::from_str("create_program failed"))?;
     gl.attach_shader(&program, &vert);
     gl.attach_shader(&program, &frag);
     gl.link_program(&program);
-    if gl.get_program_parameter(&program, web_sys::WebGl2RenderingContext::LINK_STATUS)
+    if gl
+        .get_program_parameter(&program, web_sys::WebGl2RenderingContext::LINK_STATUS)
         .as_bool()
         == Some(true)
     {

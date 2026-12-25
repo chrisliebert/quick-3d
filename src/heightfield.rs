@@ -45,6 +45,12 @@ pub struct HeightfieldRayHit {
     pub row: usize,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HeightfieldBrushFalloff {
+    Linear,
+    Smooth,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Heightfield {
     columns: usize,
@@ -157,6 +163,70 @@ impl Heightfield {
         }
         self.samples[row * self.columns + column] = height;
         true
+    }
+
+    /// Apply a circular brush to samples around a world-space X/Z position.
+    /// The default smooth falloff is `1 - smoothstep(0, 1, distance / radius)`.
+    pub fn deform_brush(&mut self, center: [f32; 2], radius: f32, delta: f32) -> usize {
+        self.deform_brush_with_falloff(center, radius, delta, HeightfieldBrushFalloff::Smooth)
+    }
+
+    pub fn apply_brush(&mut self, center: [f32; 2], radius: f32, delta: f32) -> usize {
+        self.deform_brush(center, radius, delta)
+    }
+
+    pub fn deform_brush_with_falloff(
+        &mut self,
+        center: [f32; 2],
+        radius: f32,
+        delta: f32,
+        falloff: HeightfieldBrushFalloff,
+    ) -> usize {
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !delta.is_finite()
+        {
+            return 0;
+        }
+
+        let center_x = center[0];
+        let center_z = center[1];
+        let mut affected = 0usize;
+
+        for row in 0..self.rows {
+            let z = self.origin.z + row as f32 * self.z_spacing;
+            for column in 0..self.columns {
+                let x = self.origin.x + column as f32 * self.x_spacing;
+                let dx = x - center_x;
+                let dz = z - center_z;
+                let distance = (dx * dx + dz * dz).sqrt();
+                if distance > radius {
+                    continue;
+                }
+
+                let normalized = if radius > f32::EPSILON {
+                    (distance / radius).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let weight = match falloff {
+                    HeightfieldBrushFalloff::Linear => 1.0 - normalized,
+                    HeightfieldBrushFalloff::Smooth => {
+                        let t = 1.0 - normalized;
+                        t * t * (3.0 - 2.0 * t)
+                    }
+                };
+                let index = row * self.columns + column;
+                let new_height = self.samples[index] + delta * weight;
+                if new_height.is_finite() {
+                    self.samples[index] = new_height;
+                    affected += 1;
+                }
+            }
+        }
+        affected
     }
 
     #[inline]
@@ -502,5 +572,48 @@ mod tests {
         assert_eq!(hit.position, Vec3::new(0.5, 0.0, 0.5));
         assert_eq!(hit.normal, Vec3::Y);
         assert_eq!((hit.row, hit.column), (0, 0));
+    }
+
+    #[test]
+    fn smooth_brush_updates_samples_mesh_and_bounds() {
+        let mut heightfield = plane(vec![0.0; 9]);
+        let affected = heightfield.deform_brush([1.0, 1.0], 1.0, 2.0);
+
+        assert_eq!(affected, 5);
+        assert_eq!(heightfield.sample(1, 1), Some(2.0));
+        assert_eq!(heightfield.sample(0, 1), Some(0.0));
+        assert_eq!(heightfield.sample(0, 0), Some(0.0));
+
+        let (min, max) = heightfield.bounds();
+        assert_eq!(min, Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(max, Vec3::new(2.0, 2.0, 2.0));
+
+        let mesh = heightfield.mesh();
+        assert_eq!(mesh.vertices.len(), 9);
+        assert_eq!(mesh.indices.len(), 24);
+        assert_eq!(mesh.vertices[4].position[1], 2.0);
+        assert!(mesh.vertices[1].normal[1] > 0.0);
+    }
+
+    #[test]
+    fn linear_brush_has_zero_outside_radius_and_accepts_negative_delta() {
+        let mut heightfield = plane(vec![1.0; 9]);
+        let affected = heightfield.deform_brush_with_falloff(
+            [0.0, 0.0],
+            1.0,
+            -0.5,
+            HeightfieldBrushFalloff::Linear,
+        );
+
+        assert_eq!(affected, 3);
+        assert_eq!(heightfield.sample(0, 0), Some(0.5));
+        assert_eq!(heightfield.sample(0, 1), Some(1.0));
+        assert_eq!(heightfield.sample(1, 0), Some(1.0));
+        assert_eq!(heightfield.sample(1, 1), Some(1.0));
+        assert_eq!(heightfield.sample(0, 2), Some(1.0));
+
+        let (min, max) = heightfield.bounds();
+        assert_eq!(min, Vec3::new(0.0, 0.5, 0.0));
+        assert_eq!(max, Vec3::new(2.0, 1.0, 2.0));
     }
 }
