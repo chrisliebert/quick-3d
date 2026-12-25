@@ -121,7 +121,7 @@ pub fn ray_triangle_intersect(
 }
 
 #[inline]
-fn decompose_trs_safe(m: Mat4) -> (Vec3, Quat, Vec3) {
+pub(crate) fn decompose_trs_safe(m: Mat4) -> (Vec3, Quat, Vec3) {
     let sx = m.x_axis.truncate().length();
     let sy = m.y_axis.truncate().length();
     let sz = m.z_axis.truncate().length();

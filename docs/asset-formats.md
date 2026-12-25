@@ -16,7 +16,7 @@ unless their feature is enabled. The implementation is in
 | Format | Extensions | Cargo feature | Public API | Current support |
 | :--- | :--- | :--- | :--- | :--- |
 | Wavefront | `.obj`, `.mtl` | Built in (`tobj`) | `objloader::load_obj_scene`; cached `scene::Scene::from_obj_file` | Scene load: triangulated, single-index geometry; positions, normals, UVs, diffuse values, partial PBR MTL values/maps, and resolved texture blobs. Missing normals are generated. No vertex colors, animation, or object hierarchy. |
-| glTF 2.0 | `.gltf`, `.glb` | `format-gltf` | `formats::inspect_gltf_file`, `inspect_gltf_slice` | Inspection only: reports scene, node, mesh, material, image, and buffer counts. No buffer/image resource import or Quick3D `Scene` conversion. |
+| glTF 2.0 | `.gltf`, `.glb` | `format-gltf` | `formats::inspect_gltf_file`, `inspect_gltf_slice`; `load_gltf_file`, `load_gltf_slice` (return `GltfModel`) | Inspection: reports scene, node, mesh, material, image, and buffer counts. Scene load: default scene's node tree with local transforms, triangle primitives, and PBR factors. Embedded buffer data only; animation clips are imported as keyframes that `GltfAnimationPlayer` can play back; no textures or skins. See [glTF import](#gltf-import). |
 | FBX | Binary `.fbx` | `format-fbx` | `formats::inspect_fbx_file`, `inspect_fbx_slice` | Binary FBX 7.4 event parsing and node/version counts only. Other parser variants, ASCII FBX, scene conversion, animation, and material extraction are unsupported. |
 | COLLADA | `.dae` | `format-dae` | `formats::inspect_dae_file`, `inspect_dae_str` | XML document parsing and geometry/material/visual-scene counts only. No external resource resolution or Quick3D `Scene` conversion. |
 | OpenUSD | `.usda` | `format-usd` | `formats::inspect_usda_file`, `inspect_usda_str` | USDA text parsing and root/default-prim metadata only. USDC/USDZ, layer composition, external references, and scene conversion are unsupported. |
@@ -26,12 +26,144 @@ unless their feature is enabled. The implementation is in
 | 3D Manufacturing Format | `.3mf` | `format-3mf` | `formats::load_3mf_file`, `load_3mf_scene` | Scene load from mesh resources and triangle indices with generated flat-per-triangle normals and one default material. Object/build transforms, units, colors, materials, textures, and other metadata are not applied/imported. |
 | Khronos Texture 2 | `.ktx2` | `format-ktx2` | `formats::inspect_ktx2_file`, `inspect_ktx2_slice` | Container/header inspection only: reports dimensions, mip-level count, and optional Vulkan format. No KTX2 image decode, transcoding, or GPU upload. |
 
+## glTF import
+
+With `format-gltf` enabled, `formats::load_gltf_file(path)` and
+`formats::load_gltf_slice(bytes)` return a `formats::GltfModel`:
+
+| Field | Type | Contents |
+| :--- | :--- | :--- |
+| `scene` | `scene::Scene` | One `Mesh` per triangle primitive, each with an identity matrix. Materials come from PBR base color, metallic, and roughness factors and the alpha mode; `images` is always empty. |
+| `graph` | `scenegraph::SceneGraph` | The node tree of the default scene. World transforms are refreshed before the model is returned. |
+| `nodes` | `Vec<Option<usize>>` | `nodes[i]` is the graph node id of glTF node `i`, or `None` when that node is outside the imported scene. |
+| `animations` | `Vec<GltfAnimationClip>` | Animation clips in asset order. See [Animation clips](#animation-clips). |
+
+The tree is rooted at a node named `gltf_root`. Each glTF node becomes a
+`scenegraph::SceneGraphNode` with its local translation, rotation, and scale
+(from either TRS or a matrix transform) and its parent/child links. Each
+triangle primitive attached to a node becomes a child node named
+`<node name>_<mesh index>` whose `mesh_index` refers to `scene.meshes`. A node
+with several primitives gets several children, and a mesh instanced by two
+nodes gets a separate `Mesh` per instance. To place a mesh, walk from
+`gltf_root` to its node and multiply the local matrices, or read the node's
+`world_transform`. Nodes are named from the glTF `name` or `gltf_node_<index>`
+when unnamed.
+
+When the file declares no scene, every root node is imported. Only embedded
+buffer data is read (a GLB `BIN` chunk or a `data:` URI); any external `.bin`
+buffer makes the load fail with an error. Primitives whose mode is not
+triangles are skipped. Missing normals become `(0, 0, 1)` and missing texture
+coordinates become zero.
+
+### Animation clips
+
+The loader imports every glTF animation into `GltfModel::animations`. Clips
+are stored as keyframes; `GltfAnimationPlayer` evaluates and applies them.
+See [Playing clips](#playing-clips) below.
+
+| Type | Fields | Meaning |
+| :--- | :--- | :--- |
+| `GltfAnimationClip` | `name`, `channels`, `samplers` | One glTF animation. Unnamed clips are called `gltf_animation_<index>`. |
+| `GltfAnimationChannel` | `sampler`, `node`, `path` | Links one sampler to one node property. `sampler` indexes the clip's `samplers`. `node` is the target's graph node id, or `None` when the target is outside the imported scene. |
+| `GltfAnimationSampler` | `times`, `values`, `component_count`, `interpolation` | `times` holds one keyframe time per key. `values` holds the flattened output. It is `times.len() * component_count` long for `Linear` and `Step`, and `times.len() * 3 * component_count` long for `CubicSpline`. |
+| `GltfAnimationPath` | `Translation`, `Rotation`, `Scale`, `Weights` | Node property a channel drives. |
+| `GltfInterpolation` | `Linear`, `Step`, `CubicSpline` | Keyframe interpolation mode, stored as declared. |
+
+Supported clip types are node translation (3 values per key), rotation (4,
+quaternion xyzw), and scale (3), each with linear, step, or cubic-spline
+interpolation.
+
+For linear and step samplers, each key contributes one value of
+`component_count` floats. For a cubic-spline sampler, each key contributes
+three blocks of `component_count` floats, in this order:
+
+1. the in-tangent,
+2. the value,
+3. the out-tangent.
+
+So key `i` occupies
+`values[3 * i * component_count .. 3 * (i + 1) * component_count]`,
+with the in-tangent first, the value second, and the out-tangent third.
+`component_count` is 3 for translation and scale and 4 for rotation.
+Cubic-spline components are stored exactly as authored, and rotation values
+are not normalised at load time.
+
+A sampler that drives morph target weights makes the whole load
+fail with an error, so `GltfAnimationPath::Weights` never appears in a
+successfully loaded clip and there are no morph targets.
+
+### Playing clips
+
+`formats::GltfAnimationPlayer` plays one clip at a time. Create it with
+`GltfAnimationPlayer::new(&model)`, which copies `GltfModel::animations` and
+selects the first clip, or with `GltfAnimationPlayer::from_clips(clips)`.
+Playback starts at speed `1.0` with looping on.
+
+| Method | Meaning |
+| :--- | :--- |
+| `clip_names` | Names of the available clips, in asset order. |
+| `current_clip` | Name of the selected clip, or `None` when there is none. |
+| `select_clip(name)` | Select the clip with that name and rewind to its start. Returns `false` and keeps the current selection when no clip has that name. |
+| `select_clip_index(index)` | Select the clip at that index and rewind to its start. Returns `false` and keeps the current selection when the index is out of range. |
+| `speed`, `set_speed(speed)` | Playback speed multiplier. `set_speed` ignores non-finite and zero values. Negative values are accepted but do not play the clip in reverse: the next `update` puts the clip back at its start and marks it finished. |
+| `looping`, `set_looping(looping)` | Whether playback wraps to the start at the end of the clip. |
+| `time`, `seek(time)` | Current playback time within the selected clip, in seconds. `seek` clamps to the clip duration and ignores non-finite values. |
+| `duration` | Duration of the selected clip in seconds, which is the latest keyframe time across its samplers, or `None` when no clip is selected. |
+| `is_finished` | Whether a non-looping clip has reached its end. |
+| `update(delta)` | Advance playback by `delta` seconds, scaled by the speed. A looping clip wraps around; a non-looping clip stops at its end and `is_finished` becomes `true`. Non-finite `delta` is ignored, and a finished clip does not advance. |
+| `apply(graph)` | Write the evaluated local translation, rotation, and scale into the `SceneGraph` nodes the channels target. Returns the number of channels applied. |
+
+`apply` interpolates between keys with linear interpolation for `Linear`,
+holds the previous key's value for `Step`, and uses Hermite interpolation
+with the key tangents for `CubicSpline`. It normalises each rotation it
+writes. A channel is skipped when its target node is `None` or missing from
+the graph, when its `component_count` does not match its path (4 for
+rotation, 3 otherwise), or when its sampler has no keys, non-finite times
+or values, or a `values` length that does not match `times`.
+
+`apply` writes local transforms only. It does not refresh world transforms,
+so call `SceneGraph::refresh_dirty_transforms` after it and before reading
+`world_transform` or rendering:
+
+```rust,no_run
+let mut player = quick3d::formats::GltfAnimationPlayer::new(&model);
+player.select_clip_index(0);
+player.set_looping(true);
+player.update(delta_seconds);
+let applied = player.apply(&mut graph);
+graph.refresh_dirty_transforms();
+```
+
+### Deferred glTF features
+
+- **Skeletal skinning** is not implemented (backlog row B-064).
+- **External `.bin` buffers** are not loaded; embed buffer data in the file.
+- **Textures and images** are not imported; only material factors are.
+- **Non-triangle primitives** (lines, points, triangle strips, fans) are skipped.
+- **Cameras and lights** are not imported.
+
 ## 3D export and dependency writer support
 
 The first Quick3D mesh exporters are in `quick3d::export`. They write triangle
 geometry and bake each `Mesh.matrix` into vertex positions. They do not export
 materials, textures, UVs, or scene hierarchy. The `format-*` feature for each
 format must be enabled.
+
+Per-format output:
+
+- **STL** (`export::export_stl`) writes binary STL. It writes positions only
+  plus a normal recomputed per facet; source vertex normals, UVs, and
+  materials are dropped.
+- **PLY** (`export::export_ply`) writes ASCII with positions, the same
+  per-facet normal on every vertex, and triangle indices. Vertices are
+  duplicated per triangle, so shared vertices are not preserved.
+- **3MF** (`export::export_3mf`) writes one object per mesh, with vertices
+  duplicated per triangle, no transform on the build items (mesh matrices are
+  already baked into positions), and no material assignment. Empty meshes are
+  skipped; a scene with no triangle geometry is an error.
+
+All three reject meshes whose index count is not a multiple of three and
+positions that are not finite after the mesh matrix is applied.
 
 | Format | Existing dependency writer | Quick3D Scene export |
 | :--- | :--- | :--- |
@@ -123,6 +255,15 @@ let stl_scene = quick3d::formats::load_stl_file("models/part.stl")?;
 // glTF inspection (enable `format-gltf`) returns counts, not a Scene.
 let gltf_summary = quick3d::formats::inspect_gltf_file("models/asset.glb")?;
 
+// glTF loading returns geometry plus the node tree. nodes[i] maps glTF node i
+// to its graph node id; clips hold keyframes that GltfAnimationPlayer plays back.
+let model = quick3d::formats::load_gltf_file("models/asset.glb")?;
+let root_id = model.graph.roots()[0];
+let world = model.graph.node(root_id).unwrap().world_transform;
+let clip = &model.animations[0];
+let channel = &clip.channels[0];
+let key_times = &clip.samplers[channel.sampler].times;
+
 // Image helpers return decoded pixels; callers can process or upload them.
 let bytes = std::fs::read("textures/albedo.webp")?;
 let image = quick3d::dbloader::decode_image_bytes("albedo.webp", &bytes)?;
@@ -154,9 +295,12 @@ test.
 | Quick3D SQLite scene | `.db` | `sqlite` | Read/write Quick3D's own SQLite scene schema. This is not a generic SQLite asset importer. |
 
 The legacy `.bin` and `.bin.gz` formats are compatibility formats: they store
-unindexed vertices and only material name, diffuse color, and diffuse texture
-name. They do not preserve mesh indices or newer PBR/alpha material fields.
-Q3D2 preserves indexed meshes and images, but its current material record also
+unindexed vertices (big-endian) and only material name, diffuse color, and
+diffuse texture name. They do not preserve mesh indices or newer PBR/alpha
+material fields, so an indexed mesh comes back with its vertices but an empty
+index buffer. Mesh name, matrix, radius, center, and images are stored. Q3D2
+(little-endian) preserves indexed meshes, mesh matrices, and images, but its
+current material record also
 stores only name, diffuse color, and diffuse texture name; it does not preserve
 the full modern material fields. SQLite uses the legacy schema: indexed meshes
 are expanded into per-index vertices, transforms and modern material fields
@@ -219,9 +363,13 @@ These are implementation gaps, not format guarantees. They are ordered by how
 much they limit applications that need to load or write real assets:
 
 1. **No general model-import API.** Most optional 3D packages currently expose
-   metadata inspection only (glTF/GLB, FBX, COLLADA, USDA, PLY, Blender). A
-   common `load_asset` dispatcher and conversion from these formats into
-   `Scene` are absent. OBJ, STL, and 3MF currently create renderable scenes;
+inspection and loading. Most optional 3D packages currently expose
+   metadata inspection only (FBX, COLLADA, USDA, PLY, Blender); glTF loads
+   geometry, its node tree, and animation clips, and
+   `GltfAnimationPlayer` plays back node transforms, but there is no
+   skinning. A
+   common `load_asset` dispatcher is absent. OBJ, STL, 3MF, and glTF currently
+   create renderable scenes;
    OBJ is the only importer with an MTL path.
 2. **Partial geometry imports.** 3MF ignores build/component transforms, units,
    and material/color resources. STL does not import colors/materials or UVs.
@@ -240,7 +388,8 @@ much they limit applications that need to load or write real assets:
    There is no general versioned serialization migration for all current
    `Scene` fields.
 6. **Importer-wide behavior gaps.** Units and coordinate-system conversion,
-   animation/skeletons, morph targets, instancing, cameras/lights, and material
+Skeletal skinning, morph targets, instancing,
+cameras/lights, and material
    extensions are not represented by the current importer APIs. Format-specific
    support should be added only alongside fixtures and explicit fidelity tests.
 7. **Limited model export.** Quick3D currently exports geometry only to STL,
