@@ -1,8 +1,1 @@
-{
-  "core": {
-    "lane": "rtx-visual",
-    "agent": "copilot-rtx-visual",
-    "scope": "examples/basic.rs",
-    "since": "2026-12-26T02:07Z"
-  }
-}
+{}
