@@ -122,6 +122,7 @@ fn renderer_wasm_exposes_wasm_safe_api_names() {
         "pub struct OverlayBatch",
         "pub struct RenderStats",
         "pub reflections_pass_rendered: bool",
+        "pub ray_tracing_active: bool",
         "pub enum RendererError",
         "pub fn fit_directional_shadow_matrix",
         "pub enum TextureColorSpace",

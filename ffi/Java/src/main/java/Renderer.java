@@ -112,6 +112,18 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_reflections_enabled(requireOpen());
 	}
 
+	public void setRayTracingEnabled(boolean enabled) {
+		quick3dwrapper.renderer_set_ray_tracing_enabled(requireOpen(), enabled);
+	}
+
+	public boolean isRayTracingEnabled() {
+		return quick3dwrapper.renderer_is_ray_tracing_enabled(requireOpen());
+	}
+
+	public boolean isRayTracingSupported() {
+		return quick3dwrapper.renderer_is_ray_tracing_supported(requireOpen());
+	}
+
 	private long requireOpen() {
 		if (data == 0) {
 			throw new IllegalStateException("Renderer has already been disposed");

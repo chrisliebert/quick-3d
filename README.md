@@ -28,6 +28,7 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | **Skyboxes (Procedural & Cubemap)** | Supported | Built-in procedural Rayleigh/Mie daytime sky & smooth domain-warped cumulus clouds aligned with the sun direction, plus automatic cubemap loading from `textures/skybox/` or runtime upload via `Renderer::set_skybox_cubemap_faces`. |
 | **Directional Shadow Mapping** | Supported | Dedicated `D32_SFLOAT` (`2048×2048`) shadow depth pass with scene-anchored orthographic matrix and 16-sample Poisson disk PCF filtering. Runtime toggle: `Renderer::set_shadows_enabled` / `Renderer::is_shadows_enabled` (default enabled). |
 | **Scene Reflections** | Supported | Smooth/metallic surfaces sample the active procedural or cubemap skybox and previous-frame screen-space scene color/depth. Runtime toggle: `Renderer::set_reflections_enabled` / `Renderer::is_reflections_enabled` (default enabled). Vulkan implements skybox + SSR; Metal samples the skybox/environment and exposes the same toggle. WASM compiles `RenderStats::reflections_pass_rendered` and treats the GPU path as a no-op. |
+| **Hardware Ray Tracing** | Supported (Vulkan RTX) | Runtime toggle: `Renderer::set_ray_tracing_enabled` / `Renderer::is_ray_tracing_enabled` / `Renderer::is_ray_tracing_supported` (default disabled). On Vulkan devices with `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, the lit pass traces directional shadow and reflection rays against scene BLAS/TLAS. Metal and WASM expose the same API, report unsupported, and keep the raster path. |
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
 | **Wavefront OBJ/MTL & Binary Cache** | Supported | `tobj 4.0` `.obj`/`.mtl` loader with `BaseColor`/heuristic texture mapping, PNG/JPEG/TGA/BMP decoding (`dbloader`), duplicate PNG `iCCP` sanitizer, `Q3D2` binary cache (`cache/*.q3d2.bin`), and legacy zlib-compressed `.bin.gz` scenes. |
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
@@ -147,6 +148,20 @@ renderer.set_reflections_enabled(true);
 
 C ABI: `renderer_set_reflections_enabled` / `renderer_is_reflections_enabled`. `RenderStats::reflections_pass_rendered` reports whether the reflection path ran on the last frame.
 
+### Hardware Ray Tracing
+
+Toggle Vulkan hardware ray tracing at runtime without recreating the renderer. Default is disabled. Unsupported devices and non-Vulkan backends treat enable as a no-op:
+
+```rust
+assert!(!renderer.is_ray_tracing_enabled());
+if renderer.is_ray_tracing_supported() {
+    renderer.set_ray_tracing_enabled(true);
+    assert!(renderer.is_ray_tracing_enabled());
+}
+```
+
+C ABI: `renderer_set_ray_tracing_enabled` / `renderer_is_ray_tracing_enabled` / `renderer_is_ray_tracing_supported`. `RenderStats::ray_tracing_active` is `true` when the last frame used the ray-query lit path.
+
 If modifying Vulkan GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
 
 ```bash
@@ -155,6 +170,7 @@ glslc shaders/vulkan.frag -o shaders/vulkan.frag.spv
 glslc shaders/vulkan_shadow_depth.vert -o shaders/vulkan_shadow_depth.vert.spv
 glslc shaders/skybox.vert -o shaders/skybox.vert.spv
 glslc shaders/skybox.frag -o shaders/skybox.frag.spv
+glslc --target-env=vulkan1.2 shaders/vulkan_rt.frag -o shaders/vulkan_rt.frag.spv
 ```
 
 ---

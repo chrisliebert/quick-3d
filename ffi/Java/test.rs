@@ -396,8 +396,8 @@ mod tests {
         let decls = parse_c_declarations(&header_src);
         assert_eq!(
             decls.len(),
-            75,
-            "Expected 75 C ABI declarations in quick3d.h, found {}",
+            78,
+            "Expected 78 C ABI declarations in quick3d.h, found {}",
             decls.len()
         );
         let keycodes = parse_keycode_variants(&header_src);

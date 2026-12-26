@@ -400,6 +400,14 @@ public sealed class Renderer : IDisposable
         set => NativeMethods.renderer_set_reflections_enabled(Handle, value);
     }
 
+    public bool RayTracingEnabled
+    {
+        get => NativeMethods.renderer_is_ray_tracing_enabled(Handle);
+        set => NativeMethods.renderer_set_ray_tracing_enabled(Handle, value);
+    }
+
+    public bool RayTracingSupported => NativeMethods.renderer_is_ray_tracing_supported(Handle);
+
     public unsafe ResourceId? UploadTexture(
         string name,
         ReadOnlySpan<byte> rgba,

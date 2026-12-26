@@ -44,6 +44,9 @@ EXPECTED_EXPORTS = (
     "renderer_is_shadows_enabled",
     "renderer_set_reflections_enabled",
     "renderer_is_reflections_enabled",
+    "renderer_set_ray_tracing_enabled",
+    "renderer_is_ray_tracing_enabled",
+    "renderer_is_ray_tracing_supported",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -294,6 +297,14 @@ def verify_hidden_display_vulkan(scene_path: Path) -> None:
         q3d.renderer_set_reflections_enabled(renderer, False)
         assert q3d.renderer_is_reflections_enabled(renderer) is False
         q3d.renderer_set_reflections_enabled(renderer, True)
+        assert q3d.renderer_is_ray_tracing_enabled(renderer) is False
+        q3d.renderer_set_ray_tracing_enabled(renderer, True)
+        if q3d.renderer_is_ray_tracing_supported(renderer):
+            assert q3d.renderer_is_ray_tracing_enabled(renderer) is True
+            q3d.renderer_set_ray_tracing_enabled(renderer, False)
+            assert q3d.renderer_is_ray_tracing_enabled(renderer) is False
+        else:
+            assert q3d.renderer_is_ray_tracing_enabled(renderer) is False
 
         # Exercise new v0.2.0+ C ABI: linear/sRGB textures, runtime PBR materials,
         # mesh lookup, instancing, ray picking, overlay clear, and render_with_extent.

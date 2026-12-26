@@ -24,6 +24,8 @@ pub mod heightfield;
 pub mod input;
 pub mod objloader;
 #[cfg(not(target_arch = "wasm32"))]
+mod raytracing;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod renderer;
 #[cfg(target_arch = "wasm32")]
 pub mod renderer_wasm;
@@ -537,6 +539,9 @@ mod tests {
         assert!(!crate::renderer::renderer_is_shadows_enabled(0));
         crate::renderer::renderer_set_reflections_enabled(0, true);
         assert!(!crate::renderer::renderer_is_reflections_enabled(0));
+        crate::renderer::renderer_set_ray_tracing_enabled(0, true);
+        assert!(!crate::renderer::renderer_is_ray_tracing_enabled(0));
+        assert!(!crate::renderer::renderer_is_ray_tracing_supported(0));
         crate::renderer::free_renderer(0);
         crate::camera::free_camera(0);
         crate::free_display(0);

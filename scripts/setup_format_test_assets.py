@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "models" / "formats"
+DOWNLOAD_ATTEMPTS = 5
+RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True)
@@ -208,16 +211,33 @@ def download_asset(asset: FormatAsset, dest: Path, force: bool) -> bool:
         print(f"SKIP {asset.key:<6} {target} (already exists, {target.stat().st_size} bytes)")
         return True
 
-    req = urllib.request.Request(asset.url, headers={"User-Agent": "quick-3d-asset-setup"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
-    except urllib.error.HTTPError as exc:
-        print(f"FAIL {asset.key:<6} HTTP {exc.code}: {asset.url}", file=sys.stderr)
-        return False
-    except urllib.error.URLError as exc:
-        print(f"FAIL {asset.key:<6} {exc.reason}: {asset.url}", file=sys.stderr)
-        return False
+    data = b""
+    last_error = "unknown download error"
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        req = urllib.request.Request(asset.url, headers={"User-Agent": "quick-3d-asset-setup"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            if data:
+                break
+            last_error = "empty download"
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code}"
+            if exc.code not in RETRYABLE_HTTP_STATUS:
+                print(f"FAIL {asset.key:<6} {last_error}: {asset.url}", file=sys.stderr)
+                return False
+        except urllib.error.URLError as exc:
+            last_error = str(exc.reason)
+
+        if attempt == DOWNLOAD_ATTEMPTS:
+            print(f"FAIL {asset.key:<6} {last_error}: {asset.url}", file=sys.stderr)
+            return False
+        delay = 2 ** (attempt - 1)
+        print(
+            f"RETRY {asset.key:<6} {last_error} (attempt {attempt}/{DOWNLOAD_ATTEMPTS}, wait {delay}s)",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
 
     if not data:
         print(f"FAIL {asset.key:<6} empty download: {asset.url}", file=sys.stderr)

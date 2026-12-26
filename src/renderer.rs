@@ -920,6 +920,7 @@ impl Default for RenderStats {
             cpu_frame_ms: 0.0,
             shadow_pass_rendered: false,
             reflections_pass_rendered: false,
+            ray_tracing_active: false,
             msaa_samples: 0,
         }
     }
@@ -935,6 +936,7 @@ pub struct RenderStats {
     pub cpu_frame_ms: f64,
     pub shadow_pass_rendered: bool,
     pub reflections_pass_rendered: bool,
+    pub ray_tracing_active: bool,
     pub msaa_samples: u32,
 }
 
@@ -1089,6 +1091,10 @@ struct VulkanState {
     skybox_has_cubemap: bool,
     shadows_enabled: bool,
 
+    // Hardware ray tracing (Vulkan ray query + BLAS/TLAS)
+    ray_tracing: crate::raytracing::VulkanRayTracing,
+    mesh_instance_cpu: Vec<Option<Vec<Mat4>>>,
+
     // Scene reflections (skybox environment + previous-frame SSR)
     reflections_enabled: bool,
     reflections_history_valid: bool,
@@ -1238,12 +1244,31 @@ impl VulkanState {
         let msaa_samples = choose_msaa_samples(&dev_props);
         let enabled_features =
             vk::PhysicalDeviceFeatures::default().sampler_anisotropy(anisotropy_enabled);
+        let ray_tracing_supported =
+            crate::raytracing::query_ray_tracing_support(&instance, physical_device);
 
-        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
-        let device_create_info = vk::DeviceCreateInfo::default()
+        let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if ray_tracing_supported {
+            device_extensions.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+            device_extensions.push(ash::khr::acceleration_structure::NAME.as_ptr());
+            device_extensions.push(ash::khr::ray_query::NAME.as_ptr());
+        }
+        let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(ray_tracing_supported);
+        let mut as_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+            .acceleration_structure(ray_tracing_supported);
+        let mut rq_features =
+            vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(ray_tracing_supported);
+        let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_info)
             .enabled_extension_names(&device_extensions)
             .enabled_features(&enabled_features);
+        if ray_tracing_supported {
+            device_create_info = device_create_info
+                .push_next(&mut vulkan12_features)
+                .push_next(&mut as_features)
+                .push_next(&mut rq_features);
+        }
 
         let device = unsafe { instance.create_device(physical_device, &device_create_info, None)? };
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
@@ -1404,7 +1429,7 @@ impl VulkanState {
 
         let pool_texture_cap = (scene.images.len() as u32 + scene.materials.len() as u32 + 64)
             .max(MIN_DESCRIPTOR_TEXTURES);
-        let pool_sizes = [
+        let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count((pool_texture_cap * 6 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
@@ -1412,11 +1437,28 @@ impl VulkanState {
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
         ];
+        if ray_tracing_supported {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(16),
+            );
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(4),
+            );
+        }
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
             .pool_sizes(&pool_sizes)
-            .max_sets((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32);
+            .max_sets((pool_texture_cap * 2 + 20) * MAX_FRAMES_IN_FLIGHT as u32);
         let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
+
+        let mut ray_tracing = crate::raytracing::VulkanRayTracing::default();
+        if ray_tracing_supported {
+            ray_tracing.init_supported(&instance, &device, physical_device, descriptor_pool)?;
+        }
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -1924,6 +1966,7 @@ impl VulkanState {
             custom_mesh_buffers.push(None);
             instance_buffers.push(None);
         }
+        let mesh_instance_cpu = vec![None; scene.meshes.len()];
 
         let initial_matrices: Vec<Mat4> = scene.meshes.iter().map(|m| *m.matrix.borrow()).collect();
         let initial_normal_cols: Vec<[[f32; 4]; 3]> = initial_matrices
@@ -2018,6 +2061,8 @@ impl VulkanState {
                 skybox_enabled: true,
                 skybox_has_cubemap,
                 shadows_enabled: true,
+                ray_tracing,
+                mesh_instance_cpu,
                 reflections_enabled: true,
                 reflections_history_valid: false,
                 swapchain_transfer_src,
@@ -3330,6 +3375,7 @@ impl VulkanState {
                     cull_bvh.mark_dirty();
                 }
                 meshes_moved = true;
+                self.ray_tracing.dirty = true;
             }
         }
         scene_graph.refresh_dirty_transforms();
@@ -3394,7 +3440,16 @@ impl VulkanState {
             );
         }
 
+        let rt_wanted = self.ray_tracing.enabled
+            && self.ray_tracing.supported
+            && self.active_shader_name == "default";
+        if rt_wanted && (self.ray_tracing.dirty || !self.ray_tracing.built) {
+            self.rebuild_ray_tracing(scene, mesh_infos)?;
+        }
+        let rt_active = rt_wanted && self.ray_tracing.active();
+
         let need_shadow_pass = self.shadows_enabled
+            && !rt_active
             && (self.shadow_dirty
                 || light_moved
                 || self.last_light_space_matrix != light_space_matrix);
@@ -3465,6 +3520,21 @@ impl VulkanState {
 
         let mut draw_calls = 0usize;
         let mut visible_indices = 0usize;
+        let lit_layout = if rt_active {
+            self.ray_tracing.pipeline_layout
+        } else {
+            self.pipeline_layout
+        };
+        let lit_pipeline = if rt_active {
+            self.ray_tracing.graphics_pipeline
+        } else {
+            self.graphics_pipeline
+        };
+        let lit_blend_pipeline = if rt_active {
+            self.ray_tracing.blend_pipeline
+        } else {
+            self.blend_pipeline
+        };
 
         unsafe {
             self.device.begin_command_buffer(cmd, &begin_info)?;
@@ -3479,15 +3549,25 @@ impl VulkanState {
             self.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline_layout,
+                lit_layout,
                 1,
                 &[self.reflection_descriptor_sets[frame]],
                 &[],
             );
+            if rt_active {
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    lit_layout,
+                    2,
+                    &[self.ray_tracing.descriptor_set],
+                    &[],
+                );
+            }
             self.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.graphics_pipeline,
+                lit_pipeline,
             );
             let mut using_shared_buffers = true;
             self.device
@@ -3567,22 +3647,37 @@ impl VulkanState {
                     });
                 if let Some(ds) = ds {
                     if last_bound_ds != Some(ds) {
-                        self.device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.pipeline_layout,
-                            0,
-                            &[ds, self.reflection_descriptor_sets[frame]],
-                            &[],
-                        );
-                        self.device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.pipeline_layout,
-                            1,
-                            &[self.reflection_descriptor_sets[frame]],
-                            &[],
-                        );
+                        if rt_active {
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                lit_layout,
+                                0,
+                                &[
+                                    ds,
+                                    self.reflection_descriptor_sets[frame],
+                                    self.ray_tracing.descriptor_set,
+                                ],
+                                &[],
+                            );
+                        } else {
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                lit_layout,
+                                0,
+                                &[ds, self.reflection_descriptor_sets[frame]],
+                                &[],
+                            );
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                lit_layout,
+                                1,
+                                &[self.reflection_descriptor_sets[frame]],
+                                &[],
+                            );
+                        }
                         last_bound_ds = Some(ds);
                     }
                 }
@@ -3594,7 +3689,7 @@ impl VulkanState {
                 };
                 self.device.cmd_push_constants(
                     cmd,
-                    self.pipeline_layout,
+                    lit_layout,
                     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&pc),
@@ -3666,16 +3761,26 @@ impl VulkanState {
                 self.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.blend_pipeline,
+                    lit_blend_pipeline,
                 );
                 self.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
+                    lit_layout,
                     1,
                     &[self.reflection_descriptor_sets[frame]],
                     &[],
                 );
+                if rt_active {
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        lit_layout,
+                        2,
+                        &[self.ray_tracing.descriptor_set],
+                        &[],
+                    );
+                }
                 let mut using_shared_t = false;
                 let mut last_bound_ds_t: Option<vk::DescriptorSet> = None;
                 for &(_, mesh_idx) in &self.transparent_scratch {
@@ -3733,14 +3838,29 @@ impl VulkanState {
                         });
                     if let Some(ds) = ds {
                         if last_bound_ds_t != Some(ds) {
-                            self.device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.pipeline_layout,
-                                0,
-                                &[ds, self.reflection_descriptor_sets[frame]],
-                                &[],
-                            );
+                            if rt_active {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    lit_layout,
+                                    0,
+                                    &[
+                                        ds,
+                                        self.reflection_descriptor_sets[frame],
+                                        self.ray_tracing.descriptor_set,
+                                    ],
+                                    &[],
+                                );
+                            } else {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    lit_layout,
+                                    0,
+                                    &[ds, self.reflection_descriptor_sets[frame]],
+                                    &[],
+                                );
+                            }
                             last_bound_ds_t = Some(ds);
                         }
                     }
@@ -3751,7 +3871,7 @@ impl VulkanState {
                     };
                     self.device.cmd_push_constants(
                         cmd,
-                        self.pipeline_layout,
+                        lit_layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
                         bytemuck::bytes_of(&pc),
@@ -3846,6 +3966,8 @@ impl VulkanState {
             cpu_frame_ms,
             shadow_pass_rendered: need_shadow_pass,
             reflections_pass_rendered: self.reflections_enabled,
+            ray_tracing_active: self.ray_tracing.active()
+                && self.active_shader_name == "default",
             msaa_samples: self.msaa_samples.as_raw(),
         })
     }
@@ -4008,6 +4130,7 @@ impl Drop for VulkanState {
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.ray_tracing.destroy(&self.device);
             self.device
                 .destroy_render_pass(self.overlay_render_pass, None);
             self.device.destroy_render_pass(self.render_pass, None);
@@ -4097,6 +4220,63 @@ pub fn fit_directional_shadow_matrix(
     clip * light_proj * light_view
 }
 
+impl VulkanState {
+    fn ensure_rt_pipelines(&mut self) -> Result<(), RendererError> {
+        if !self.ray_tracing.supported {
+            return Ok(());
+        }
+        if self.ray_tracing.graphics_pipeline != vk::Pipeline::null() {
+            return Ok(());
+        }
+        let (layout, graphics, blend) = create_rt_pipelines(
+            &self.device,
+            self.render_pass,
+            self.descriptor_set_layout,
+            self.reflection_descriptor_set_layout,
+            self.ray_tracing.descriptor_set_layout,
+            self.msaa_samples,
+        )?;
+        self.ray_tracing.pipeline_layout = layout;
+        self.ray_tracing.graphics_pipeline = graphics;
+        self.ray_tracing.blend_pipeline = blend;
+        Ok(())
+    }
+
+    fn rebuild_ray_tracing(
+        &mut self,
+        scene: &Scene,
+        mesh_infos: &[MeshRenderInfo],
+    ) -> Result<(), RendererError> {
+        self.ensure_rt_pipelines()?;
+        let alive: Vec<bool> = (0..scene.meshes.len())
+            .map(|i| mesh_infos.get(i).map(|m| m.alive).unwrap_or(false))
+            .collect();
+        let diffuse: Vec<[f32; 4]> = (0..scene.meshes.len())
+            .map(|i| {
+                mesh_infos
+                    .get(i)
+                    .map(|m| m.material_diffuse)
+                    .unwrap_or([0.8, 0.8, 0.8, 1.0])
+            })
+            .collect();
+        let packed = crate::raytracing::pack_rt_scene(
+            scene,
+            &alive,
+            &self.last_mesh_matrices,
+            &self.mesh_instance_cpu,
+            &diffuse,
+        );
+        self.ray_tracing.rebuild(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            &packed,
+        )
+    }
+}
+
 impl RendererBackend for VulkanState {
     fn kind(&self) -> BackendKind {
         BackendKind::Vulkan
@@ -4163,6 +4343,18 @@ impl RendererBackend for VulkanState {
 
     fn is_reflections_enabled(&self) -> bool {
         self.reflections_enabled
+    }
+
+    fn set_ray_tracing_enabled(&mut self, enabled: bool) {
+        self.ray_tracing.set_enabled(enabled);
+    }
+
+    fn is_ray_tracing_enabled(&self) -> bool {
+        self.ray_tracing.enabled
+    }
+
+    fn is_ray_tracing_supported(&self) -> bool {
+        self.ray_tracing.supported
     }
 
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
@@ -4259,6 +4451,7 @@ impl RendererBackend for VulkanState {
         if is_new_slot {
             self.custom_mesh_buffers.push(Some(gpu_buf));
             self.instance_buffers.push(None);
+            self.mesh_instance_cpu.push(None);
             self.last_mesh_matrices.push(transform);
             self.last_mesh_normal_cols.push(normal_cols);
         } else {
@@ -4267,6 +4460,7 @@ impl RendererBackend for VulkanState {
             self.last_mesh_matrices[slot_idx] = transform;
             self.last_mesh_normal_cols[slot_idx] = normal_cols;
         }
+        self.ray_tracing.dirty = true;
         Ok(index_count)
     }
 
@@ -4278,11 +4472,16 @@ impl RendererBackend for VulkanState {
     ) {
         self.last_mesh_matrices[slot_idx] = transform;
         self.last_mesh_normal_cols[slot_idx] = normal_cols;
+        self.ray_tracing.dirty = true;
     }
 
     fn remove_mesh_slot(&mut self, slot_idx: usize) {
         self.retire_mesh_buffer(slot_idx);
         self.retire_instance_buffer(slot_idx);
+        if let Some(slot) = self.mesh_instance_cpu.get_mut(slot_idx) {
+            *slot = None;
+        }
+        self.ray_tracing.dirty = true;
     }
 
     fn set_mesh_instances(
@@ -4292,7 +4491,11 @@ impl RendererBackend for VulkanState {
     ) -> Result<(), RendererError> {
         if transforms.is_empty() {
             self.retire_instance_buffer(slot_idx);
+            if let Some(slot) = self.mesh_instance_cpu.get_mut(slot_idx) {
+                *slot = None;
+            }
             self.shadow_dirty = true;
+            self.ray_tracing.dirty = true;
             return Ok(());
         }
         let gpu_inst = self.upload_instance_buffer(transforms)?;
@@ -4300,8 +4503,13 @@ impl RendererBackend for VulkanState {
         if slot_idx >= self.instance_buffers.len() {
             self.instance_buffers.resize_with(slot_idx + 1, || None);
         }
+        if slot_idx >= self.mesh_instance_cpu.len() {
+            self.mesh_instance_cpu.resize_with(slot_idx + 1, || None);
+        }
         self.instance_buffers[slot_idx] = Some(gpu_inst);
+        self.mesh_instance_cpu[slot_idx] = Some(transforms.to_vec());
         self.shadow_dirty = true;
+        self.ray_tracing.dirty = true;
         Ok(())
     }
 
@@ -4706,6 +4914,24 @@ impl Renderer {
     /// Returns whether scene reflections are currently enabled.
     pub fn is_reflections_enabled(&self) -> bool {
         self.backend.borrow().is_reflections_enabled()
+    }
+
+    /// Enable or disable hardware ray tracing for the lit pass.
+    /// Default is disabled. Enabling is a no-op when the device or backend
+    /// does not support Vulkan ray query. Toggling does not rebuild the
+    /// renderer or re-upload the scene.
+    pub fn set_ray_tracing_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_ray_tracing_enabled(enabled);
+    }
+
+    /// Returns whether hardware ray tracing is currently enabled.
+    pub fn is_ray_tracing_enabled(&self) -> bool {
+        self.backend.borrow().is_ray_tracing_enabled()
+    }
+
+    /// Returns whether the current backend/device can run the ray-tracing path.
+    pub fn is_ray_tracing_supported(&self) -> bool {
+        self.backend.borrow().is_ray_tracing_supported()
     }
 
     /// Upload 6 square RGBA8 cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) for skybox rendering.
@@ -5423,7 +5649,7 @@ fn pick_physical_device(
         .ok_or_else(|| RendererError::VulkanError("no suitable Vulkan GPU/queue found".to_string()))
 }
 
-fn find_memory_type(
+pub(crate) fn find_memory_type(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     type_filter: u32,
@@ -5467,7 +5693,7 @@ fn create_buffer(
     Ok((buffer, memory))
 }
 
-fn begin_single_time_commands(
+pub(crate) fn begin_single_time_commands(
     device: &ash::Device,
     command_pool: vk::CommandPool,
 ) -> Result<vk::CommandBuffer, RendererError> {
@@ -5482,7 +5708,7 @@ fn begin_single_time_commands(
     Ok(cmd)
 }
 
-fn end_single_time_commands(
+pub(crate) fn end_single_time_commands(
     device: &ash::Device,
     command_pool: vk::CommandPool,
     queue: vk::Queue,
@@ -5545,7 +5771,7 @@ fn upload_device_local_buffer(
     Ok((buffer, memory))
 }
 
-fn copy_buffer(
+pub(crate) fn copy_buffer(
     device: &ash::Device,
     command_pool: vk::CommandPool,
     queue: vk::Queue,
@@ -6460,6 +6686,181 @@ fn create_main_pipeline(
         device.destroy_shader_module(vert_mod, None);
     }
 
+    Ok((pipeline_layout, pipelines[0], pipelines[1]))
+}
+
+fn create_rt_pipelines(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    reflection_set_layout: vk::DescriptorSetLayout,
+    rt_set_layout: vk::DescriptorSetLayout,
+    msaa_samples: vk::SampleCountFlags,
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
+    let shader = Shader::default_vulkan().map_err(RendererError::ShaderError)?;
+    let rt_frag = crate::raytracing::rt_fragment_spv_words()?;
+    let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
+    let frag_mod = create_shader_module(device, &rt_frag)?;
+    let entry_name = CString::new("main").unwrap();
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(&entry_name),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(&entry_name),
+    ];
+
+    let binding_desc = [
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<VertexPbr>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default()
+            .binding(1)
+            .stride(std::mem::size_of::<InstanceData>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attr_descs = [
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(1)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(12),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(2)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(24),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(3)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(4)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(5)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(16),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(6)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(7)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(48),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&binding_desc)
+        .vertex_attribute_descriptions(&attr_descs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+        .primitive_restart_enable(false);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa_samples);
+    let color_blend_opaque = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(false)];
+    let color_blending_opaque =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_opaque);
+    let color_blend_alpha = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)];
+    let color_blending_alpha =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_alpha);
+    let depth_stencil_opaque = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let depth_stencil_alpha = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS);
+
+    let set_layouts = [
+        descriptor_set_layout,
+        reflection_set_layout,
+        rt_set_layout,
+    ];
+    let push_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(std::mem::size_of::<PushConstants>() as u32)];
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(&push_ranges);
+    let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
+
+    let pipeline_infos = [
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_opaque)
+            .depth_stencil_state(&depth_stencil_opaque)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_alpha)
+            .depth_stencil_state(&depth_stencil_alpha)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+    ];
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_infos, None)
+            .map_err(|(_, e)| RendererError::from(e))?
+    };
+    unsafe {
+        device.destroy_shader_module(frag_mod, None);
+        device.destroy_shader_module(vert_mod, None);
+    }
     Ok((pipeline_layout, pipelines[0], pipelines[1]))
 }
 
@@ -8037,6 +8438,36 @@ pub extern "C" fn renderer_is_reflections_enabled(renderer: u64) -> bool {
         renderer,
         crate::ffi_handles::RENDERER,
         Renderer::is_reflections_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_ray_tracing_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_ray_tracing_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_ray_tracing_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_ray_tracing_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_ray_tracing_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_ray_tracing_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern bool renderer_is_ray_tracing_supported(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_ray_tracing_supported(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_ray_tracing_supported,
     )
     .unwrap_or(false)
 }

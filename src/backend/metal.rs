@@ -924,6 +924,16 @@ impl RendererBackend for MetalSurface {
         self.reflections_enabled
     }
 
+    fn set_ray_tracing_enabled(&mut self, _enabled: bool) {}
+
+    fn is_ray_tracing_enabled(&self) -> bool {
+        false
+    }
+
+    fn is_ray_tracing_supported(&self) -> bool {
+        false
+    }
+
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError> {
         let expected = (size as usize) * (size as usize) * 4 * 6;
         if !packed_rgba.is_empty() && packed_rgba.len() != expected {
@@ -1356,6 +1366,7 @@ impl RendererBackend for MetalSurface {
             cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
             shadow_pass_rendered: shadow_will_render,
             reflections_pass_rendered: self.reflections_enabled,
+            ray_tracing_active: false,
             msaa_samples: self.pipeline.msaa_sample_count() as u32,
         })
     }
@@ -1393,6 +1404,9 @@ mod tests {
         assert!(!surface.is_shadows_enabled());
         surface.set_shadows_enabled(true);
         assert!(surface.is_shadows_enabled());
+        assert!(!surface.is_ray_tracing_supported());
+        surface.set_ray_tracing_enabled(true);
+        assert!(!surface.is_ray_tracing_enabled());
     }
 
     #[test]
