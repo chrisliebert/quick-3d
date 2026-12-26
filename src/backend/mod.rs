@@ -67,6 +67,9 @@ pub(crate) trait RendererBackend {
     fn is_shadows_enabled(&self) -> bool;
     fn set_reflections_enabled(&mut self, enabled: bool);
     fn is_reflections_enabled(&self) -> bool;
+    fn set_ray_tracing_enabled(&mut self, enabled: bool);
+    fn is_ray_tracing_enabled(&self) -> bool;
+    fn is_ray_tracing_supported(&self) -> bool;
     fn set_skybox_cubemap(&mut self, size: u32, packed_rgba: &[u8]) -> Result<(), RendererError>;
     fn use_procedural_skybox(&mut self);
 
@@ -184,6 +187,13 @@ mod tests {
         }
         fn is_reflections_enabled(&self) -> bool {
             self.reflections
+        }
+        fn set_ray_tracing_enabled(&mut self, _enabled: bool) {}
+        fn is_ray_tracing_enabled(&self) -> bool {
+            false
+        }
+        fn is_ray_tracing_supported(&self) -> bool {
+            false
         }
         fn set_skybox_cubemap(&mut self, _size: u32, _packed: &[u8]) -> Result<(), RendererError> {
             Ok(())

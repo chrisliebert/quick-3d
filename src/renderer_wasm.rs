@@ -189,6 +189,7 @@ pub struct RenderStats {
     pub cpu_frame_ms: f64,
     pub shadow_pass_rendered: bool,
     pub reflections_pass_rendered: bool,
+    pub ray_tracing_active: bool,
     pub msaa_samples: u32,
 }
 

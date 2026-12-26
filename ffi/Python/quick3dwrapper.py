@@ -71,6 +71,9 @@ _FUNCTION_NAMES = (
     "renderer_is_shadows_enabled",
     "renderer_set_reflections_enabled",
     "renderer_is_reflections_enabled",
+    "renderer_set_ray_tracing_enabled",
+    "renderer_is_ray_tracing_enabled",
+    "renderer_is_ray_tracing_supported",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -301,6 +304,9 @@ if not _try_load_swig_backend():
     _c_renderer_is_shadows_enabled = _bind("renderer_is_shadows_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_set_reflections_enabled = _bind("renderer_set_reflections_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_reflections_enabled = _bind("renderer_is_reflections_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_ray_tracing_enabled = _bind("renderer_set_ray_tracing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_ray_tracing_enabled = _bind("renderer_is_ray_tracing_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_is_ray_tracing_supported = _bind("renderer_is_ray_tracing_supported", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
     _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_add_material = _bind(
@@ -509,6 +515,15 @@ if not _try_load_swig_backend():
 
     def renderer_is_reflections_enabled(renderer: int) -> bool:
         return bool(_c_renderer_is_reflections_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_ray_tracing_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_ray_tracing_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_ray_tracing_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_ray_tracing_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_is_ray_tracing_supported(renderer: int) -> bool:
+        return bool(_c_renderer_is_ray_tracing_supported(_require_handle(renderer, "renderer")))
 
     def renderer_upload_texture(
         renderer: int,

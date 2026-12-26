@@ -37,6 +37,7 @@ Key implementation details (all working today):
 * `FrameUniforms` UBO at `set 0, binding 2`; GLSL SPIR-V shaders under `shaders/`.
 * Procedural Rayleigh/Mie skybox plus cubemap skybox loading (`textures/skybox/`).
 * Scene reflections: skybox/environment sampling plus previous-frame SSR, toggled with `Renderer::set_reflections_enabled` (default enabled).
+* Hardware ray tracing: Vulkan BLAS/TLAS + ray-query shadows/reflections, toggled with `Renderer::set_ray_tracing_enabled` (default disabled). Requires `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`.
 * SIMD BVH frustum culling (`frustum_query 0.1.4` via `CullBvh`).
 
 See the [README](../README.md) for controls, asset formats, and shader recompilation.
@@ -171,6 +172,7 @@ What is implemented and running on screen today:
 | Procedural skybox | Supported | Supported | Rayleigh/Mie + domain-warped clouds (`quick3d_skybox`) with early-Z depth |
 | Cubemap skybox | Supported | Supported | Loads `textures/skybox/` or `Renderer::set_skybox_cubemap_faces` via `texturecube<half>` |
 | Scene reflections (skybox + SSR) | Supported | Partial | Vulkan: skybox/cubemap sampling + previous-frame SSR. Metal: skybox/environment sampling and the same runtime toggle; SSR history capture is still in progress. WASM: API/stats only |
+| Hardware ray tracing (ray query) | Supported | Unsupported | Vulkan RTX path with runtime toggle (`set_ray_tracing_enabled`, default off). Metal/WASM report unsupported and keep raster rendering |
 | Instanced draws | Supported | Supported | Per-instance `Mat4` buffer at `buffer(1)` + identity fallback |
 | SIMD BVH frustum culling (`CullBvh`) | Supported | Supported | Shared `SceneGraph` + `CullBvh` + `frustum_query` traversal |
 | `RenderStats` telemetry | Supported | Supported | `visible_objects`, `total_objects`, `culled_objects`, `draw_calls`, `visible_triangles`, `cpu_frame_ms` |

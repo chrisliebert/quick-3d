@@ -485,6 +485,7 @@ fn render_stats_is_publicly_constructible_and_default() {
         cpu_frame_ms: 1.5,
         shadow_pass_rendered: true,
         reflections_pass_rendered: true,
+        ray_tracing_active: false,
         msaa_samples: 4,
     };
     assert_eq!(

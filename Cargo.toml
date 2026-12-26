@@ -18,6 +18,7 @@ include = [
 	"src/input.rs",
 	"src/lib.rs",
 	"src/objloader.rs",
+	"src/raytracing.rs",
 	"src/renderer.rs",
 	"src/renderer_wasm.rs",
 	"src/scene.rs",
@@ -116,6 +117,14 @@ required-features = ["asset-format-e2e"]
 [[test]]
 name = "shadows_toggle"
 path = "tests/shadows_toggle.rs"
+harness = false
+required-features = ["native-gpu"]
+
+# winit requires the process main thread on Windows, so this GPU check cannot
+# run under the default libtest harness.
+[[test]]
+name = "ray_tracing_toggle"
+path = "tests/ray_tracing_toggle.rs"
 harness = false
 required-features = ["native-gpu"]
 
