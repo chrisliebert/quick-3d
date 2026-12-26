@@ -107,6 +107,13 @@ name = "example"
 path = "examples/basic.rs"
 required-features = ["native-gpu"]
 
+# Interactive RTX ray-tracing / reflections comparison harness used by the
+# interactive-testing skill session (stdin command protocol, see file header).
+[[example]]
+name = "rtx_compare"
+path = "examples/rtx_compare.rs"
+required-features = ["native-gpu"]
+
 [[test]]
 name = "asset_formats_e2e"
 path = "tests/asset_formats_e2e.rs"
