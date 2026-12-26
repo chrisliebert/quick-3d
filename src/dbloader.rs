@@ -232,6 +232,7 @@ impl DBLoader {
                 name: sn.name,
                 vertices: slice.to_vec(),
                 indices: Vec::new(),
+                lods: Vec::new(),
                 material_index: sn.material_index,
                 radius: sn.radius as f32,
                 center: [sn.center_x as f32, sn.center_y as f32, sn.center_z as f32],

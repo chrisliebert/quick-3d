@@ -1,0 +1,109 @@
+#version 450
+
+// Forward+ tile light culling: one invocation per 16x16 screen tile builds a
+// conservative light list from the FrameUniforms light array. The output is a
+// storage buffer of 32 u32 words per tile: [count, idx0, idx1, ...].
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint TILE_SIZE = 16u;
+const uint MAX_LIGHTS = 16u;
+const uint TILE_LIST_STRIDE = 32u;
+
+struct LightUniforms {
+    vec4 position; // xyz = world position, w = range (<= 0 disables the slot)
+    vec4 color;
+    vec4 direction;
+    vec4 spot;
+};
+
+layout(set = 0, binding = 0) uniform FrameUniforms {
+    mat4 projection;
+    mat4 view;
+    mat4 lightSpaceMatrix;
+    vec4 lightPos;
+    vec4 cameraPos;
+    vec4 reflectionParams;
+    // xy = viewport size, zw = inverse viewport size
+    vec4 viewport;
+    mat4 invViewProj;
+    // x = local lights enabled, y = active light count
+    vec4 lightParams;
+    LightUniforms lights[16];
+    mat4 cascadeLightSpace[3];
+    vec4 cascadeSplits;
+    vec4 probePosition;
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer TileLightLists {
+    uint lists[];
+} tileLists;
+
+shared vec4 sharedLightPositions[MAX_LIGHTS];
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID;
+    uint tileX = gid.x;
+    uint tileY = gid.y;
+    uvec2 grid = uvec2(
+        (uint(ubo.viewport.x) + TILE_SIZE - 1u) / TILE_SIZE,
+        (uint(ubo.viewport.y) + TILE_SIZE - 1u) / TILE_SIZE
+    );
+    if (tileX >= grid.x || tileY >= grid.y) {
+        return;
+    }
+
+    // Load the light array into shared memory once per workgroup.
+    if (gl_LocalInvocationIndex < MAX_LIGHTS) {
+        sharedLightPositions[gl_LocalInvocationIndex] =
+            ubo.lights[gl_LocalInvocationIndex].position;
+    }
+    barrier();
+
+    // Invert the NDC -> world matrix to get the view -> clip matrix whose
+    // Gribb-Hartmann rows are the frustum planes.
+    mat4 viewToClip = inverse(ubo.invViewProj) * ubo.view;
+    mat4 m = transpose(viewToClip);
+    float width = max(ubo.viewport.x, 1.0);
+    float height = max(ubo.viewport.y, 1.0);
+    float x0 = (float(tileX) * float(TILE_SIZE)) / width * 2.0 - 1.0;
+    float x1 = (min(float(tileX + 1u) * float(TILE_SIZE), width)) / width * 2.0 - 1.0;
+    // Screen y grows downward while NDC y grows upward.
+    float y0 = 1.0 - (float(tileY) * float(TILE_SIZE)) / height * 2.0;
+    float y1 = 1.0 - (min(float(tileY + 1u) * float(TILE_SIZE), height)) / height * 2.0;
+
+    vec4 planes[6];
+    planes[0] = m[0] - m[3] * x0;       // left:   x >= x0
+    planes[1] = m[3] * x1 - m[0];       // right:  x <= x1
+    planes[2] = m[1] - m[3] * y0;       // bottom: y >= y0
+    planes[3] = m[3] * y1 - m[1];       // top:    y <= y1
+    planes[4] = m[2];                   // near:   z >= 0
+    planes[5] = m[3] - m[2];            // far:    z <= 1
+
+    uint lightCount = uint(clamp(ubo.lightParams.y, 0.0, 16.0));
+    uint count = 0u;
+    uint base = (tileY * grid.x + tileX) * TILE_LIST_STRIDE;
+    for (uint i = 0u; i < lightCount && count < MAX_LIGHTS; ++i) {
+        vec4 p = sharedLightPositions[i];
+        float range = p.w;
+        if (range <= 0.0) {
+            continue;
+        }
+        // View-space center of the light's range sphere.
+        vec4 center = ubo.view * vec4(p.xyz, 1.0);
+        bool inside = true;
+        for (int j = 0; j < 6; ++j) {
+            vec3 n = normalize(planes[j].xyz);
+            float d = dot(n, center.xyz) + planes[j].w / max(length(planes[j].xyz), 1e-6);
+            if (d < -range) {
+                inside = false;
+                break;
+            }
+        }
+        if (inside) {
+            tileLists.lists[base + 1u + count] = i;
+            ++count;
+        }
+    }
+    tileLists.lists[base] = count;
+}

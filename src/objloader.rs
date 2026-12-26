@@ -492,6 +492,7 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             name: model.name,
             vertices,
             indices: std::mem::take(&mut m.indices),
+            lods: Vec::new(),
             material_index,
             radius: sphere.radius.max(0.05),
             center: sphere.center.to_array(),

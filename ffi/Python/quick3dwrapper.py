@@ -74,6 +74,25 @@ _FUNCTION_NAMES = (
     "renderer_set_ray_tracing_enabled",
     "renderer_is_ray_tracing_enabled",
     "renderer_is_ray_tracing_supported",
+    "renderer_set_local_lights_enabled",
+    "renderer_is_local_lights_enabled",
+    "renderer_add_point_light",
+    "renderer_add_spot_light",
+    "renderer_remove_light",
+    "renderer_set_light_transform",
+    "renderer_light_count",
+    "renderer_set_shadow_cascades",
+    "renderer_shadow_cascade_count",
+    "renderer_set_tonemapping_enabled",
+    "renderer_is_tonemapping_enabled",
+    "renderer_add_reflection_probe",
+    "renderer_remove_reflection_probe",
+    "renderer_bake_reflection_probes",
+    "renderer_reflection_probe_count",
+    "renderer_set_auto_instancing_enabled",
+    "renderer_is_auto_instancing_enabled",
+    "renderer_set_forward_plus_enabled",
+    "renderer_is_forward_plus_enabled",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -307,6 +326,25 @@ if not _try_load_swig_backend():
     _c_renderer_set_ray_tracing_enabled = _bind("renderer_set_ray_tracing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_ray_tracing_enabled = _bind("renderer_is_ray_tracing_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_is_ray_tracing_supported = _bind("renderer_is_ray_tracing_supported", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_local_lights_enabled = _bind("renderer_set_local_lights_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_local_lights_enabled = _bind("renderer_is_local_lights_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_add_point_light = _bind("renderer_add_point_light", [ctypes.c_uint64] + [ctypes.c_float] * 8, ctypes.c_int)
+    _c_renderer_add_spot_light = _bind("renderer_add_spot_light", [ctypes.c_uint64] + [ctypes.c_float] * 14, ctypes.c_int)
+    _c_renderer_remove_light = _bind("renderer_remove_light", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_light_transform = _bind("renderer_set_light_transform", [ctypes.c_uint64, ctypes.c_int] + [ctypes.c_float] * 6, ctypes.c_bool)
+    _c_renderer_light_count = _bind("renderer_light_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_shadow_cascades = _bind("renderer_set_shadow_cascades", [ctypes.c_uint64, ctypes.c_int], None)
+    _c_renderer_shadow_cascade_count = _bind("renderer_shadow_cascade_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_tonemapping_enabled = _bind("renderer_set_tonemapping_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_tonemapping_enabled = _bind("renderer_is_tonemapping_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_add_reflection_probe = _bind("renderer_add_reflection_probe", [ctypes.c_uint64] + [ctypes.c_float] * 4, ctypes.c_int)
+    _c_renderer_remove_reflection_probe = _bind("renderer_remove_reflection_probe", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_bake_reflection_probes = _bind("renderer_bake_reflection_probes", [ctypes.c_uint64] * 3, ctypes.c_bool)
+    _c_renderer_reflection_probe_count = _bind("renderer_reflection_probe_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_auto_instancing_enabled = _bind("renderer_set_auto_instancing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_auto_instancing_enabled = _bind("renderer_is_auto_instancing_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_forward_plus_enabled = _bind("renderer_set_forward_plus_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_forward_plus_enabled = _bind("renderer_is_forward_plus_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
     _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_add_material = _bind(
@@ -524,6 +562,63 @@ if not _try_load_swig_backend():
 
     def renderer_is_ray_tracing_supported(renderer: int) -> bool:
         return bool(_c_renderer_is_ray_tracing_supported(_require_handle(renderer, "renderer")))
+
+    def renderer_set_local_lights_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_local_lights_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_local_lights_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_local_lights_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_add_point_light(renderer: int, x: float, y: float, z: float, r: float, g: float, b: float, intensity: float, range: float) -> int:
+        return _c_renderer_add_point_light(_require_handle(renderer, "renderer"), x, y, z, r, g, b, intensity, range)
+
+    def renderer_add_spot_light(renderer: int, x: float, y: float, z: float, r: float, g: float, b: float, intensity: float, range: float, dx: float, dy: float, dz: float, inner_cone: float, outer_cone: float) -> int:
+        return _c_renderer_add_spot_light(_require_handle(renderer, "renderer"), x, y, z, r, g, b, intensity, range, dx, dy, dz, inner_cone, outer_cone)
+
+    def renderer_remove_light(renderer: int, light_id: int) -> bool:
+        return bool(_c_renderer_remove_light(_require_handle(renderer, "renderer"), light_id))
+
+    def renderer_set_light_transform(renderer: int, light_id: int, x: float, y: float, z: float, dx: float, dy: float, dz: float) -> bool:
+        return bool(_c_renderer_set_light_transform(_require_handle(renderer, "renderer"), light_id, x, y, z, dx, dy, dz))
+
+    def renderer_light_count(renderer: int) -> int:
+        return _c_renderer_light_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_shadow_cascades(renderer: int, cascades: int) -> None:
+        _c_renderer_set_shadow_cascades(_require_handle(renderer, "renderer"), int(cascades))
+
+    def renderer_shadow_cascade_count(renderer: int) -> int:
+        return _c_renderer_shadow_cascade_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_tonemapping_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_tonemapping_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_tonemapping_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_tonemapping_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_add_reflection_probe(renderer: int, x: float, y: float, z: float, radius: float) -> int:
+        return _c_renderer_add_reflection_probe(_require_handle(renderer, "renderer"), x, y, z, radius)
+
+    def renderer_remove_reflection_probe(renderer: int, probe_id: int) -> bool:
+        return bool(_c_renderer_remove_reflection_probe(_require_handle(renderer, "renderer"), probe_id))
+
+    def renderer_bake_reflection_probes(renderer: int, shader: int, camera: int) -> bool:
+        return bool(_c_renderer_bake_reflection_probes(_require_handle(renderer, "renderer"), _require_handle(shader, "shader"), _require_handle(camera, "camera")))
+
+    def renderer_reflection_probe_count(renderer: int) -> int:
+        return _c_renderer_reflection_probe_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_auto_instancing_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_auto_instancing_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_auto_instancing_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_auto_instancing_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_forward_plus_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_forward_plus_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_forward_plus_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_forward_plus_enabled(_require_handle(renderer, "renderer")))
 
     def renderer_upload_texture(
         renderer: int,

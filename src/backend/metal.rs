@@ -397,6 +397,13 @@ struct MetalFrameUniforms {
     reflection_params: [f32; 4],
     viewport: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
+    light_params: [f32; 4],
+    lights: [crate::renderer::LightUniforms; crate::renderer::MAX_LIGHTS],
+    probe_position: [f32; 4],
+    /// Forward+ per-object culling flag (mirrors light_params[3] in the MSL
+    /// `FrameUniforms.lightParams.w`); the per-object list itself is a
+    /// separate buffer(6)/buffer(7) pair.
+    forward_plus_padding: [f32; 4],
 }
 
 /// The camera-space -> Metal clip-space conversion matrix (z remap only).
@@ -446,6 +453,10 @@ fn build_metal_frame_uniforms(
         reflection_params: [1.0, 1.0, 0.0, 0.0],
         viewport: [1.0, 1.0, 1.0, 1.0],
         inv_view_proj: inv_view_proj.to_cols_array_2d(),
+        light_params: [1.0, 0.0, 0.0, 0.0],
+        lights: [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS],
+        probe_position: [0.0; 4],
+        forward_plus_padding: [0.0; 4],
     }
 }
 
@@ -602,6 +613,8 @@ pub struct MetalSurface {
     shadows_enabled: bool,
     /// Runtime scene-reflection toggle (skybox environment + SSR).
     reflections_enabled: bool,
+    /// Runtime Forward+ per-object light culling toggle (B-086).
+    forward_plus_enabled: bool,
     /// Real Obj-C surface handle (None until the main-thread attach runs).
     layer: Option<RetainedLayer>,
     /// Real `id<MTLDevice>` (None → system default resolved on attach).
@@ -620,6 +633,9 @@ pub struct MetalSurface {
     visible_meshes_scratch: Vec<usize>,
     opaque_scratch: Vec<usize>,
     blended_scratch: Vec<(f32, usize)>,
+    /// Per-mesh cached world bounding spheres (center, radius) for the Forward+
+    /// per-object light culling (B-086).
+    mesh_bounds: Vec<crate::common::BoundingSphere>,
     draws_scratch: Vec<MetalFrameDraw>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
@@ -671,6 +687,7 @@ impl MetalSurface {
             skybox_enabled: false,
             shadows_enabled: true,
             reflections_enabled: true,
+            forward_plus_enabled: true,
             layer: None,
             device: None,
             pending_attach: true,
@@ -680,6 +697,7 @@ impl MetalSurface {
             visible_meshes_scratch: Vec::new(),
             opaque_scratch: Vec::new(),
             blended_scratch: Vec::new(),
+            mesh_bounds: Vec::new(),
             draws_scratch: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
@@ -912,6 +930,62 @@ impl RendererBackend for MetalSurface {
         self.shadows_enabled
     }
 
+    fn set_local_lights_enabled(&mut self, enabled: bool) {
+        self.pipeline.local_lights_enabled = enabled;
+    }
+
+    fn is_local_lights_enabled(&self) -> bool {
+        self.pipeline.local_lights_enabled
+    }
+
+    fn set_forward_plus_enabled(&mut self, enabled: bool) {
+        self.forward_plus_enabled = enabled;
+    }
+
+    fn is_forward_plus_enabled(&self) -> bool {
+        self.forward_plus_enabled
+    }
+
+    fn set_shadow_cascades(&mut self, cascades: u32) {
+        self.pipeline.shadow_cascades =
+            cascades.clamp(1, crate::renderer::MAX_SHADOW_CASCADES as u32);
+    }
+
+    fn shadow_cascade_count(&self) -> u32 {
+        self.pipeline.shadow_cascades
+    }
+
+    fn set_tonemapping_enabled(&mut self, enabled: bool) {
+        self.pipeline.tonemapping_enabled = enabled;
+    }
+
+    fn is_tonemapping_enabled(&self) -> bool {
+        self.pipeline.tonemapping_enabled
+    }
+
+    fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize> {
+        self.pipeline.light_table.add(light)
+    }
+
+    fn remove_light(&mut self, id: usize) -> bool {
+        self.pipeline.light_table.remove(id)
+    }
+
+    fn set_light_transform(
+        &mut self,
+        id: usize,
+        position: glam::Vec3,
+        direction: glam::Vec3,
+    ) -> bool {
+        self.pipeline
+            .light_table
+            .set_transform(id, position, direction)
+    }
+
+    fn light_count(&self) -> usize {
+        self.pipeline.light_table.len()
+    }
+
     fn set_reflections_enabled(&mut self, enabled: bool) {
         self.reflections_enabled = enabled;
         self.pipeline.reflections_enabled = enabled;
@@ -1027,6 +1101,17 @@ impl RendererBackend for MetalSurface {
         }
         self.last_mesh_matrices[slot_idx] = transform;
         self.last_mesh_normal_cols[slot_idx] = normal_cols;
+        if self.mesh_bounds.len() <= slot_idx {
+            self.mesh_bounds
+                .resize(slot_idx + 1, crate::common::BoundingSphere {
+                    center: glam::Vec3::ZERO,
+                    radius: 0.0,
+                });
+        }
+        self.mesh_bounds[slot_idx] = crate::common::BoundingSphere {
+            center: transform.transform_point3(mesh.center),
+            radius: mesh.radius * transform.x_axis.truncate().length().max(transform.w_axis.truncate().length()).max(1e-4),
+        };
         Ok(self
             .pipeline
             .mesh_slot(slot_idx)
@@ -1043,6 +1128,10 @@ impl RendererBackend for MetalSurface {
         if slot_idx < self.last_mesh_matrices.len() {
             self.last_mesh_matrices[slot_idx] = transform;
             self.last_mesh_normal_cols[slot_idx] = normal_cols;
+        }
+        if let Some(bounds) = self.mesh_bounds.get_mut(slot_idx) {
+            let local = *bounds;
+            bounds.center = transform.transform_point3(local.center);
         }
     }
 
@@ -1168,6 +1257,26 @@ impl RendererBackend for MetalSurface {
             },
         ];
         frame_uniforms.light_pos[3] = if self.shadows_enabled { 1.0 } else { 0.0 };
+        frame_uniforms.light_params[2] = if self.pipeline.tonemapping_enabled {
+            1.0
+        } else {
+            0.0
+        };
+        let light_count = if self.pipeline.local_lights_enabled {
+            self.pipeline.light_table.pack(&mut frame_uniforms.lights)
+        } else {
+            0
+        };
+        frame_uniforms.light_params = [
+            if self.pipeline.local_lights_enabled {
+                1.0
+            } else {
+                0.0
+            },
+            light_count as f32,
+            0.0,
+            if self.forward_plus_enabled { 1.0 } else { 0.0 },
+        ];
         frame_uniforms.viewport = [vw, vh, 1.0 / vw, 1.0 / vh];
         self.pipeline
             .set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
@@ -1368,6 +1477,17 @@ impl RendererBackend for MetalSurface {
             reflections_pass_rendered: self.reflections_enabled,
             ray_tracing_active: false,
             msaa_samples: self.pipeline.msaa_sample_count() as u32,
+            shadow_cascades: self.pipeline.shadow_cascades,
+            hdr_target: false,
+            reflection_probes: 0,
+            lod_selections: 0,
+            auto_batches: 0,
+            active_lights: if self.pipeline.local_lights_enabled {
+                self.pipeline.light_table.len()
+            } else {
+                0
+            },
+            forward_plus: self.forward_plus_enabled && self.pipeline.light_table.len() > 0,
         })
     }
 }
@@ -1441,10 +1561,10 @@ mod tests {
         // The CPU-side mirror of the MSL `FrameUniforms` struct is 4 matrices
         // (projection/view/lightSpace/cameraSpace, 256 bytes) + lightPos +
         // cameraPos (32 bytes) + reflectionParams + viewport (32 bytes) +
-        // invViewProj (64 bytes) = 384.
+        // invViewProj (64 bytes) + lightParams (16) + 16 lights (1024) = 1424.
         assert_eq!(
             std::mem::size_of::<MetalFrameUniforms>(),
-            4 * 64 + 32 + 16 + 16 + 64
+            4 * 64 + 32 + 16 + 16 + 64 + 16 + 64 * crate::renderer::MAX_LIGHTS + 16
         );
         let uniforms = build_metal_frame_uniforms(
             &glam::Mat4::from_scale(glam::Vec3::splat(2.0)).to_cols_array_2d(),
@@ -1454,7 +1574,10 @@ mod tests {
             [4.0, 5.0, 6.0, 1.0],
         );
         let bytes = bytemuck::bytes_of(&uniforms);
-        assert_eq!(bytes.len(), 4 * 64 + 32 + 16 + 16 + 64);
+        assert_eq!(
+            bytes.len(),
+            4 * 64 + 32 + 16 + 16 + 64 + 16 + 64 * crate::renderer::MAX_LIGHTS + 16
+        );
         // light_pos (field 4) starts at byte 192 (after the 3 matrices).
         let light_bytes: &[u8] = bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 1.0]);
         assert_eq!(&bytes[192..192 + light_bytes.len()], light_bytes);
@@ -2280,6 +2403,9 @@ pub struct MetalCommandPipeline {
     /// Triple-buffered packed per-draw PBR material ring (buffer(5), 256-byte stride).
     material_block_ring:
         [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
+    /// Triple-buffered Forward+ per-object light-list ring (buffer(6)).
+    light_list_ring:
+        [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
     /// In-flight command buffers bounded to `METAL_FRAMES_IN_FLIGHT`.
     in_flight_buffers: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// Cached lit PSOs keyed by MSAA sample count.
@@ -2306,6 +2432,10 @@ pub struct MetalCommandPipeline {
     shadows_enabled: bool,
     reflections_enabled: bool,
     reflections_history_valid: bool,
+    local_lights_enabled: bool,
+    light_table: crate::renderer::LightTable,
+    shadow_cascades: u32,
+    tonemapping_enabled: bool,
     /// Active MSAA sample count selected for the Metal device (4, 2, or 1).
     msaa_samples: u64,
     /// Cached multisampled color attachment for `msaa_samples > 1`.
@@ -2458,6 +2588,7 @@ impl MetalCommandPipeline {
             frame_ubo_ring: [None, None, None],
             draw_block_ring: [None, None, None],
             material_block_ring: [None, None, None],
+            light_list_ring: [None, None, None],
             in_flight_buffers: VecDeque::with_capacity(METAL_FRAMES_IN_FLIGHT),
             lit_pipeline_states: HashMap::new(),
             lit_blend_pipeline_states: HashMap::new(),
@@ -2476,6 +2607,10 @@ impl MetalCommandPipeline {
             shadows_enabled: true,
             reflections_enabled: true,
             reflections_history_valid: false,
+            local_lights_enabled: true,
+            light_table: crate::renderer::LightTable::with_capacity(crate::renderer::MAX_LIGHTS),
+            shadow_cascades: 3,
+            tonemapping_enabled: true,
             msaa_samples,
             msaa_color_attachment: None,
             frame_depth_stencil: None,
@@ -2951,6 +3086,70 @@ impl MetalCommandPipeline {
             }
         }
         Ok(buf)
+    }
+
+    /// Builds the per-draw Forward+ light-list ring buffer (B-086). Each draw
+    /// gets a `[count, idx0, ...]` segment of packed light indices whose range
+    /// sphere intersects the mesh's world bounding sphere. Returns `None` when
+    /// per-object culling is disabled or no lights are active.
+    fn stage_light_list_ring(
+        &mut self,
+        ring_idx: usize,
+        draws: &[MetalFrameDraw],
+    ) -> Result<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, Vec<usize>)>, RendererError> {
+        if !self.forward_plus_enabled || self.pipeline.light_table.len() == 0 {
+            return Ok(None);
+        }
+        let mut lights = [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS];
+        let light_count = self.pipeline.light_table.pack(&mut lights);
+        if light_count == 0 {
+            return Ok(None);
+        }
+        let mut offsets = Vec::with_capacity(draws.len());
+        let mut packed: Vec<u32> = Vec::new();
+        for draw in draws {
+            let bounds = self
+                .mesh_bounds
+                .get(draw.slot_idx)
+                .copied()
+                .unwrap_or(crate::common::BoundingSphere {
+                    center: glam::Vec3::ZERO,
+                    radius: 0.0,
+                });
+            offsets.push(packed.len() * 4);
+            let list =
+                crate::forward_plus::cull_object_lights(bounds, &lights, light_count);
+            packed.push(list.len() as u32);
+            for idx in list {
+                packed.push(idx as u32);
+            }
+        }
+        if packed.is_empty() {
+            packed.push(0);
+            offsets.push(0);
+        }
+        let needed_bytes = packed.len() * 4;
+        let needs_alloc = match &self.light_list_ring[ring_idx] {
+            Some((cap_bytes, _)) => *cap_bytes < needed_bytes,
+            None => true,
+        };
+        if needs_alloc {
+            let alloc_bytes = needed_bytes.next_power_of_two().max(256);
+            let buf = self.create_shared_buffer(alloc_bytes)?;
+            self.light_list_ring[ring_idx] = Some((alloc_bytes, buf));
+        }
+        let buf = self.light_list_ring[ring_idx]
+            .as_ref()
+            .expect("just allocated")
+            .1
+            .clone();
+        let base_ptr = buf.contents().as_ptr().cast::<u8>();
+        let bytes = bytemuck::cast_slice::<u32, u8>(&packed);
+        // SAFETY: `buf` was allocated with at least `packed.len() * 4` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base_ptr, bytes.len());
+        }
+        Ok(Some((buf, offsets)))
     }
 
     fn stage_material_block_ring(
@@ -3548,6 +3747,7 @@ impl MetalCommandPipeline {
         let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
         let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let mat_ring = self.stage_material_block_ring(ring_idx, draws)?;
+        let light_list_ring = self.stage_light_list_ring(ring_idx, draws)?;
         let pipeline_state = self.lit_pipeline_state(sample_count)?;
         let depth_state = self.depth_stencil_state()?.clone();
         let has_blend = draws.iter().any(|d| d.is_blend);
@@ -3729,6 +3929,13 @@ impl MetalCommandPipeline {
                         (i * METAL_MAT_BLOCK_STRIDE) as NSUInteger,
                         5,
                     );
+                }
+
+                // Forward+ per-object light list (B-086): one packed
+                // [count, idx0..] segment per draw in the shared ring buffer.
+                if let Some((ref light_ring, light_offsets)) = light_list_ring {
+                    let base = light_offsets[i] as NSUInteger;
+                    encoder.setFragmentBuffer_offset_atIndex(Some(light_ring), base, 6);
                 }
 
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(

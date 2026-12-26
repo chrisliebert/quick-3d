@@ -191,6 +191,14 @@ pub struct RenderStats {
     pub reflections_pass_rendered: bool,
     pub ray_tracing_active: bool,
     pub msaa_samples: u32,
+    pub active_lights: usize,
+    pub shadow_cascades: u32,
+    pub hdr_target: bool,
+    pub reflection_probes: usize,
+    pub lod_selections: usize,
+    pub auto_batches: usize,
+    /// Forward+ clustered light culling active for the frame.
+    pub forward_plus: bool,
 }
 
 /// Renderer errors that can occur without a Vulkan device (CPU-side validation).

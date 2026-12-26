@@ -9,7 +9,29 @@ layout(location = 4) in vec4 fragTangent;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D diffuseTex;
-layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+layout(set = 0, binding = 1) uniform sampler2DArray shadowMap;
+
+struct LightUniforms {
+    // xyz = world position, w = range (<= 0 disables the slot)
+    vec4 position;
+    // rgb = color, w = intensity
+    vec4 color;
+    // xyz = spot direction, w = type (0 = point, 1 = spot)
+    vec4 direction;
+    // x = cos(inner cone), y = cos(outer cone)
+    vec4 spot;
+};
+
+struct LocalShadowUniforms {
+    // xyz = light position, w = far plane (light range)
+    vec4 positionFar;
+    // x = base cube-array layer, y = face count (6 point / 1 spot), z = near plane, w = shadows enabled
+    vec4 params;
+    // spot light-space matrix (spot only)
+    mat4 spotMatrix;
+    // cube-face view-projection matrices (GL face convention, point lights only)
+    mat4 faceMatrices[6];
+};
 
 layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 projection;
@@ -22,7 +44,20 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     // xy = viewport size, zw = inverse viewport size
     vec4 viewport;
     mat4 invViewProj;
+    // x = local lights enabled, y = active light count
+    vec4 lightParams;
+    LightUniforms lights[16];
+    mat4 cascadeLightSpace[3];
+    // xyz = cascade split end distances from the camera, w = cascade count
+    vec4 cascadeSplits;
+    // xyz = probe position, w = probe radius (0 disables probe blending)
+    vec4 probePosition;
+    LocalShadowUniforms localShadows[16];
 } ubo;
+
+// Local-light shadow depth atlas (one cube per point light, one face per spot light)
+layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
+
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
 layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
@@ -40,6 +75,14 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
 layout(set = 1, binding = 1) uniform sampler2D sceneHistoryColor;
 layout(set = 1, binding = 2) uniform sampler2D sceneHistoryDepth;
+layout(set = 1, binding = 3) uniform samplerCube reflectionProbe;
+
+// Forward+ per-tile light lists ([count, idx0, ...] per 16x16 tile), filled by
+// the compute pass in vulkan_light_cull.comp. Unbound (length 0) when
+// Forward+ culling is disabled.
+layout(std430, set = 1, binding = 4) readonly buffer TileLightLists {
+    uint lists[];
+} tileLists;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -70,7 +113,7 @@ const vec2 poissonDisk[16] = vec2[](
     vec2( 0.14383161, -0.14100790)
 );
 
-float shadowCalculation(vec4 fragLightSpacePos, vec3 normal, vec3 lightDir) {
+float shadowCalculationLayer(vec4 fragLightSpacePos, vec3 normal, vec3 lightDir, int layer) {
     vec3 projCoords = fragLightSpacePos.xyz / max(fragLightSpacePos.w, 0.0001);
     projCoords.xy = projCoords.xy * 0.5 + 0.5;
 
@@ -83,14 +126,104 @@ float shadowCalculation(vec4 fragLightSpacePos, vec3 normal, vec3 lightDir) {
     float currentDepth = projCoords.z;
     float bias = max(0.0015 * (1.0 - dot(normal, lightDir)), 0.00035);
 
-    vec2 texelSize = 1.0 / vec2(textureSize(shadowMap, 0));
+    vec2 texelSize = 1.0 / vec2(textureSize(shadowMap, 0).xy);
     float shadow = 0.0;
     float filterRadius = 2.0;
     for (int i = 0; i < 16; ++i) {
-        float pcfDepth = texture(shadowMap, projCoords.xy + poissonDisk[i] * texelSize * filterRadius).r;
+        float pcfDepth = texture(shadowMap, vec3(projCoords.xy + poissonDisk[i] * texelSize * filterRadius, float(layer))).r;
         shadow += (currentDepth - bias) > pcfDepth ? 1.0 : 0.0;
     }
     return shadow / 16.0;
+}
+
+// Selects the cascade covering the fragment's view depth and runs PCF on that layer.
+// With a single cascade this is the original light-space lookup.
+float shadowCalculation(vec4 fragLightSpacePos, vec3 normal, vec3 lightDir, vec3 worldPos) {
+    int cascadeCount = int(clamp(ubo.cascadeSplits.w, 1.0, 3.0));
+    if (cascadeCount <= 1) {
+        return shadowCalculationLayer(fragLightSpacePos, normal, lightDir, 0);
+    }
+    float dist = abs((ubo.view * vec4(worldPos, 1.0)).z);
+    int layer = cascadeCount - 1;
+    for (int i = 0; i < cascadeCount; ++i) {
+        if (dist <= ubo.cascadeSplits[i]) {
+            layer = i;
+            break;
+        }
+    }
+    vec4 lightPos = ubo.cascadeLightSpace[layer] * vec4(worldPos, 1.0);
+    return shadowCalculationLayer(lightPos, normal, lightDir, layer);
+}
+
+// Recovers the linear view-space distance from a depth-attachment sample written with
+// perspective_rh_gl * vulkan_clip (near/far per light).
+float localShadowLinearDepth(float ndc, float near, float far) {
+    float z = 2.0 * ndc - 1.0;
+    return 2.0 * near * far / (z * (near - far) + far + near);
+}
+
+// Point-light shadow: 3x3 PCF around the fragment-to-light direction in the light's cube.
+float pointLocalShadow(int i, vec3 worldPos) {
+    vec3 toLight = ubo.localShadows[i].positionFar.xyz - worldPos;
+    float dist = length(toLight);
+    vec3 dir = toLight / max(dist, 1e-4);
+    float layer = ubo.localShadows[i].params.x;
+    float near = ubo.localShadows[i].params.z;
+    float far = ubo.localShadows[i].params.w > 0.5 ? ubo.localShadows[i].positionFar.w : 1.0;
+    float bias = 0.02 * far;
+    float shadow = 0.0;
+    // Offset the sampling direction on a small tangent disc.
+    vec3 tangent = normalize(cross(dir, abs(dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 bitangent = cross(dir, tangent);
+    float radius = 1.5 / float(textureSize(localShadowCube, 0).x);
+    for (int k = 0; k < 9; ++k) {
+        vec2 o = poissonDisk[k] * radius;
+        vec3 sampleDir = normalize(dir + tangent * o.x + bitangent * o.y);
+        float ndc = texture(localShadowCube, vec4(sampleDir, layer)).r;
+        float occluder = localShadowLinearDepth(ndc, near, far);
+        shadow += (dist - bias) > occluder ? 1.0 : 0.0;
+    }
+    return shadow / 9.0;
+}
+
+// Spot-light shadow: the spot's single face is addressed by synthesizing the +X cube-face
+// direction from the light-space UV so any cone angle works.
+float spotLocalShadow(int i, vec3 worldPos) {
+    vec4 ls = ubo.localShadows[i].spotMatrix * vec4(worldPos, 1.0);
+    vec3 ndc = ls.xyz / max(ls.w, 1e-6);
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z > 1.0) {
+        return 0.0;
+    }
+    float s = ndc.x * 0.5 + 0.5;
+    float t = ndc.y * 0.5 + 0.5;
+    vec3 dir = vec3(1.0, -(2.0 * t - 1.0), -(2.0 * s - 1.0));
+    float layer = ubo.localShadows[i].params.x;
+    float near = ubo.localShadows[i].params.z;
+    float far = ubo.localShadows[i].positionFar.w;
+    vec3 toLight = ubo.localShadows[i].positionFar.xyz - worldPos;
+    float dist = length(toLight);
+    float bias = 0.02 * far;
+    float shadow = 0.0;
+    float radius = 1.5 / float(textureSize(localShadowCube, 0).x);
+    for (int k = 0; k < 9; ++k) {
+        vec2 o = poissonDisk[k] * radius;
+        vec3 sampleDir = vec3(1.0, -(2.0 * (t + o.y) - 1.0), -(2.0 * (s + o.x) - 1.0));
+        float ndcDepth = texture(localShadowCube, vec4(sampleDir, layer)).r;
+        float occluder = localShadowLinearDepth(ndcDepth, near, far);
+        shadow += (dist - bias) > occluder ? 1.0 : 0.0;
+    }
+    return shadow / 9.0;
+}
+
+// 1.0 = fully shadowed, 0.0 = lit.
+float localShadow(int i, vec3 worldPos) {
+    if (ubo.localShadows[i].params.w < 0.5) {
+        return 0.0;
+    }
+    if (ubo.lights[i].direction.w > 0.5) {
+        return spotLocalShadow(i, worldPos);
+    }
+    return pointLocalShadow(i, worldPos);
 }
 
 float distributionGGX(vec3 N, vec3 H, float roughness) {
@@ -115,6 +248,71 @@ float geometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Direct point/spot light radiance using the same Cook-Torrance BRDF as the sun.
+// Attenuation is inverse-square with a smooth range cutoff.
+vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
+                            float metallic, vec3 worldPos, vec3 F0);
+
+vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, vec3 worldPos) {
+    vec3 acc = vec3(0.0);
+    if (ubo.lightParams.x < 0.5) {
+        return acc;
+    }
+    int count = clamp(int(ubo.lightParams.y), 0, 16);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+    // Forward+ tile light list: iterate only indices whose light range sphere
+    // intersects this 16x16 tile's frustum.
+    if (tileLists.lists.length() > 0u) {
+        uint tileX = uint(gl_FragCoord.x) / 16u;
+        uint tileY = uint(gl_FragCoord.y) / 16u;
+        uint gridX = (uint(ubo.viewport.x) + 15u) / 16u;
+        uint base = (tileY * gridX + tileX) * 32u;
+        uint tileCount = min(tileLists.lists[base], 16u);
+        for (uint t = 0u; t < tileCount; ++t) {
+            int i = int(tileLists.lists[base + 1u + t]);
+            if (i >= count) { continue; }
+            acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+        }
+        return acc;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+    }
+    return acc;
+}
+
+vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
+                            float metallic, vec3 worldPos, vec3 F0) {
+        float range = ubo.lights[i].position.w;
+        if (range <= 0.0) {
+            return vec3(0.0);
+        }
+        vec3 toLight = ubo.lights[i].position.xyz - worldPos;
+        float dist = max(length(toLight), 1e-4);
+        vec3 L = toLight / dist;
+        float cutoff = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+        float attenuation = cutoff * cutoff / max(dist * dist, 1e-4);
+
+        float spotAtten = 1.0;
+        if (ubo.lights[i].direction.w > 0.5) {
+            float cosAngle = dot(-L, ubo.lights[i].direction.xyz);
+            spotAtten = smoothstep(ubo.lights[i].spot.y, ubo.lights[i].spot.x, cosAngle);
+        }
+
+        vec3 H = normalize(V + L);
+        float NdotL = max(dot(N, L), 0.0);
+        float NDF = distributionGGX(N, H, roughness);
+        float G = geometrySmith(N, V, L, roughness);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
+        float shadow = 1.0 - localShadow(i, worldPos);
+        return (kD * albedo / PI + specular) * ubo.lights[i].color.rgb * ubo.lights[i].color.w
+             * attenuation * spotAtten * NdotL * shadow;
 }
 
 mat4 vulkanClipMatrix() {
@@ -223,6 +421,16 @@ vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
     return mix(fallback, hitColor, hitWeight);
 }
 
+// Narkowicz ACES filmic approximation (linear input, linear output in [0, 1]).
+vec3 acesTonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 void main() {
     vec2 uv = fragTexCoord * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
     vec3 matColor = pcs.materialDiffuse.rgb;
@@ -284,11 +492,12 @@ void main() {
 
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     float NdotL = max(dot(N, L), 0.0);
-    float shadow = (ubo.lightPos.w > 0.5) ? shadowCalculation(fragPosLightSpace, N, L) : 0.0;
+    float shadow = (ubo.lightPos.w > 0.5) ? shadowCalculation(fragPosLightSpace, N, L, fragWorldPos) : 0.0;
 
     // Direct sun radiance
     vec3 sunRadiance = vec3(2.45, 2.38, 2.25);
     vec3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
+    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
     // Procedural sky/ground hemisphere IBL (matches daytime procedural skybox)
     float up = N.y * 0.5 + 0.5;
@@ -308,11 +517,23 @@ void main() {
         if (ssrWeight > 0.02) {
             reflected = mix(env, traceScreenSpaceReflection(fragWorldPos, R, env), ssrWeight);
         }
+        // Baked probe radiance takes over from SSR as roughness rises.
+        if (ubo.probePosition.w > 0.0) {
+            float probeDist = length(fragWorldPos - ubo.probePosition.xyz);
+            float inside = 1.0 - smoothstep(ubo.probePosition.w * 0.6, ubo.probePosition.w, probeDist);
+            vec3 probeColor = textureLod(reflectionProbe, R, roughness * 4.0).rgb;
+            reflected = mix(reflected, probeColor, smoothstep(0.15, 0.75, roughness) * inside);
+        }
         // Roughness widens the reflection toward the diffuse irradiance.
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
 
     vec3 color = diffuseIBL + specIBL + Lo;
-    outColor = vec4(color, outAlpha);
+    // Lighting above is linear HDR; compress to display range when tonemapping is on.
+    if (ubo.lightParams.z > 0.5) {
+        color = acesTonemap(color);
+    }
+    outColor = vec4(max(color, vec3(0.0)), outAlpha);
 }
+

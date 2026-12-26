@@ -65,6 +65,60 @@ pub(crate) trait RendererBackend {
     fn is_skybox_enabled(&self) -> bool;
     fn set_shadows_enabled(&mut self, enabled: bool);
     fn is_shadows_enabled(&self) -> bool;
+    fn set_local_lights_enabled(&mut self, enabled: bool);
+    fn is_local_lights_enabled(&self) -> bool;
+    fn set_forward_plus_enabled(&mut self, _enabled: bool) {}
+    fn is_forward_plus_enabled(&self) -> bool {
+        false
+    }
+    fn set_local_light_shadows_enabled(&mut self, _enabled: bool) {}
+    fn is_local_light_shadows_enabled(&self) -> bool {
+        false
+    }
+    fn set_shadow_cascades(&mut self, cascades: u32) {
+        let _ = cascades;
+    }
+    fn shadow_cascade_count(&self) -> u32 {
+        1
+    }
+    fn set_tonemapping_enabled(&mut self, _enabled: bool) {}
+    fn is_tonemapping_enabled(&self) -> bool {
+        true
+    }
+    fn set_auto_instancing_enabled(&mut self, _enabled: bool) {}
+    fn is_auto_instancing_enabled(&self) -> bool {
+        true
+    }
+    fn add_reflection_probe(
+        &mut self,
+        _position: glam::Vec3,
+        _radius: f32,
+    ) -> Result<crate::renderer::ReflectionProbeId, RendererError> {
+        Err(RendererError::VulkanError(
+            "reflection probes are not supported on this backend".to_string(),
+        ))
+    }
+    fn remove_reflection_probe(&mut self, _id: crate::renderer::ReflectionProbeId) -> bool {
+        false
+    }
+    fn bake_reflection_probes(
+        &mut self,
+        _shader: &Shader,
+        _camera: &Camera,
+        _scene_graph: &mut SceneGraph,
+        _mesh_infos: &[MeshRenderInfo],
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+    fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize>;
+    fn remove_light(&mut self, id: usize) -> bool;
+    fn set_light_transform(
+        &mut self,
+        id: usize,
+        position: glam::Vec3,
+        direction: glam::Vec3,
+    ) -> bool;
+    fn light_count(&self) -> usize;
     fn set_reflections_enabled(&mut self, enabled: bool);
     fn is_reflections_enabled(&self) -> bool;
     fn set_ray_tracing_enabled(&mut self, enabled: bool);
@@ -143,6 +197,9 @@ mod tests {
         skybox: bool,
         shadows: bool,
         reflections: bool,
+        local_lights: bool,
+        local_light_shadows: bool,
+        lights: crate::renderer::LightTable,
         bounds: BoundingSphere,
         instances: usize,
         overlays: usize,
@@ -181,6 +238,40 @@ mod tests {
         }
         fn is_shadows_enabled(&self) -> bool {
             self.shadows
+        }
+
+        fn set_forward_plus_enabled(&mut self, _enabled: bool) {}
+        fn is_forward_plus_enabled(&self) -> bool {
+            true
+        }
+        fn set_local_light_shadows_enabled(&mut self, enabled: bool) {
+            self.local_light_shadows = enabled;
+        }
+        fn is_local_light_shadows_enabled(&self) -> bool {
+            self.local_light_shadows
+        }
+        fn set_local_lights_enabled(&mut self, enabled: bool) {
+            self.local_lights = enabled;
+        }
+        fn is_local_lights_enabled(&self) -> bool {
+            self.local_lights
+        }
+        fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize> {
+            self.lights.add(light)
+        }
+        fn remove_light(&mut self, id: usize) -> bool {
+            self.lights.remove(id)
+        }
+        fn set_light_transform(
+            &mut self,
+            id: usize,
+            position: glam::Vec3,
+            direction: glam::Vec3,
+        ) -> bool {
+            self.lights.set_transform(id, position, direction)
+        }
+        fn light_count(&self) -> usize {
+            self.lights.len()
         }
         fn set_reflections_enabled(&mut self, enabled: bool) {
             self.reflections = enabled;
@@ -285,6 +376,9 @@ mod tests {
             skybox: true,
             shadows: true,
             reflections: true,
+            local_lights: true,
+            local_light_shadows: true,
+            lights: crate::renderer::LightTable::with_capacity(crate::renderer::MAX_LIGHTS),
             bounds: BoundingSphere {
                 center: glam::Vec3::ZERO,
                 radius: 1.0,
@@ -309,6 +403,27 @@ mod tests {
         assert!(backend.is_reflections_enabled());
         backend.set_reflections_enabled(false);
         assert!(!backend.is_reflections_enabled());
+
+        // Local lights default on and round-trip through the backend contract.
+        assert!(backend.is_local_lights_enabled());
+        backend.set_local_lights_enabled(false);
+        assert!(!backend.is_local_lights_enabled());
+        backend.set_local_lights_enabled(true);
+        assert!(backend.is_local_lights_enabled());
+        // Local-light shadows default on and round-trip through the backend contract.
+        assert!(backend.is_local_light_shadows_enabled());
+        backend.set_local_light_shadows_enabled(false);
+        assert!(!backend.is_local_light_shadows_enabled());
+        backend.set_local_light_shadows_enabled(true);
+        assert!(backend.is_local_light_shadows_enabled());
+        assert_eq!(backend.light_count(), 0);
+        let id = backend
+            .add_light(crate::renderer::Light::default())
+            .unwrap();
+        assert_eq!(backend.light_count(), 1);
+        assert!(backend.set_light_transform(id, glam::Vec3::X, glam::Vec3::Y));
+        assert!(backend.remove_light(id));
+        assert_eq!(backend.light_count(), 0);
         backend.set_mesh_instances(0, &[Mat4::IDENTITY; 4]).unwrap();
         assert_eq!(backend.mesh_instance_count(0), 4);
     }

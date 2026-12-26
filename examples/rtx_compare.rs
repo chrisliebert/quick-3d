@@ -38,6 +38,7 @@ fn load_scene(filename: String) -> Scene {
 enum Cmd {
     Rt(bool),
     Refl(bool),
+    LocalShadows(bool),
     Shot(String),
     Quit,
 }
@@ -55,6 +56,8 @@ fn stdin_reader(tx: Sender<Cmd>) -> std::thread::JoinHandle<()> {
                 "rt off" | "rt false" | "nort" => Some(Cmd::Rt(false)),
                 "refl" | "refl on" | "refl true" => Some(Cmd::Refl(true)),
                 "refl off" | "refl false" | "noref" => Some(Cmd::Refl(false)),
+                "lshadows" | "lshadows on" | "lshadows true" => Some(Cmd::LocalShadows(true)),
+                "lshadows off" | "lshadows false" | "nolshadows" => Some(Cmd::LocalShadows(false)),
                 "quit" | "exit" => Some(Cmd::Quit),
                 _ if line.starts_with("shot ") => {
                     Some(Cmd::Shot(line["shot ".len()..].trim().to_string()))
@@ -110,10 +113,27 @@ fn main() {
     let target = bounds.center;
     let camera = Camera::look_at(1280.0, 720.0, eye, target);
 
+    // A warm point light over the beach so local-light shadows are visible:
+    // placed low and close to the chairs so the umbrella/chairs cast clear shadows.
+    let lamp_pos = bounds.center + Vec3::new(bounds.radius * 0.10, bounds.radius * 0.18, bounds.radius * 0.05);
+    let intensity = std::env::var("Q3D_LAMP_INTENSITY").ok().and_then(|v| v.parse().ok()).unwrap_or(40.0f32);
+    renderer
+        .add_point_light(lamp_pos, [1.0, 0.85, 0.6], intensity, bounds.radius * 0.6)
+        .expect("light table full");
+    if std::env::var_os("Q3D_NO_LOCAL_SHADOWS").is_some() {
+        renderer.set_local_light_shadows_enabled(false);
+    }
+    if std::env::var_os("Q3D_NO_FORWARD_PLUS").is_some() {
+        renderer.set_forward_plus_enabled(false);
+    }
+    if std::env::var_os("Q3D_NO_LOCAL_LIGHTS").is_some() {
+        renderer.set_local_lights_enabled(false);
+    }
     println!(
-        "READY rt_supported={} stats={:?}",
+        "READY rt_supported={} lights={} local_shadow_lights={:?}",
         renderer.is_ray_tracing_supported(),
-        renderer.stats()
+        renderer.light_count(),
+        renderer.stats().local_shadow_lights
     );
     std::io::stdout().flush().ok();
 
@@ -152,6 +172,15 @@ fn main() {
                 );
                 std::io::stdout().flush().ok();
             }
+            Ok(Cmd::LocalShadows(on)) => {
+                renderer.set_local_light_shadows_enabled(on);
+                println!(
+                    "CMD lshadows={} local_shadow_lights={}",
+                    on,
+                    renderer.stats().local_shadow_lights
+                );
+                std::io::stdout().flush().ok();
+            }
             Ok(Cmd::Shot(name)) => {
                 // Render several frames so SSR history and the RT accel
                 // structure settle before the capture.
@@ -180,4 +209,5 @@ fn main() {
     println!("DONE shot={}", last_shot.unwrap_or_default());
     std::io::stdout().flush().ok();
 }
+
 

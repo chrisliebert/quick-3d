@@ -464,6 +464,7 @@ impl Heightfield {
             name: "Heightfield".to_string(),
             vertices,
             indices,
+            lods: Vec::new(),
             material_index: 0,
             radius: sphere.radius,
             center: sphere.center.to_array(),

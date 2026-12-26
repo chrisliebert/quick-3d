@@ -37,6 +37,18 @@ struct FrameUniforms {
     float4 reflectionParams;
     float4 viewport;
     float4x4 invViewProj;
+    // x = local lights enabled, y = active light count
+    float4 lightParams;
+    LightUniforms lights[16];
+    // xyz = probe position, w = probe radius (0 disables probe blending;
+    // the Metal backend has no probe capture yet and always uploads 0)
+    float4 probePosition;};
+
+struct LightUniforms {
+    float4 position;   // xyz = world position, w = range
+    float4 color;      // rgb = color, w = intensity
+    float4 direction;  // xyz = spot direction, w = type (0 point, 1 spot)
+    float4 spot;       // x = cos(inner), y = cos(outer)
 };
 
 struct DrawBlock {
@@ -137,6 +149,66 @@ static float3 fresnelSchlick(float cosTheta, float3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// Accumulates direct point/spot light radiance using the same Cook-Torrance BRDF
+// as the sun. Attenuation is inverse-square with a smooth range cutoff.
+// When Forward+ per-object culling is active (lightParams.w > 0.5) the shader
+// iterates only the light indices listed in the per-draw `lightList` buffer.
+static float3 localLights(
+    float3 N, float3 V, float3 albedo, float roughness, float metallic,
+    constant FrameUniforms& uniforms, float3 fragWorldPos,
+    device const uint* lightList)
+{
+    float3 acc = float3(0.0);
+    if (uniforms.lightParams.x < 0.5) { return acc; }
+    int count = min(int(uniforms.lightParams.y), 16);
+    float3 F0 = mix(float3(0.04), albedo, metallic);
+    // Forward+ per-object culling: when lightParams.w > 0.5 and a light list
+    // is bound, iterate only that list ([count, idx0, idx1, ...]); otherwise
+    // iterate every packed light slot.
+    uint limit = (uniforms.lightParams.w > 0.5 && lightList != nullptr)
+        ? min(lightList[0], (uint)16)
+        : (uint)count;
+    for (uint t = 0u; t < limit; ++t) {
+        int i = (uniforms.lightParams.w > 0.5 && lightList != nullptr)
+            ? (int)lightList[1 + t]
+            : (int)t;
+        if (i >= count) { continue; }
+        constant LightUniforms& light = uniforms.lights[i];
+        float range = light.position.w;
+        if (range <= 0.0) { continue; }
+        float3 toLight = light.position.xyz - fragWorldPos;
+        float dist = max(length(toLight), 1e-4);
+        float3 L = toLight / dist;
+        float cutoff = saturate(1.0 - pow(dist / range, 4.0));
+        float attenuation = cutoff * cutoff / max(dist * dist, 1e-4);
+        float spotAtten = 1.0;
+        if (light.direction.w > 0.5) {
+            float cosAngle = dot(-L, light.direction.xyz);
+            spotAtten = smoothstep(light.spot.y, light.spot.x, cosAngle);
+        }
+        float3 H = normalize(V + L);
+        float NdotL = max(dot(N, L), 0.0);
+        float NDF = distributionGGX(N, H, roughness);
+        float G = geometrySmith(N, V, L, roughness);
+        float3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        float3 kD = (float3(1.0) - F) * (1.0 - metallic);
+        float3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
+        acc += (kD * albedo / PI + specular) * light.color.rgb * light.color.w
+             * attenuation * spotAtten * NdotL;
+    }
+    return acc;
+}
+
+// Narkowicz ACES filmic approximation (linear input, linear output in [0, 1]).
+static float3 acesTonemap(float3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 vertex VertexOut quick3d_lit_vertex(
     device const VertexPbr* vertices [[buffer(0)]],
     device const float4x4* instance_models [[buffer(1)]],
@@ -190,7 +262,8 @@ fragment half4 quick3d_lit_fragment(
     texture2d<float> sceneHistoryDepth [[texture(7)]],
     sampler diffuseSampler [[sampler(0)]],
     sampler shadowSampler [[sampler(1)]],
-    sampler skyboxSampler [[sampler(2)]])
+    sampler skyboxSampler [[sampler(2)]],
+    device const uint* lightList [[buffer(6)]])
 {
     float2 uv = in.uv * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
     float3 matColor = draw.diffuse.rgb;
@@ -258,7 +331,7 @@ fragment half4 quick3d_lit_fragment(
 
     float3 sunRadiance = float3(2.45, 2.38, 2.25);
     float3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
-
+    Lo += localLights(N, V, albedo, roughness, metallic, uniforms, in.worldPos, lightList);
     float up = N.y * 0.5 + 0.5;
     float3 skyColor = float3(0.45, 0.62, 0.85);
     float3 groundColor = float3(0.28, 0.25, 0.21);
@@ -312,12 +385,17 @@ fragment half4 quick3d_lit_fragment(
             }
             reflected = mix(env, mix(env, hitColor, hitWeight), ssrWeight);
         }
+        // Baked probe radiance would blend in here by roughness (see vulkan.frag);
+        // probePosition.w is always 0 on Metal until probe capture lands.
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
     float3 color = diffuseIBL + specIBL + Lo;
+    if (uniforms.lightParams.z > 0.5) {
+        color = acesTonemap(color);
+    }
 
-    return half4(half3(color), half(outAlpha));
+    return half4(half3(max(color, float3(0.0))), half(outAlpha));
 }
 "#;
 

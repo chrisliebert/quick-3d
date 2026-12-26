@@ -399,8 +399,8 @@ fn create_rt_buffer(
         req.memory_type_bits,
         properties,
     )?;
-    let mut flags = vk::MemoryAllocateFlagsInfo::default()
-        .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(mem_type);
@@ -431,7 +431,8 @@ fn upload_rt_buffer(
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
     unsafe {
-        let ptr = device.map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+        let ptr =
+            device.map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
         if !bytes.is_empty() {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         }
@@ -539,9 +540,10 @@ impl VulkanRayTracing {
             self.dirty = false;
             return Ok(());
         }
-        let loader = self.as_loader.as_ref().ok_or_else(|| {
-            RendererError::VulkanError("ray tracing loader missing".to_string())
-        })?;
+        let loader = self
+            .as_loader
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("ray tracing loader missing".to_string()))?;
 
         let storage_as = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -664,8 +666,8 @@ impl VulkanRayTracing {
         let mut vk_instances = Vec::with_capacity(packed.instances.len());
         for inst in &packed.instances {
             let blas = self.blas[inst.blas_index as usize].handle;
-            let addr_info =
-                vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(blas);
+            let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(blas);
             let blas_addr = unsafe { loader.get_acceleration_structure_device_address(&addr_info) };
             vk_instances.push(vk::AccelerationStructureInstanceKHR {
                 transform: to_vk_transform(inst.transform),
@@ -855,9 +857,8 @@ impl VulkanRayTracing {
         let diffuse = self.diffuse.as_ref().unwrap();
         let transforms = self.transforms.as_ref().unwrap();
         let tlas_handles = [tlas.handle];
-        let mut as_write =
-            vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                .acceleration_structures(&tlas_handles);
+        let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(&tlas_handles);
         let pos_info = [vk::DescriptorBufferInfo::default()
             .buffer(positions.buffer)
             .offset(0)
@@ -943,6 +944,7 @@ mod tests {
                 },
             ],
             indices: vec![0, 1, 2],
+            lods: Vec::new(),
             material_index: 0,
             radius: 1.0,
             center: [0.0, 0.0, 0.0],

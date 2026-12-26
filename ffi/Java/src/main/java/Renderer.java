@@ -124,6 +124,14 @@ public class Renderer extends Quick3DNativeWrapper {
 		return quick3dwrapper.renderer_is_ray_tracing_supported(requireOpen());
 	}
 
+	public void setForwardPlusEnabled(boolean enabled) {
+		quick3dwrapper.renderer_set_forward_plus_enabled(requireOpen(), enabled);
+	}
+
+	public boolean isForwardPlusEnabled() {
+		return quick3dwrapper.renderer_is_forward_plus_enabled(requireOpen());
+	}
+
 	private long requireOpen() {
 		if (data == 0) {
 			throw new IllegalStateException("Renderer has already been disposed");

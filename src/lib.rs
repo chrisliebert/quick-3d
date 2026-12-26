@@ -17,11 +17,14 @@ pub mod export;
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi_handles;
 pub mod formats;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod forward_plus;
 #[cfg(feature = "gamepad")]
 pub mod gamepad;
 pub mod heightfield;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod input;
+pub mod lod;
 pub mod objloader;
 #[cfg(not(target_arch = "wasm32"))]
 mod raytracing;

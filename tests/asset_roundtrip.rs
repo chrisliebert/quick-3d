@@ -460,10 +460,12 @@ fn native_binary_formats_preserve_what_their_wire_format_allows() {
         assert!(actual.indices.is_empty());
     }
 
-    // Q3D2 cache: stores indices too, so triangles survive exactly.
+    // Q3D3 cache (written by `write_q3d2`): stores indices and LOD buffers,
+    // so triangles survive exactly.
     let mut q3d2 = Vec::new();
-    source.write_q3d2(&mut q3d2).expect("write Q3D2");
-    let cached = Scene::read_q3d2_body(&mut &q3d2[4..]).expect("read Q3D2");
+    source.write_q3d2(&mut q3d2).expect("write Q3D3");
+    assert!(q3d2.starts_with(b"Q3D3"));
+    let cached = Scene::read_q3d3_body(&mut &q3d2[4..]).expect("read Q3D3");
     assert_geometry_matches(&source, &cached);
     for (expected, actual) in source.meshes.iter().zip(&cached.meshes) {
         assert_eq!(actual.name, expected.name);

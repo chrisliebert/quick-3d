@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
@@ -16,6 +16,8 @@ use crate::common::{ImageBlob, Material, Mesh, Vertex8f32};
 use crate::objloader::{load_obj_scene, resolve_model_path};
 
 const Q3D2_MAGIC: &[u8; 4] = b"Q3D2";
+/// Q3D3 = Q3D2 + per-mesh LOD index buffers (B-094). Q3D2 caches remain readable.
+const Q3D3_MAGIC: &[u8; 4] = b"Q3D3";
 const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCENE_ITEMS: usize = 1_000_000;
@@ -273,6 +275,7 @@ impl Scene {
                 name,
                 vertices,
                 indices: Vec::new(),
+                lods: Vec::new(),
                 material_index,
                 radius,
                 center,
@@ -339,12 +342,12 @@ impl Scene {
         Ok(())
     }
 
-    /// Write fast native Q3D2 binary cache (supports indexed meshes + bulk slice I/O).
+    /// Write fast native Q3D3 binary cache (supports indexed meshes, LODs + bulk slice I/O).
     ///
     /// The material record currently stores only name, diffuse color, and
     /// diffuse texture name; newer PBR/alpha fields are not serialized.
     pub fn write_q3d2<W: Write>(&self, w: &mut W) -> Result<(), SceneError> {
-        w.write_all(Q3D2_MAGIC)?;
+        w.write_all(Q3D3_MAGIC)?;
         write_u32_le(w, to_u32_len(self.materials.len(), "material count")?)?;
         for mat in &self.materials {
             write_string_le(w, &mat.name)?;
@@ -369,6 +372,12 @@ impl Scene {
             w.write_all(bytemuck::cast_slice(&mesh.vertices))?;
             write_u64_le(w, mesh.indices.len() as u64)?;
             w.write_all(bytemuck::cast_slice(&mesh.indices))?;
+            write_u32_le(w, to_u32_len(mesh.lods.len(), "lod count")?)?;
+            for lod in &mesh.lods {
+                write_u64_le(w, lod.indices.len() as u64)?;
+                w.write_all(bytemuck::cast_slice(&lod.indices))?;
+                w.write_all(&lod.ratio.to_le_bytes())?;
+            }
         }
 
         write_u32_le(w, to_u32_len(self.images.len(), "image count")?)?;
@@ -382,8 +391,18 @@ impl Scene {
         Ok(())
     }
 
-    /// Read fast native Q3D2 binary cache (after the 4-byte magic header).
+    /// Read fast native Q3D2/Q3D3 binary cache (after the 4-byte magic header).
+    /// `with_lods` selects the Q3D3 layout; legacy Q3D2 caches load without LODs.
     pub fn read_q3d2_body<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
+        Self::read_q3d_body(r, false)
+    }
+
+    /// Read a Q3D3 body (Q3D2 layout plus per-mesh LOD index buffers).
+    pub fn read_q3d3_body<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
+        Self::read_q3d_body(r, true)
+    }
+
+    fn read_q3d_body<R: Read>(r: &mut R, with_lods: bool) -> Result<Scene, SceneError> {
         let num_materials = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "material count")?;
         let mut materials = Vec::with_capacity(num_materials);
         for _ in 0..num_materials {
@@ -431,11 +450,27 @@ impl Scene {
             let num_indices = check_len(read_u64_le(r)?, MAX_INDICES, "index count")?;
             let mut indices = vec![0u32; num_indices];
             r.read_exact(bytemuck::cast_slice_mut(&mut indices))?;
+            let mut lods = Vec::new();
+            if with_lods {
+                let num_lods = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "lod count")?;
+                for _ in 0..num_lods {
+                    let n = check_len(read_u64_le(r)?, MAX_INDICES, "lod index count")?;
+                    let mut lod_indices = vec![0u32; n];
+                    r.read_exact(bytemuck::cast_slice_mut(&mut lod_indices))?;
+                    let mut rb = [0u8; 4];
+                    r.read_exact(&mut rb)?;
+                    lods.push(crate::lod::MeshLod {
+                        indices: lod_indices,
+                        ratio: f32::from_le_bytes(rb),
+                    });
+                }
+            }
 
             meshes.push(Mesh {
                 name,
                 vertices,
                 indices,
+                lods,
                 material_index,
                 radius,
                 center,
@@ -460,12 +495,33 @@ impl Scene {
         })
     }
 
+    /// Decode a binary scene from an in-memory buffer (magic-dispatched).
+    pub fn from_binary_bytes(bytes: &[u8]) -> Result<Scene, SceneError> {
+        let mut reader = Cursor::new(bytes);
+        let mut magic = [0u8; 4];
+        if reader.read_exact(&mut magic).is_ok() {
+            if &magic == Q3D3_MAGIC {
+                return Self::read_q3d3_body(&mut reader);
+            }
+            if &magic == Q3D2_MAGIC {
+                return Self::read_q3d2_body(&mut reader);
+            }
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        Self::decode_from_reader(&mut reader)
+    }
+
     pub fn from_binary_file(filename: String) -> Result<Scene, SceneError> {
         let file = File::open(filename)?;
         let mut reader = BufReader::new(file);
         let mut magic = [0u8; 4];
-        if reader.read_exact(&mut magic).is_ok() && &magic == Q3D2_MAGIC {
-            return Self::read_q3d2_body(&mut reader);
+        if reader.read_exact(&mut magic).is_ok() {
+            if &magic == Q3D3_MAGIC {
+                return Self::read_q3d3_body(&mut reader);
+            }
+            if &magic == Q3D2_MAGIC {
+                return Self::read_q3d2_body(&mut reader);
+            }
         }
         reader.seek(SeekFrom::Start(0))?;
         Self::decode_from_reader(&mut reader)
@@ -535,7 +591,10 @@ impl Scene {
             }
         }
 
-        let scene = load_obj_scene(&resolved)?;
+        let mut scene = load_obj_scene(&resolved)?;
+        for mesh in &mut scene.meshes {
+            mesh.lods = crate::lod::generate_default_lods(mesh);
+        }
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -584,6 +643,7 @@ mod tests {
                     Vertex8f32::from_f64(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
                 ],
                 indices: vec![0, 1, 2],
+                lods: Vec::new(),
                 material_index: 0,
                 radius: 1.0,
                 center: [0.5, 0.5, 0.0],
@@ -632,9 +692,9 @@ mod tests {
         indexed
             .write_q3d2(&mut q3d2_buf)
             .expect("write_q3d2 failed");
-        assert!(q3d2_buf.starts_with(Q3D2_MAGIC));
+        assert!(q3d2_buf.starts_with(Q3D3_MAGIC));
 
-        let decoded_q3d2 = Scene::read_q3d2_body(&mut Cursor::new(&q3d2_buf[Q3D2_MAGIC.len()..]))
+        let decoded_q3d2 = Scene::read_q3d3_body(&mut Cursor::new(&q3d2_buf[Q3D3_MAGIC.len()..]))
             .expect("read_q3d2_body failed");
         assert_eq!(indexed, decoded_q3d2);
 
@@ -679,6 +739,57 @@ mod tests {
             Scene::read_q3d2_body(&mut Cursor::new(&oversized_q3d2)),
             Err(SceneError::Format(_))
         ));
+    }
+
+    #[test]
+    fn test_q3d3_lod_roundtrip_and_q3d2_dispatch() {
+        let mut scene = Scene {
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            images: Vec::new(),
+        };
+        let verts: Vec<crate::common::Vertex8f32> = (0..24)
+            .map(|i| crate::common::Vertex8f32 {
+                position: [i as f32, 0.0, (i % 3) as f32],
+                normal: [0.0, 1.0, 0.0],
+                texcoord: [0.0, 0.0],
+            })
+            .collect();
+        let indices: Vec<u32> = (0..72u32).map(|i| i % 24).collect();
+        scene.meshes.push(Mesh {
+            name: "lodded".to_string(),
+            vertices: verts,
+            indices,
+            lods: vec![
+                crate::lod::MeshLod {
+                    indices: vec![0, 1, 2, 3, 4, 5],
+                    ratio: 0.5,
+                },
+                crate::lod::MeshLod {
+                    indices: vec![6, 7, 8],
+                    ratio: 0.25,
+                },
+            ],
+            material_index: 0,
+            radius: 1.0,
+            center: [0.0; 3],
+            matrix: RefCell::new(Mat4::IDENTITY),
+        });
+        let mut buf = Vec::new();
+        scene.write_q3d2(&mut buf).expect("write");
+        assert!(buf.starts_with(Q3D3_MAGIC));
+        let decoded = Scene::from_binary_bytes(&buf).expect("read");
+        assert_eq!(decoded.meshes[0].lods.len(), 2);
+        assert_eq!(decoded.meshes[0].lods[0].indices, vec![0, 1, 2, 3, 4, 5]);
+        assert!((decoded.meshes[0].lods[1].ratio - 0.25).abs() < 1e-6);
+        // A truncated Q3D3 stream must fail rather than panic.
+        let mut truncated = buf.clone();
+        truncated.truncate(truncated.len() - 1);
+        assert!(Scene::from_binary_bytes(&truncated).is_err());
+        // Q3D2 dispatch stays wired: an empty legacy scene decodes.
+        let mut legacy = Q3D2_MAGIC.to_vec();
+        legacy.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(Scene::from_binary_bytes(&legacy).is_ok());
     }
 
     #[test]

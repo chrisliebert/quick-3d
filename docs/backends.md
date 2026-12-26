@@ -40,6 +40,8 @@ Key implementation details (all working today):
 * Hardware ray tracing: Vulkan BLAS/TLAS + ray-query shadows/reflections, toggled with `Renderer::set_ray_tracing_enabled` (default disabled). Requires `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`.
 * SIMD BVH frustum culling (`frustum_query 0.1.4` via `CullBvh`).
 
+Local lights, cascaded shadows, HDR + ACES tonemapping, reflection probes, mesh LOD, automatic instancing, and Forward+ tile light culling are documented in the [rendering features guide](rendering-features.md).
+
 See the [README](../README.md) for controls, asset formats, and shader recompilation.
 
 ---
