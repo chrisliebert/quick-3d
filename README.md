@@ -18,6 +18,17 @@ A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulk
 | ![Beach Scene Close-up with Directional Shadows](docs/screenshots/beach_shadows.png) | ![Bundled Test Scene with Skybox](docs/screenshots/test_scene.png) |
 | *16-sample Poisson PCF directional shadows and PBR BaseColor textures* | *`test.bin.gz` (`Suzanne`, `Torus`, `Cube.001`, `Plane`) with skybox & shadows* |
 
+### Hardware Ray Tracing & Reflections — On vs Off
+
+Same beach scene and camera in all four frames (Vulkan 1.2, 4x MSAA, `models/scene.obj`). Toggled at runtime with `renderer.set_ray_tracing_enabled(..)` and `renderer.set_reflections_enabled(..)`.
+
+| | Reflections Off | Reflections On |
+| :--- | :---: | :---: |
+| **Ray Tracing Off** | ![Ray tracing off, reflections off](docs/screenshots/rtx_off.png) | ![Ray tracing off, reflections on](docs/screenshots/reflections_on.png) |
+| **Ray Tracing On** | ![Ray tracing on, reflections off](docs/screenshots/rtx_on.png) | ![Ray tracing on, reflections on](docs/screenshots/rtx_on_reflections_on.png) |
+
+Ray tracing adds hardware ray-query lighting with contact shadows along geometric edges (fence rails, roofline, boat and chair outlines) — compare the top-left and bottom-left frames. Reflections add screen-space reflections across the water surface and reflective materials — compare the top-left and top-right frames. The bottom-right frame combines both.
+
 ---
 
 ## Features
@@ -146,7 +157,7 @@ assert!(!renderer.is_reflections_enabled());
 renderer.set_reflections_enabled(true);
 ```
 
-C ABI: `renderer_set_reflections_enabled` / `renderer_is_reflections_enabled`. `RenderStats::reflections_pass_rendered` reports whether the reflection path ran on the last frame.
+C ABI: `renderer_set_reflections_enabled` / `renderer_is_reflections_enabled`. `RenderStats::reflections_pass_rendered` reports whether the reflection path ran on the last frame. See [Hardware Ray Tracing & Reflections — On vs Off](#hardware-ray-tracing--reflections--on-vs-off) for a side-by-side comparison.
 
 ### Hardware Ray Tracing
 
@@ -160,7 +171,7 @@ if renderer.is_ray_tracing_supported() {
 }
 ```
 
-C ABI: `renderer_set_ray_tracing_enabled` / `renderer_is_ray_tracing_enabled` / `renderer_is_ray_tracing_supported`. `RenderStats::ray_tracing_active` is `true` when the last frame used the ray-query lit path.
+C ABI: `renderer_set_ray_tracing_enabled` / `renderer_is_ray_tracing_enabled` / `renderer_is_ray_tracing_supported`. `RenderStats::ray_tracing_active` is `true` when the last frame used the ray-query lit path. See [Hardware Ray Tracing & Reflections — On vs Off](#hardware-ray-tracing--reflections--on-vs-off) for a side-by-side comparison.
 
 If modifying Vulkan GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
 
