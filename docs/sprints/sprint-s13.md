@@ -6,11 +6,11 @@
 | Dates | 2026-12-27..2027-01-17 |
 | Capacity | 4 concurrent lanes |
 | Status | active |
-| Updated | 2026-12-27T08:04Z |
+| Updated | 2026-12-27T08:06Z |
 
 ## Progress
 
-- **Items:** 13 total — 10 done (77%), 1 claimed, 2 open (2 ready, 0 blocked)
+- **Items:** 13 total — 12 done (92%), 0 claimed, 1 open (1 ready, 0 blocked)
 
 ## Committed items
 
@@ -23,17 +23,17 @@
 | B-107 | P2 | core | done | core-worker-s13-L1 @ 2026-12-27T08:03Z | - | Further decompose src/backend/vulkan/mod.rs (9,854 lines, 216 unsafe hits) into swapchain, pipelines, shadows, textures, draw, and tests submodules, and remove duplicate cube_face_dir_up/spot_up_for_direction helpers (lines 2874/2886 vs renderer/types.rs:476/489). |
 | B-108 | P2 | core | done | core-worker-s13-L1 @ 2026-12-27T08:03Z | - | Move Vulkan-only structs (GpuMeshBuffer, GpuInstanceBuffer, Retired*, VulkanMaterial, VulkanTexture, VulkanCubemap) out of src/renderer/types.rs into src/backend/vulkan/resources.rs and break the DecodedRgba upward cycle from backend::vulkan back into renderer::types. |
 | B-109 | P2 | core | done | core-worker-s13-L1 @ 2026-12-27T08:04Z | - | Resolve the 26 cargo clippy --lib warnings and the unused variable other_thread warning in src/ffi/handles.rs:184 so default builds and tests stay warning-free. |
-| B-110 | P2 | core | claimed | core-worker-s13-L1 @ 2026-12-27T08:04Z | - | Audit the 24 non-test unwrap()/expect() call sites in src/backend/vulkan/mod.rs and propagate RendererError instead of panicking on recoverable Vulkan/device/image failures. |
+| B-110 | P2 | core | done | core-worker-s13-L1 @ 2026-12-27T08:05Z | - | Audit the 24 non-test unwrap()/expect() call sites in src/backend/vulkan/mod.rs and propagate RendererError instead of panicking on recoverable Vulkan/device/image failures. |
 | B-111 | P2 | ffi | done | ffi-worker-s13-L3 @ 2026-12-27T08:00Z | - | Expose or explicitly document S12 runtime APIs missing from the C ABI (bloom/SSAO/OIT toggles, shader_permutation_cache_stats, GPU skinning APIs), keeping quick3d.h (genbind) and Python/Java wrappers synchronized. |
 | B-112 | P2 | docs | done | docs-worker-s13-L4 @ 2026-12-27T08:00Z | - | Update the 61 stale flat src/*.rs path references in README.md and docs/*.md to the new src/{assets,backend/{vulkan,metal},ffi,platform,renderer,scene}/ folder layout. |
-| B-113 | P3 | core | open | - | ready | Move remaining top-level C ABI exports (obj2*, create_display, create_hidden_display, free_display, thread_*, window_*) out of src/lib.rs into src/ffi/ and regenerate quick3d.h via genbind. |
+| B-113 | P3 | core | done | core-worker-s13-L1 @ 2026-12-27T08:06Z | - | Move remaining top-level C ABI exports (obj2*, create_display, create_hidden_display, free_display, thread_*, window_*) out of src/lib.rs into src/ffi/ and regenerate quick3d.h via genbind. |
 | B-114 | P3 | tests | done | tests-worker-s13-L5 @ 2026-12-27T08:01Z | - | Add regression coverage for FFI invalid/null-handle non-panicking behavior, Vulkan local-shadow teardown (0 VUIDs), and wasm32 --no-default-features build gate in CI. |
 | B-115 | P3 | core | open | - | ready | Export remaining S12 runtime APIs in src/ffi/renderer.rs and regenerate quick3d.h (renderer_set/is_oit_enabled, renderer_set/is_local_light_shadows_enabled, renderer_shader_permutation_cache_stats, GPU skinning APIs using signatures in ffi/c-abi-coverage.md). |
 
 ## Streams
 
 - **build** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `.github/**`, `wercker.yml`
-- **core** (9 items: 6 done, 1 claimed, 2 open / 2 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
+- **core** (9 items: 8 done, 0 claimed, 1 open / 1 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
 - **docs** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
 - **ffi** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `quick3d.i`, `ffi/**`
 - **tests** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`

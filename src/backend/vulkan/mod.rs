@@ -1,6 +1,5 @@
 // Copyright(C) 2016-2026 Chris Liebert
 
-use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -394,12 +393,12 @@ impl VulkanState {
             .map_err(|e| RendererError::VulkanError(format!("Failed to load Vulkan: {}", e)))?;
 
         let required_extensions = ash_window::enumerate_required_extensions(raw_display)?;
-        let app_name = CString::new("quick3d").unwrap();
-        let engine_name = CString::new("quick3d-vulkan").unwrap();
+        let app_name = c"quick3d";
+        let engine_name = c"quick3d-vulkan";
         let app_info = vk::ApplicationInfo::default()
-            .application_name(&app_name)
+            .application_name(app_name)
             .application_version(vk::make_api_version(0, 0, 2, 0))
-            .engine_name(&engine_name)
+            .engine_name(engine_name)
             .engine_version(vk::make_api_version(0, 0, 2, 0))
             .api_version(vk::make_api_version(0, 1, 2, 0));
 
@@ -1101,7 +1100,9 @@ impl VulkanState {
                     pixels: vec![128, 128, 255, 255],
                 }],
             )?;
-            norm_batch.pop().expect("default normal texture")
+            norm_batch.pop().ok_or_else(|| {
+                RendererError::VulkanError("missing default normal texture".to_string())
+            })?
         };
 
         let textures: Vec<Option<VulkanTexture>> = upload_rgba_textures_batch(
@@ -1127,7 +1128,13 @@ impl VulkanState {
         .map(Some)
         .collect();
 
-        let white_view = textures[0].as_ref().unwrap().view;
+        let white_view = textures
+            .first()
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .ok_or_else(|| {
+                RendererError::VulkanError("missing default white texture".to_string())
+            })?;
         let mut materials: Vec<Option<VulkanMaterial>> = Vec::with_capacity(scene.materials.len());
         for mat in &scene.materials {
             let lookup = |name: &str, cs: TextureColorSpace| -> Option<usize> {
@@ -3711,7 +3718,9 @@ impl VulkanState {
                 self.record_local_shadow_pass(cmd, frame, &local_shadow_slots, mesh_infos);
             }
             if forward_plus_active {
-                let mapped = forward_plus_mapped.expect("forward+ buffer mapped");
+                let mapped = forward_plus_mapped.ok_or_else(|| {
+                    RendererError::VulkanError("forward+ buffer is not mapped".to_string())
+                })?;
                 // `ensure_forward_plus_buffer` allocates tile_count * STRIDE u32 words
                 // (= * 4 bytes); slice by that word count, not the byte count.
                 let words = tile_total * crate::forward_plus::TILE_LIST_STRIDE;

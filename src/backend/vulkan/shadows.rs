@@ -393,11 +393,11 @@ pub(super) fn create_shadow_graphics_pipeline(
     shader: &Shader,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.shadow_vertex_spv)?;
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
     let stages = [vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::VERTEX)
         .module(vert_mod)
-        .name(&entry_name)];
+        .name(entry_name)];
 
     let binding_desc = [
         vk::VertexInputBindingDescription::default()

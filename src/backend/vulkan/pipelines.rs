@@ -63,11 +63,11 @@ pub(super) fn create_forward_plus_pipeline(
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let module = create_shader_module(device, &words)?;
-    let entry = CString::new("main").unwrap();
+    let entry = c"main";
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
-        .name(&entry);
+        .name(entry);
     let set_layouts = [set_layout];
     let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
     let layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
@@ -629,17 +629,17 @@ pub(super) fn create_main_pipeline_with_modules(
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
-            .name(&entry_name),
+            .name(entry_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
-            .name(&entry_name),
+            .name(entry_name),
     ];
 
     let binding_desc = [
@@ -810,17 +810,17 @@ pub(super) fn create_rt_pipelines(
     let rt_frag = crate::raytracing::rt_fragment_spv_words()?;
     let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
     let frag_mod = create_shader_module(device, &rt_frag)?;
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
-            .name(&entry_name),
+            .name(entry_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
-            .name(&entry_name),
+            .name(entry_name),
     ];
 
     let binding_desc = [
@@ -1002,17 +1002,17 @@ pub(super) fn create_skybox_pipeline(
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.skybox_vertex_spv)?;
     let frag_mod = create_shader_module(device, &shader.skybox_fragment_spv)?;
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
-            .name(&entry_name),
+            .name(entry_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
-            .name(&entry_name),
+            .name(entry_name),
     ];
 
     let binding_desc = [vk::VertexInputBindingDescription::default()
@@ -1106,17 +1106,17 @@ pub(super) fn create_overlay_pipelines(
     let frag_words = bytes_to_spirv_words(OVERLAY_FRAG_SPV)?;
     let vert_mod = create_shader_module(device, &vert_words)?;
     let frag_mod = create_shader_module(device, &frag_words)?;
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
-            .name(&entry_name),
+            .name(entry_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
-            .name(&entry_name),
+            .name(entry_name),
     ];
 
     let binding_desc = [vk::VertexInputBindingDescription::default()

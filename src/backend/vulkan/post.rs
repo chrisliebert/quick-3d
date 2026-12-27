@@ -96,11 +96,11 @@ pub(crate) fn create_compute_pipeline_with_push(
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let module = create_shader_module(device, &words)?;
-    let entry = CString::new("main").unwrap();
+    let entry = c"main";
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
-        .name(&entry);
+        .name(entry);
     let set_layouts = [set_layout];
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -362,20 +362,32 @@ impl PostProcessResources {
             )?
         };
         let bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
-            allocated[0..BLOOM_MIP_LEVELS].try_into().unwrap();
+            allocated[0..BLOOM_MIP_LEVELS].try_into().map_err(|_| {
+                RendererError::VulkanError("unexpected bloom_down descriptor set count".to_string())
+            })?;
         let bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
             allocated[BLOOM_MIP_LEVELS..BLOOM_MIP_LEVELS * 2]
                 .try_into()
-                .unwrap();
+                .map_err(|_| {
+                    RendererError::VulkanError(
+                        "unexpected bloom_blur_h descriptor set count".to_string(),
+                    )
+                })?;
         let bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
             allocated[BLOOM_MIP_LEVELS * 2..BLOOM_MIP_LEVELS * 3]
                 .try_into()
-                .unwrap();
+                .map_err(|_| {
+                    RendererError::VulkanError(
+                        "unexpected bloom_blur_v descriptor set count".to_string(),
+                    )
+                })?;
         let ssao_base = BLOOM_MIP_LEVELS * 3;
         let ssao_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
             allocated[ssao_base..ssao_base + MAX_FRAMES_IN_FLIGHT]
                 .try_into()
-                .unwrap();
+                .map_err(|_| {
+                    RendererError::VulkanError("unexpected ssao descriptor set count".to_string())
+                })?;
         let composite_set = allocated[ssao_base + MAX_FRAMES_IN_FLIGHT];
 
         let mut ssao_uniform_buffers = [
@@ -1453,16 +1465,16 @@ pub(crate) fn create_oit_pipeline(
         .collect();
     let vert_mod = create_shader_module(device, vert_spv_words)?;
     let frag_mod = create_shader_module(device, &frag_words)?;
-    let entry_name = CString::new("main").unwrap();
+    let entry_name = c"main";
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
-            .name(&entry_name),
+            .name(entry_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
-            .name(&entry_name),
+            .name(entry_name),
     ];
 
     let binding_desc = [
