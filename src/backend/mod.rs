@@ -20,7 +20,9 @@ use crate::shader::Shader;
 #[cfg(target_os = "macos")]
 pub(crate) mod metal;
 #[cfg(target_os = "macos")]
-pub(crate) mod metal_shaders;
+pub(crate) use metal::shaders as metal_shaders;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod vulkan;
 
 /// Supported rendering backend families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -95,7 +97,9 @@ pub(crate) trait RendererBackend {
         (0, 0, 0)
     }
     /// Ordered compositor pass chain (B-091).
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_post_chain(&mut self, _chain: &[crate::renderer::PassNode]) {}
+    #[cfg(not(target_arch = "wasm32"))]
     fn post_chain(&self) -> Vec<crate::renderer::PassNode> {
         crate::renderer::default_post_chain()
     }
@@ -103,6 +107,7 @@ pub(crate) trait RendererBackend {
     fn is_auto_instancing_enabled(&self) -> bool {
         true
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn add_reflection_probe(
         &mut self,
         _position: glam::Vec3,
@@ -112,6 +117,7 @@ pub(crate) trait RendererBackend {
             "reflection probes are not supported on this backend".to_string(),
         ))
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn remove_reflection_probe(&mut self, _id: crate::renderer::ReflectionProbeId) -> bool {
         false
     }
@@ -124,6 +130,7 @@ pub(crate) trait RendererBackend {
     ) -> Result<(), RendererError> {
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize>;
     fn remove_light(&mut self, id: usize) -> bool;
     fn set_light_transform(

@@ -393,7 +393,7 @@ fn create_rt_buffer(
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = unsafe { device.create_buffer(&info, None)? };
     let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let mem_type = crate::renderer::find_memory_type(
+    let mem_type = crate::backend::vulkan::find_memory_type(
         instance,
         physical_device,
         req.memory_type_bits,
@@ -446,7 +446,7 @@ fn upload_rt_buffer(
         vk::BufferUsageFlags::TRANSFER_DST | usage,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
-    crate::renderer::copy_buffer(
+    crate::backend::vulkan::copy_buffer(
         device,
         command_pool,
         queue,
@@ -756,7 +756,7 @@ impl VulkanRayTracing {
             memory: tlas_buf.memory,
         });
 
-        let cmd = crate::renderer::begin_single_time_commands(device, command_pool)?;
+        let cmd = crate::backend::vulkan::begin_single_time_commands(device, command_pool)?;
         for (i, range) in packed.blas.iter().enumerate() {
             let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                 .vertex_format(vk::Format::R32G32B32_SFLOAT)
@@ -838,7 +838,7 @@ impl VulkanRayTracing {
                 &[],
             );
         }
-        crate::renderer::end_single_time_commands(device, command_pool, queue, cmd)?;
+        crate::backend::vulkan::end_single_time_commands(device, command_pool, queue, cmd)?;
 
         self.write_descriptors(device)?;
         self.built = true;

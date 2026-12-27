@@ -1,0 +1,1122 @@
+// Copyright(C) 2016-2026 Chris Liebert
+// C ABI exports for Renderer creation, runtime controls, dynamic scene mutation, and picking.
+
+use glam::{Mat4, Vec3};
+
+use crate::camera::Camera;
+use crate::common::AlphaMode;
+#[cfg(feature = "sqlite")]
+use crate::dbloader::DBLoader;
+use crate::display::Display;
+use crate::renderer::{
+    MaterialDesc, MaterialId, MeshId, PassNode, PostPass, ReflectionProbeId, Renderer,
+    TextureColorSpace, TextureId,
+};
+use crate::scene::Scene;
+use crate::shader::Shader;
+
+// ---------------------------------------------------------------------------
+// C FFI exports
+// ---------------------------------------------------------------------------
+
+macro_rules! ffi_ref {
+    ($ty:ty, $kind:expr, $handle:expr) => {
+        crate::ffi_handles::get_ptr::<$ty>($handle, $kind).map(|ptr| unsafe { &*ptr })
+    };
+}
+
+macro_rules! ffi_mut {
+    ($ty:ty, $kind:expr, $handle:expr) => {
+        crate::ffi_handles::get_mut_ptr::<$ty>($handle, $kind).map(|ptr| unsafe { &mut *ptr })
+    };
+}
+
+#[cfg(feature = "sqlite")]
+#[no_mangle]
+pub extern "C" fn create_renderer_from_db_loader(dbloader: u64, display: u64) -> u64 {
+    let (Some(dbloader), Some(display)) = (
+        crate::ffi_handles::get_ptr::<DBLoader>(dbloader, crate::ffi_handles::DB_LOADER),
+        crate::ffi_handles::get_ptr::<Display>(display, crate::ffi_handles::DISPLAY),
+    ) else {
+        return 0;
+    };
+    let dbloader = unsafe { &*dbloader };
+    let display = unsafe { &*display };
+    let scene = dbloader
+        .load_scene()
+        .expect("Unable to load scene from SQLite");
+    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
+    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[no_mangle]
+pub extern "C" fn create_renderer_from_db_loader(_dbloader: u64, _display: u64) -> u64 {
+    panic!("The SQLite feature is not enabled");
+}
+
+unsafe fn renderer_from_scene_file<F>(
+    file: *const libc::c_char,
+    display_handle: u64,
+    kind: &str,
+    load: F,
+) -> u64
+where
+    F: FnOnce(String) -> Result<Scene, crate::scene::SceneError>,
+{
+    let Some(display) =
+        crate::ffi_handles::get_ptr::<Display>(display_handle, crate::ffi_handles::DISPLAY)
+    else {
+        return 0;
+    };
+    let display = unsafe { &*display };
+    let filename = unsafe { crate::cstr_to_string(file, "file") };
+    let scene = load(filename.clone())
+        .unwrap_or_else(|e| panic!("Unable to load {} {}: {:?}", kind, filename, e));
+    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
+    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+}
+
+#[no_mangle]
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_compressed_binary(
+    file: *const libc::c_char,
+    display: u64,
+) -> u64 {
+    unsafe {
+        renderer_from_scene_file(
+            file,
+            display,
+            "compressed binary file",
+            Scene::from_compressed_binary_file,
+        )
+    }
+}
+
+#[no_mangle]
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_binary(
+    file: *const libc::c_char,
+    display: u64,
+) -> u64 {
+    unsafe { renderer_from_scene_file(file, display, "binary file", Scene::from_binary_file) }
+}
+
+/// `extern Renderer create_renderer_from_obj(const char* filename, Display display);`
+#[no_mangle]
+/// # Safety
+/// `file` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn create_renderer_from_obj(file: *const libc::c_char, display: u64) -> u64 {
+    unsafe { renderer_from_scene_file(file, display, "OBJ file", Scene::from_obj_file) }
+}
+
+/// `extern void renderer_set_skybox_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_skybox_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_skybox_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_skybox_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_skybox_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_skybox_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_shadows_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_shadows_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_shadows_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_shadows_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_shadows_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_shadows_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_reflections_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_reflections_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_reflections_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_reflections_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_reflections_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_reflections_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_ray_tracing_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_ray_tracing_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_ray_tracing_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_ray_tracing_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_ray_tracing_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_ray_tracing_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_local_lights_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_local_lights_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_local_lights_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_local_lights_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_local_lights_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_local_lights_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern int renderer_add_point_light(Renderer renderer, float x, float y, float z, float r, float g, float b, float intensity, float range);`
+/// Returns the light id (>= 0) or -1 when the light array is full.
+#[no_mangle]
+pub extern "C" fn renderer_add_point_light(
+    renderer: u64,
+    x: libc::c_float,
+    y: libc::c_float,
+    z: libc::c_float,
+    r: libc::c_float,
+    g: libc::c_float,
+    b: libc::c_float,
+    intensity: libc::c_float,
+    range: libc::c_float,
+) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer
+            .add_point_light(Vec3::new(x, y, z), [r, g, b], intensity, range)
+            .map_or(-1, |id| id as libc::c_int),
+        None => -1,
+    }
+}
+
+/// `extern int renderer_add_spot_light(Renderer renderer, float x, float y, float z, float r, float g, float b, float intensity, float range, float dx, float dy, float dz, float inner_cone, float outer_cone);`
+/// Returns the light id (>= 0) or -1 when the light array is full.
+#[no_mangle]
+pub extern "C" fn renderer_add_spot_light(
+    renderer: u64,
+    x: libc::c_float,
+    y: libc::c_float,
+    z: libc::c_float,
+    r: libc::c_float,
+    g: libc::c_float,
+    b: libc::c_float,
+    intensity: libc::c_float,
+    range: libc::c_float,
+    dx: libc::c_float,
+    dy: libc::c_float,
+    dz: libc::c_float,
+    inner_cone: libc::c_float,
+    outer_cone: libc::c_float,
+) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer
+            .add_spot_light(
+                Vec3::new(x, y, z),
+                [r, g, b],
+                intensity,
+                range,
+                Vec3::new(dx, dy, dz),
+                inner_cone,
+                outer_cone,
+            )
+            .map_or(-1, |id| id as libc::c_int),
+        None => -1,
+    }
+}
+
+/// `extern bool renderer_remove_light(Renderer renderer, int light_id);`
+#[no_mangle]
+pub extern "C" fn renderer_remove_light(renderer: u64, light_id: libc::c_int) -> bool {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) if light_id >= 0 => renderer.remove_light(light_id as usize),
+        _ => false,
+    }
+}
+
+/// `extern bool renderer_set_light_transform(Renderer renderer, int light_id, float x, float y, float z, float dx, float dy, float dz);`
+#[no_mangle]
+pub extern "C" fn renderer_set_light_transform(
+    renderer: u64,
+    light_id: libc::c_int,
+    x: libc::c_float,
+    y: libc::c_float,
+    z: libc::c_float,
+    dx: libc::c_float,
+    dy: libc::c_float,
+    dz: libc::c_float,
+) -> bool {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) if light_id >= 0 => renderer.set_light_transform(
+            light_id as usize,
+            Vec3::new(x, y, z),
+            Vec3::new(dx, dy, dz),
+        ),
+        _ => false,
+    }
+}
+
+/// `extern int renderer_light_count(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_light_count(renderer: u64) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer.light_count() as libc::c_int,
+        None => -1,
+    }
+}
+
+/// `extern void renderer_set_shadow_cascades(Renderer renderer, int cascades);`
+#[no_mangle]
+pub extern "C" fn renderer_set_shadow_cascades(renderer: u64, cascades: libc::c_int) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_shadow_cascades(cascades.max(1) as u32);
+    }
+}
+
+/// `extern int renderer_shadow_cascade_count(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_shadow_cascade_count(renderer: u64) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer.shadow_cascade_count() as libc::c_int,
+        None => -1,
+    }
+}
+
+/// `extern void renderer_set_tonemapping_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_tonemapping_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_tonemapping_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_tonemapping_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_tonemapping_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_tonemapping_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_post_chain(Renderer renderer, const char* passes);`
+///
+/// `passes` is a comma-separated ordered list of pass names (`lit`, `ssr`,
+/// `bloom`, `tonemap`, `ui`). Unknown names are ignored, `lit` is always
+/// included, and an empty/NULL string restores the default chain (B-091).
+#[no_mangle]
+/// # Safety
+/// `passes` must be NULL or point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_set_post_chain(
+    renderer: u64,
+    passes: *const libc::c_char,
+) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        if passes.is_null() {
+            renderer.set_post_chain(&[]);
+            return;
+        }
+        let names = unsafe { crate::cstr_to_string(passes, "passes") };
+        let chain: Vec<PassNode> = names
+            .split(',')
+            .filter_map(PostPass::from_name)
+            .map(PassNode::new)
+            .collect();
+        renderer.set_post_chain(&chain);
+    }
+}
+
+/// `extern bool renderer_set_post_pass_enabled(Renderer renderer, const char* pass, bool enabled);`
+#[no_mangle]
+/// # Safety
+/// `pass` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_set_post_pass_enabled(
+    renderer: u64,
+    pass: *const libc::c_char,
+    enabled: bool,
+) -> bool {
+    if pass.is_null() {
+        return false;
+    }
+    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+        return false;
+    };
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.set_post_pass_enabled(name, enabled)
+    })
+    .unwrap_or(false)
+}
+
+/// `extern bool renderer_is_post_pass_enabled(Renderer renderer, const char* pass);`
+#[no_mangle]
+/// # Safety
+/// `pass` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_is_post_pass_enabled(
+    renderer: u64,
+    pass: *const libc::c_char,
+) -> bool {
+    if pass.is_null() {
+        return false;
+    }
+    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+        return false;
+    };
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.is_post_pass_enabled(name)
+    })
+    .unwrap_or(false)
+}
+
+/// `extern int renderer_post_pass_count(Renderer renderer);`
+///
+/// Number of compositor passes that ran in the last frame (B-091).
+#[no_mangle]
+pub extern "C" fn renderer_post_pass_count(renderer: u64) -> libc::c_int {
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.stats().post_passes.len() as libc::c_int
+    })
+    .unwrap_or(0)
+}
+
+/// `extern int renderer_add_reflection_probe(Renderer renderer, float x, float y, float z, float radius);`
+/// Returns the probe id (>= 0) or -1 on failure.
+#[no_mangle]
+pub extern "C" fn renderer_add_reflection_probe(
+    renderer: u64,
+    x: libc::c_float,
+    y: libc::c_float,
+    z: libc::c_float,
+    radius: libc::c_float,
+) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer
+            .add_reflection_probe(Vec3::new(x, y, z), radius)
+            .map_or(-1, |id| id.index() as libc::c_int),
+        None => -1,
+    }
+}
+
+/// `extern bool renderer_remove_reflection_probe(Renderer renderer, int probe_id);`
+#[no_mangle]
+pub extern "C" fn renderer_remove_reflection_probe(renderer: u64, probe_id: libc::c_int) -> bool {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) if probe_id >= 0 => {
+            renderer.remove_reflection_probe(ReflectionProbeId(probe_id as usize))
+        }
+        _ => false,
+    }
+}
+
+/// `extern bool renderer_bake_reflection_probes(Renderer renderer, unsigned long long shader, unsigned long long camera);`
+#[no_mangle]
+pub extern "C" fn renderer_bake_reflection_probes(renderer: u64, shader: u64, camera: u64) -> bool {
+    let (Some(renderer), Some(shader), Some(camera)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+    ) else {
+        return false;
+    };
+    renderer.bake_reflection_probes(shader, camera).is_ok()
+}
+
+/// `extern int renderer_reflection_probe_count(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_reflection_probe_count(renderer: u64) -> libc::c_int {
+    match ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        Some(renderer) => renderer.stats().reflection_probes as libc::c_int,
+        None => -1,
+    }
+}
+
+/// `extern void renderer_set_auto_instancing_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_auto_instancing_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_auto_instancing_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_auto_instancing_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_auto_instancing_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_auto_instancing_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern void renderer_set_forward_plus_enabled(Renderer renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_forward_plus_enabled(renderer: u64, enabled: bool) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.set_forward_plus_enabled(enabled);
+    }
+}
+
+/// `extern bool renderer_is_forward_plus_enabled(Renderer renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_forward_plus_enabled(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_forward_plus_enabled,
+    )
+    .unwrap_or(false)
+}
+
+/// `extern bool renderer_is_ray_tracing_supported(Renderer renderer);
+#[no_mangle]
+pub extern "C" fn renderer_is_ray_tracing_supported(renderer: u64) -> bool {
+    crate::ffi_handles::with(
+        renderer,
+        crate::ffi_handles::RENDERER,
+        Renderer::is_ray_tracing_supported,
+    )
+    .unwrap_or(false)
+}
+
+#[inline]
+fn opt_texture_id(index: libc::c_int, generation: libc::c_int) -> Option<TextureId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(TextureId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn opt_material_id(index: libc::c_int, generation: libc::c_int) -> Option<MaterialId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(MaterialId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn opt_mesh_id(index: libc::c_int, generation: libc::c_int) -> Option<MeshId> {
+    if index < 0 || generation < 0 {
+        None
+    } else {
+        Some(MeshId {
+            index: index as u32,
+            generation: generation as u32,
+        })
+    }
+}
+
+#[inline]
+fn decode_alpha_mode(alpha_mode: libc::c_int, alpha_cutoff: libc::c_float) -> AlphaMode {
+    match alpha_mode {
+        1 => AlphaMode::Mask(alpha_cutoff),
+        2 => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_material_desc_from_ffi(
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+) -> MaterialDesc {
+    let name_str = if name.is_null() {
+        String::new()
+    } else {
+        unsafe { crate::cstr_to_string(name, "name") }
+    };
+    MaterialDesc {
+        name: name_str,
+        diffuse: [diffuse_r, diffuse_g, diffuse_b],
+        albedo_texture: opt_texture_id(albedo_idx, albedo_gen),
+        normal_texture: opt_texture_id(normal_idx, normal_gen),
+        roughness_texture: opt_texture_id(rough_idx, rough_gen),
+        metallic_texture: opt_texture_id(metal_idx, metal_gen),
+        height_texture: None,
+        parallax_enabled: false,
+        metallic_factor,
+        roughness_factor,
+        opacity,
+        alpha_mode: decode_alpha_mode(alpha_mode, alpha_cutoff),
+        uv_scale: [uv_scale_x, uv_scale_y],
+        uv_offset: [uv_offset_x, uv_offset_y],
+    }
+}
+
+/// Upload an RGBA8 GPU texture (`linear = false` for sRGB albedo, `linear = true` for
+/// linear normal/roughness/metallic maps). Returns the texture slot index (`>= 0`) and
+/// writes its generation to `out_generation` if non-null, or returns `-1` on error.
+#[no_mangle]
+/// # Safety
+/// `name` must be a valid C string if non-null. `rgba` must reference `width * height * 4`
+/// readable bytes. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_upload_texture(
+    renderer: u64,
+    name: *const libc::c_char,
+    rgba: *const libc::c_void,
+    width: libc::c_int,
+    height: libc::c_int,
+    linear: bool,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return -1;
+    };
+    if rgba.is_null() || width <= 0 || height <= 0 {
+        return -1;
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return -1;
+    };
+    let name_str = if name.is_null() {
+        String::new()
+    } else {
+        unsafe { crate::cstr_to_string(name, "name") }
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), byte_len) };
+    let color_space = if linear {
+        TextureColorSpace::Linear
+    } else {
+        TextureColorSpace::Srgb
+    };
+    match renderer.upload_texture_with_color_space(
+        name_str,
+        pixels,
+        width as u32,
+        height as u32,
+        color_space,
+    ) {
+        Ok(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Remove a dynamically uploaded texture by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_texture(
+    renderer: u64,
+    index: libc::c_int,
+    generation: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(id) = opt_texture_id(index, generation) else {
+        return false;
+    };
+    renderer.remove_texture(id).is_ok()
+}
+
+/// Register a runtime PBR material. `alpha_mode`: `0 = Opaque`, `1 = Mask`, `2 = Blend`.
+/// Texture indices `< 0` mean no texture bound for that slot.
+/// Returns the material slot index (`>= 0`) and writes its generation to `out_generation`, or `-1` on error.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// `name` must be a valid C string if non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_add_material(
+    renderer: u64,
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return -1;
+    };
+    let desc = unsafe {
+        build_material_desc_from_ffi(
+            name,
+            diffuse_r,
+            diffuse_g,
+            diffuse_b,
+            metallic_factor,
+            roughness_factor,
+            opacity,
+            alpha_mode,
+            alpha_cutoff,
+            uv_scale_x,
+            uv_scale_y,
+            uv_offset_x,
+            uv_offset_y,
+            albedo_idx,
+            albedo_gen,
+            normal_idx,
+            normal_gen,
+            rough_idx,
+            rough_gen,
+            metal_idx,
+            metal_gen,
+        )
+    };
+    match renderer.add_material(desc) {
+        Ok(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Update an existing live PBR material in place. Returns `true` on success.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// `name` must be a valid C string if non-null.
+pub unsafe extern "C" fn renderer_update_material(
+    renderer: u64,
+    id_index: libc::c_int,
+    id_generation: libc::c_int,
+    name: *const libc::c_char,
+    diffuse_r: libc::c_float,
+    diffuse_g: libc::c_float,
+    diffuse_b: libc::c_float,
+    metallic_factor: libc::c_float,
+    roughness_factor: libc::c_float,
+    opacity: libc::c_float,
+    alpha_mode: libc::c_int,
+    alpha_cutoff: libc::c_float,
+    uv_scale_x: libc::c_float,
+    uv_scale_y: libc::c_float,
+    uv_offset_x: libc::c_float,
+    uv_offset_y: libc::c_float,
+    albedo_idx: libc::c_int,
+    albedo_gen: libc::c_int,
+    normal_idx: libc::c_int,
+    normal_gen: libc::c_int,
+    rough_idx: libc::c_int,
+    rough_gen: libc::c_int,
+    metal_idx: libc::c_int,
+    metal_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(id) = opt_material_id(id_index, id_generation) else {
+        return false;
+    };
+    let desc = unsafe {
+        build_material_desc_from_ffi(
+            name,
+            diffuse_r,
+            diffuse_g,
+            diffuse_b,
+            metallic_factor,
+            roughness_factor,
+            opacity,
+            alpha_mode,
+            alpha_cutoff,
+            uv_scale_x,
+            uv_scale_y,
+            uv_offset_x,
+            uv_offset_y,
+            albedo_idx,
+            albedo_gen,
+            normal_idx,
+            normal_gen,
+            rough_idx,
+            rough_gen,
+            metal_idx,
+            metal_gen,
+        )
+    };
+    renderer.update_material(id, desc).is_ok()
+}
+
+/// Remove a live PBR material by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_material(
+    renderer: u64,
+    index: libc::c_int,
+    generation: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(id) = opt_material_id(index, generation) else {
+        return false;
+    };
+    renderer.remove_material(id).is_ok()
+}
+
+/// Look up a live PBR material by name. Returns its slot index (`>= 0`) and writes
+/// its generation to `out_generation` if non-null, or returns `-1` if not found.
+#[no_mangle]
+/// # Safety
+/// `name` must be a valid C string when non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_material_id_by_name(
+    renderer: u64,
+    name: *const libc::c_char,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return -1;
+    };
+    if name.is_null() {
+        return -1;
+    }
+    let name_str = unsafe { crate::cstr_to_string(name, "name") };
+    match renderer.material_id_by_name(&name_str) {
+        Some(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Assign a runtime PBR material to a live mesh. Pass `mat_index < 0` to clear.
+#[no_mangle]
+pub extern "C" fn renderer_set_mesh_material(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    mat_index: libc::c_int,
+    mat_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    let mat_id = opt_material_id(mat_index, mat_gen);
+    renderer.set_mesh_material(mesh_id, mat_id).is_ok()
+}
+
+/// Look up a live mesh by name. Returns its slot index (`>= 0`) and writes its
+/// generation to `out_generation` if non-null, or returns `-1` if not found.
+#[no_mangle]
+/// # Safety
+/// `name` must be a valid C string when non-null. `out_generation` must be writable when non-null.
+pub unsafe extern "C" fn renderer_mesh_id_by_name(
+    renderer: u64,
+    name: *const libc::c_char,
+    out_generation: *mut libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return -1;
+    };
+    if name.is_null() {
+        return -1;
+    }
+    let name_str = unsafe { crate::cstr_to_string(name, "name") };
+    match renderer.mesh_id_by_name(&name_str) {
+        Some(id) => {
+            if !out_generation.is_null() {
+                unsafe { *out_generation = id.generation() as libc::c_int };
+            }
+            id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Update a live mesh's transform from 16 column-major floats. Returns `true` on success.
+#[no_mangle]
+/// # Safety
+/// `matrix_col_major` must point to 16 readable floats.
+pub unsafe extern "C" fn renderer_set_mesh_transform(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    matrix_col_major: *const libc::c_float,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    if matrix_col_major.is_null() {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(matrix_col_major, 16) };
+    let mat = Mat4::from_cols_slice(slice);
+    renderer.set_mesh_transform(mesh_id, mat).is_ok()
+}
+
+/// Remove a live mesh by generational handle. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_remove_mesh(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    renderer.remove_mesh(mesh_id).is_ok()
+}
+
+/// Set hardware instancing transforms (`instance_count` × 16 column-major floats).
+/// Passing `instance_count == 0` clears custom instances. Returns `true` on success.
+#[no_mangle]
+/// # Safety
+/// For positive `instance_count`, `matrices_col_major` must point to `instance_count * 16`
+/// readable floats.
+pub unsafe extern "C" fn renderer_set_mesh_instances(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    matrices_col_major: *const libc::c_float,
+    instance_count: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    if instance_count < 0 {
+        return false;
+    }
+    if instance_count == 0 {
+        return renderer.clear_mesh_instances(mesh_id).is_ok();
+    }
+    if matrices_col_major.is_null() {
+        return false;
+    }
+    let Some(total_floats) = (instance_count as usize).checked_mul(16) else {
+        return false;
+    };
+    let raw = unsafe { std::slice::from_raw_parts(matrices_col_major, total_floats) };
+    let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+    renderer.set_mesh_instances(mesh_id, &transforms).is_ok()
+}
+
+/// Clear custom hardware instances from a live mesh. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_clear_mesh_instances(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> bool {
+    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return false;
+    };
+    renderer.clear_mesh_instances(mesh_id).is_ok()
+}
+
+/// Return the active instance count for a live mesh (`1` if non-instanced, `-1` if stale).
+#[no_mangle]
+pub extern "C" fn renderer_mesh_instance_count(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> libc::c_int {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return -1;
+    };
+    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+        return -1;
+    };
+    renderer
+        .mesh_instance_count(mesh_id)
+        .map(|c| c as libc::c_int)
+        .unwrap_or(-1)
+}
+
+/// Clear any active editor overlay batch.
+#[no_mangle]
+pub extern "C" fn renderer_clear_overlay(renderer: u64) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        renderer.clear_overlay();
+    }
+}
+
+/// Cast a picking ray through normalized device coordinates `(ndc_x, ndc_y)` in `[-1, 1]`.
+/// Returns the hit mesh slot index (`>= 0`) and writes generation/distance to the optional
+/// out pointers, or returns `-1` on miss.
+#[no_mangle]
+/// # Safety
+/// Each non-null output pointer must point to a writable value of its declared type.
+pub unsafe extern "C" fn renderer_pick_ray(
+    renderer: u64,
+    camera: u64,
+    ndc_x: libc::c_float,
+    ndc_y: libc::c_float,
+    out_mesh_gen: *mut libc::c_int,
+    out_distance: *mut libc::c_float,
+) -> libc::c_int {
+    let (Some(renderer), Some(camera)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+    ) else {
+        return -1;
+    };
+    match renderer.pick_ray(camera, ndc_x, ndc_y) {
+        Some((mesh_id, hit)) => {
+            if !out_mesh_gen.is_null() {
+                unsafe { *out_mesh_gen = mesh_id.generation() as libc::c_int };
+            }
+            if !out_distance.is_null() {
+                unsafe { *out_distance = hit.distance };
+            }
+            mesh_id.index() as libc::c_int
+        }
+        None => -1,
+    }
+}
+
+/// Resize the renderer swapchain/surface to `(width, height)`. Returns `true` if resized.
+#[no_mangle]
+pub extern "C" fn renderer_resize(renderer: u64, width: libc::c_int, height: libc::c_int) -> bool {
+    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+        return false;
+    };
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    renderer
+        .resize(width as u32, height as u32)
+        .unwrap_or(false)
+}
+
+/// Render a frame using an explicit pixel extent `(width, height)`. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_render_with_extent(
+    renderer: u64,
+    shader: u64,
+    camera: u64,
+    width: libc::c_int,
+    height: libc::c_int,
+) -> bool {
+    let (Some(renderer), Some(shader), Some(camera)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+    ) else {
+        return false;
+    };
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    renderer
+        .render_with_extent(shader, camera, width as u32, height as u32)
+        .is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn free_renderer(handle: u64) {
+    crate::ffi_handles::remove::<Renderer>(handle, crate::ffi_handles::RENDERER);
+}
+
+#[no_mangle]
+pub extern "C" fn render(renderer: u64, shader: u64, camera: u64, display: u64) {
+    let (Some(renderer), Some(shader), Some(camera), Some(display)) = (
+        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+        ffi_ref!(Display, crate::ffi_handles::DISPLAY, display),
+    ) else {
+        return;
+    };
+    if let Err(e) = renderer.render(display, shader, camera) {
+        panic!("Vulkan render failed: {:?}", e);
+    }
+}

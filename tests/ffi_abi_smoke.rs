@@ -179,10 +179,10 @@ fn c_header_keycode_enum_matches_rust_and_python() {
     assert_eq!(header_names[0], "KEY1");
     assert_eq!(header_names.last().unwrap(), "YEN");
 
-    let input = read("src/input.rs");
+    let input = read("src/platform/input.rs");
     let rust_start = input
         .find("pub enum KeyCode {")
-        .expect("KeyCode enum in src/input.rs");
+        .expect("KeyCode enum in src/platform/input.rs");
     let rust_rest = &input[rust_start + "pub enum KeyCode {".len()..];
     let rust_end = rust_rest.find("\n}").expect("KeyCode enum terminator");
     let rust_names: Vec<String> = rust_rest[..rust_end]

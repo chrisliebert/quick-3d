@@ -33,8 +33,20 @@ void main() {
     vec3 color = max(src.rgb, vec3(0.0));
 
     if (pc.params.w > 0.5) {
-        float ao = clamp(texture(ssaoTex, uv).r, 0.0, 1.0);
-        color *= ao;
+        // 3x3 tent filter smooths half-res SSAO interleaved gradient noise so
+        // rotating/moving the camera does not shimmer across flat surfaces.
+        vec2 aoTexel = 1.0 / max(vec2(textureSize(ssaoTex, 0)), vec2(1.0));
+        float ao =
+            texture(ssaoTex, uv + vec2(-aoTexel.x, -aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(      0.0,  -aoTexel.y)).r * 2.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x, -aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(-aoTexel.x,       0.0)).r * 2.0 +
+            texture(ssaoTex, uv).r                                * 4.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x,       0.0)).r * 2.0 +
+            texture(ssaoTex, uv + vec2(-aoTexel.x,  aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(      0.0,   aoTexel.y)).r * 2.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x,  aoTexel.y)).r * 1.0;
+        color *= clamp(ao / 16.0, 0.0, 1.0);
     }
 
     if (pc.oitParams.x > 0.5) {

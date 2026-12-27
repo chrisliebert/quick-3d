@@ -1,5 +1,10 @@
 // Copyright 2016 (C) Chris Liebert
 
+pub mod common;
+pub mod graph;
+pub mod heightfield;
+pub mod lod;
+
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, File};

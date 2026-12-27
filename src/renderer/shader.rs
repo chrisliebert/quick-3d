@@ -73,8 +73,8 @@ impl Shader {
             shadow_vertex_spv: bytes_to_words(DEFAULT_SHADOW_VERT_SPV)?,
             skybox_vertex_spv: bytes_to_words(DEFAULT_SKYBOX_VERT_SPV)?,
             skybox_fragment_spv: bytes_to_words(DEFAULT_SKYBOX_FRAG_SPV)?,
-            vertex_source: include_str!("../shaders/vulkan.vert").to_string(),
-            fragment_source: include_str!("../shaders/vulkan.frag").to_string(),
+            vertex_source: include_str!("../../shaders/vulkan.vert").to_string(),
+            fragment_source: include_str!("../../shaders/vulkan.frag").to_string(),
         })
     }
 

@@ -4,36 +4,37 @@
 #![crate_name = "quick3d"]
 #![allow(dead_code)]
 
+pub mod assets;
 pub(crate) mod backend;
+pub mod ffi;
+pub mod platform;
+pub mod scene;
 
+// Re-export legacy top-level module paths so external callers, examples, tests,
+// and genbind continue working without breaking changes.
 #[cfg(target_os = "macos")]
 pub use backend::metal::{MetalCanvasHandle, MetalSurface};
-pub mod camera;
-pub mod common;
-pub mod dbloader;
+pub use assets::{dbloader, export, formats, objloader};
 #[cfg(not(target_arch = "wasm32"))]
-pub mod display;
-pub mod export;
+pub(crate) use ffi::handles as ffi_handles;
+pub use platform::camera;
 #[cfg(not(target_arch = "wasm32"))]
-mod ffi_handles;
-pub mod formats;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod forward_plus;
+pub use platform::{display, input};
 #[cfg(feature = "gamepad")]
-pub mod gamepad;
-pub mod heightfield;
+pub use platform::gamepad;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod input;
-pub mod lod;
-pub mod objloader;
+#[path = "renderer/forward_plus.rs"]
+pub mod forward_plus;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "renderer/raytracing.rs"]
 mod raytracing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod renderer;
 #[cfg(target_arch = "wasm32")]
+#[path = "renderer/wasm.rs"]
 pub mod renderer_wasm;
-pub mod scene;
-pub mod scenegraph;
+pub use scene::{common, graph as scenegraph, heightfield, lod};
+#[path = "renderer/shader.rs"]
 pub mod shader;
 
 #[cfg(not(target_arch = "wasm32"))]
