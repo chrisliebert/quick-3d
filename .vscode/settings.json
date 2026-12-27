@@ -1,3 +1,5 @@
 {
-    "cmake.sourceDirectory": "C:/dev/proj/quick-3d/ffi/C/src"
+    "cmake.sourceDirectory": "C:/dev/proj/quick-3d/ffi/C/src",
+    "markdown.preview.scrollPreviewWithEditor": false,
+    "markdown.preview.doubleClickToSwitchToEditor": true
 }

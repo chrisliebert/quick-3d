@@ -199,6 +199,112 @@ pub struct RenderStats {
     pub auto_batches: usize,
     /// Forward+ clustered light culling active for the frame.
     pub forward_plus: bool,
+    /// Compositor passes that ran, in execution order (B-091 mirror for wasm32).
+    pub post_passes: PostPassSet,
+}
+
+/// Compositor pass kinds, mirroring `quick3d::renderer::PostPass` for wasm32 (B-091).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PostPass {
+    Lit,
+    Ssr,
+    Bloom,
+    Tonemap,
+    Ui,
+}
+
+impl PostPass {
+    /// Stable pass identifier (`"lit"`, `"ssr"`, `"bloom"`, `"tonemap"`, `"ui"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PostPass::Lit => "lit",
+            PostPass::Ssr => "ssr",
+            PostPass::Bloom => "bloom",
+            PostPass::Tonemap => "tonemap",
+            PostPass::Ui => "ui",
+        }
+    }
+
+    /// Parses a pass name produced by [`PostPass::as_str`] (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lit" | "lighting" | "gbuffer" => Some(PostPass::Lit),
+            "ssr" | "reflections" => Some(PostPass::Ssr),
+            "bloom" => Some(PostPass::Bloom),
+            "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
+            "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
+            _ => None,
+        }
+    }
+
+    const ALL: [PostPass; 5] = [
+        PostPass::Lit,
+        PostPass::Ssr,
+        PostPass::Bloom,
+        PostPass::Tonemap,
+        PostPass::Ui,
+    ];
+
+    const fn bit(self) -> u8 {
+        match self {
+            PostPass::Lit => 1,
+            PostPass::Ssr => 2,
+            PostPass::Bloom => 4,
+            PostPass::Tonemap => 8,
+            PostPass::Ui => 16,
+        }
+    }
+}
+
+/// `Copy` set of compositor pass kinds executed in a frame (B-091, wasm32 mirror).
+///
+/// Kept as a bitmask so the wasm32 `RenderStats` stays `Copy`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostPassSet(pub u8);
+
+impl PostPassSet {
+    /// Empty set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The default compositor chain: lit → SSR → bloom → tonemap → UI.
+    #[must_use]
+    pub const fn default_chain() -> Self {
+        Self(1 | 2 | 4 | 8 | 16)
+    }
+
+    /// Adds `pass` to the set.
+    pub fn insert(&mut self, pass: PostPass) {
+        self.0 |= pass.bit();
+    }
+
+    /// Whether `pass` is in the set.
+    #[must_use]
+    pub const fn contains(self, pass: PostPass) -> bool {
+        self.0 & pass.bit() != 0
+    }
+
+    /// Number of passes in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Whether the set is empty.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Passes in canonical `Lit → Ssr → Bloom → Tonemap → Ui` order.
+    #[must_use]
+    pub fn iter(self) -> impl Iterator<Item = PostPass> {
+        PostPass::ALL.into_iter().filter(move |p| self.contains(*p))
+    }
 }
 
 /// Renderer errors that can occur without a Vulkan device (CPU-side validation).

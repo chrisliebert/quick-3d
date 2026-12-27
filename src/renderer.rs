@@ -219,7 +219,8 @@ struct FrameUniforms {
     /// xy = viewport size, zw = inverse viewport size
     viewport: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
-    /// x = local lights enabled, y = active light count, z = ACES tonemap enabled
+    /// x = local lights enabled, y = active light count, z = ACES tonemap enabled,
+    /// w = prefiltered skybox IBL mip count (0 when there is no cubemap, B-090)
     light_params: [f32; 4],
     lights: [LightUniforms; MAX_LIGHTS],
     /// Light-space matrix per cascade (cascade 0 equals `light_space_matrix`).
@@ -1163,6 +1164,8 @@ struct VulkanCubemap {
     view: vk::ImageView,
     sampler: vk::Sampler,
     descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    /// Mip levels present in `image` (base + prefiltered IBL chain, B-090).
+    mip_levels: u32,
 }
 
 #[doc(hidden)]
@@ -1187,11 +1190,15 @@ impl Default for RenderStats {
             lod_selections: 0,
             auto_batches: 0,
             local_shadow_lights: 0,
+            post_passes: default_post_chain()
+                .into_iter()
+                .map(|node| node.pass)
+                .collect(),
         }
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RenderStats {
     pub visible_objects: usize,
     pub total_objects: usize,
@@ -1215,6 +1222,151 @@ pub struct RenderStats {
     pub forward_plus: bool,
     /// Number of local (point/spot) lights that rendered shadow faces this frame (B-089).
     pub local_shadow_lights: usize,
+    /// Compositor passes that actually ran, in execution order (B-091).
+    pub post_passes: Vec<PostPass>,
+}
+
+/// One node of the post-processing compositor chain (B-091).
+///
+/// The chain is an ordered `Vec<PassNode>`; each node names the pass to run and
+/// whether it is currently active. Inactive nodes stay in the chain (and in
+/// their position) but are skipped, so runtime toggles never reorder the frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PassNode {
+    /// Which compositor pass this node executes.
+    pub pass: PostPass,
+    /// When false the node is skipped even though it stays in the chain.
+    pub enabled: bool,
+}
+
+impl PassNode {
+    /// A node for `pass`, enabled by default.
+    #[must_use]
+    pub fn new(pass: PostPass) -> Self {
+        Self {
+            pass,
+            enabled: true,
+        }
+    }
+
+    /// Same node with the enabled flag overridden.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Kind of compositor pass in the post chain (B-091).
+///
+/// Ordered cheapest-to-most-expensive in [`default_post_chain`] order:
+/// `Lit` (opaque + skybox + transparent), `Ssr` (screen-space reflections),
+/// `Bloom`, `Tonemap` (ACES + HDR→swapchain resolve), then `Ui` (editor overlays).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PostPass {
+    /// Opaque geometry, skybox, and transparent meshes into the scene target.
+    Lit,
+    /// Screen-space reflection resolve.
+    Ssr,
+    /// Threshold + separable Gaussian bloom.
+    Bloom,
+    /// ACES tonemap and HDR-to-swapchain resolve.
+    Tonemap,
+    /// Editor overlays (grid, selection wireframes, gizmos).
+    Ui,
+}
+
+impl PostPass {
+    /// Stable identifier used in stats, logs, and FFI string round-trips.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PostPass::Lit => "lit",
+            PostPass::Ssr => "ssr",
+            PostPass::Bloom => "bloom",
+            PostPass::Tonemap => "tonemap",
+            PostPass::Ui => "ui",
+        }
+    }
+
+    /// Parses a pass name produced by [`PostPass::as_str`] (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lit" | "lighting" | "gbuffer" => Some(PostPass::Lit),
+            "ssr" | "reflections" => Some(PostPass::Ssr),
+            "bloom" => Some(PostPass::Bloom),
+            "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
+            "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
+            _ => None,
+        }
+    }
+}
+
+/// The default compositor chain: lit → SSR → bloom → tonemap → UI (B-091).
+#[must_use]
+pub fn default_post_chain() -> Vec<PassNode> {
+    vec![
+        PassNode::new(PostPass::Lit),
+        PassNode::new(PostPass::Ssr),
+        PassNode::new(PostPass::Bloom),
+        PassNode::new(PostPass::Tonemap),
+        PassNode::new(PostPass::Ui),
+    ]
+}
+
+/// Normalizes a requested chain into a well-formed compositor chain (B-091).
+///
+/// Rules: duplicate passes keep only the first occurrence (so a chain can never
+/// run a pass twice), `Lit` is prepended when it is missing and is always kept
+/// enabled (nothing can be shaded without it), the requested ordering is
+/// otherwise preserved, and an empty request yields the [`default_post_chain`].
+#[must_use]
+pub fn normalize_post_chain(chain: &[PassNode]) -> Vec<PassNode> {
+    let mut out: Vec<PassNode> = Vec::with_capacity(chain.len().max(1));
+    for node in chain {
+        if !out.iter().any(|n| n.pass == node.pass) {
+            out.push(*node);
+        }
+    }
+    match out.iter().position(|n| n.pass == PostPass::Lit) {
+        Some(idx) => out[idx].enabled = true,
+        None => out.insert(0, PassNode::new(PostPass::Lit)),
+    }
+    out
+}
+
+/// Passes that would execute for `chain`, in order (B-091).
+///
+/// `Tonemap` only runs when the device rendered into an HDR target and
+/// tonemapping is enabled; `Ssr` only runs when reflections are enabled.
+#[must_use]
+pub fn plan_post_passes(
+    chain: &[PassNode],
+    hdr_target: bool,
+    tonemapping_enabled: bool,
+    reflections_enabled: bool,
+) -> Vec<PostPass> {
+    chain
+        .iter()
+        .filter(|node| node.enabled)
+        .filter(|node| match node.pass {
+            PostPass::Tonemap => hdr_target && tonemapping_enabled,
+            PostPass::Ssr => reflections_enabled,
+            _ => true,
+        })
+        .map(|node| node.pass)
+        .collect()
+}
+
+/// Whether a compositor pass currently has GPU work on this backend (B-091).
+///
+/// `Bloom` joins the framework as a chainable node now but gains its threshold
+/// and separable Gaussian implementation in B-092, so it is accepted by
+/// [`normalize_post_chain`] yet never reported as executed.
+#[must_use]
+pub fn is_post_pass_implemented(pass: PostPass) -> bool {
+    !matches!(pass, PostPass::Bloom)
 }
 
 #[derive(Debug)]
@@ -1295,6 +1447,8 @@ struct VulkanState {
     hdr_color_memory: vk::DeviceMemory,
     hdr_color_view: vk::ImageView,
     tonemapping_enabled: bool,
+    /// Ordered compositor pass chain (B-091).
+    post_chain: Vec<PassNode>,
     // Baked reflection probes (B-087)
     reflection_probes: Vec<ReflectionProbe>,
     probe_uniform_dirty: bool,
@@ -2441,6 +2595,7 @@ impl VulkanState {
                 hdr_color_memory,
                 hdr_color_view,
                 tonemapping_enabled: true,
+                post_chain: default_post_chain(),
                 reflection_probes: Vec::new(),
                 probe_uniform_dirty: true,
                 probe_render_pass: vk::RenderPass::null(),
@@ -3157,6 +3312,10 @@ impl VulkanState {
         self.skybox_cubemap.image = image;
         self.skybox_cubemap.memory = memory;
         self.skybox_cubemap.view = view;
+        self.skybox_cubemap.mip_levels = ibl_mip_count(size);
+        // The replacement upload brings its own prefiltered IBL chain, so widen
+        // the sampler's LOD range to match it.
+        self.refresh_skybox_ibl_sampler(size)?;
         update_skybox_descriptor_sets(
             &self.device,
             &self.skybox_cubemap.descriptor_sets,
@@ -3167,6 +3326,26 @@ impl VulkanState {
         self.skybox_has_cubemap = true;
         self.skybox_enabled = true;
         self.write_reflection_descriptors();
+        Ok(())
+    }
+
+    /// Recreates the skybox sampler so its `max_lod` covers the prefiltered IBL
+    /// chain of a freshly uploaded cubemap (B-090).
+    fn refresh_skybox_ibl_sampler(&mut self, size: u32) -> Result<(), RendererError> {
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.0)
+            .max_lod((ibl_mip_count(size) - 1) as f32)
+            .anisotropy_enable(false)
+            .max_anisotropy(1.0);
+        let sampler = unsafe { self.device.create_sampler(&sampler_info, None)? };
+        let old = std::mem::replace(&mut self.skybox_cubemap.sampler, sampler);
+        unsafe { self.device.destroy_sampler(old, None) };
         Ok(())
     }
 
@@ -4422,6 +4601,18 @@ impl VulkanState {
                 }
             }
         }
+        // Compositor gates resolved once per frame (B-091): a disabled node turns
+        // its GPU work off without reordering the chain.
+        let node_enabled = |pass: PostPass| -> bool {
+            self.post_chain
+                .iter()
+                .any(|n| n.pass == pass && n.enabled)
+        };
+        let ssr_pass_enabled = node_enabled(PostPass::Ssr);
+        let tonemap_pass_enabled = node_enabled(PostPass::Tonemap);
+        let sr_enabled = self.reflections_enabled && ssr_pass_enabled;
+        let tonemap_active = self.tonemapping_enabled && tonemap_pass_enabled;
+
         let uniforms = FrameUniforms {
             projection: camera.projection_matrix,
             view: camera.modelview_matrix,
@@ -4434,7 +4625,7 @@ impl VulkanState {
             ],
             camera_pos: extract_camera_world_pos(&camera.modelview_matrix),
             reflection_params: [
-                if self.reflections_enabled { 1.0 } else { 0.0 },
+                if sr_enabled { 1.0 } else { 0.0 },
                 if self.skybox_enabled { 1.0 } else { 0.0 },
                 if self.skybox_has_cubemap { 1.0 } else { 0.0 },
                 if self.reflections_history_valid && self.swapchain_transfer_src {
@@ -4452,8 +4643,13 @@ impl VulkanState {
             light_params: [
                 if self.local_lights_enabled { 1.0 } else { 0.0 },
                 0.0,
-                if self.tonemapping_enabled { 1.0 } else { 0.0 },
-                0.0,
+                if tonemap_active { 1.0 } else { 0.0 },
+                // Prefiltered IBL mip count (0 disables skybox-based IBL, B-090).
+                if self.skybox_has_cubemap {
+                    self.skybox_cubemap.mip_levels as f32
+                } else {
+                    0.0
+                },
             ],
             lights: [LightUniforms::default(); MAX_LIGHTS],
             cascade_light_space: cascade_matrices.map(|m| m.to_cols_array_2d()),
@@ -5199,7 +5395,14 @@ impl VulkanState {
 
             self.device.cmd_end_render_pass(cmd);
             self.capture_reflection_history(cmd, frame, image_index);
-            if !self.overlay_batch.is_empty() || !self.selected_mesh_indices.is_empty() {
+            // Compositor: the UI node controls whether editor overlays draw (B-091).
+            let ui_pass_enabled = self
+                .post_chain
+                .iter()
+                .any(|n| n.pass == PostPass::Ui && n.enabled);
+            if ui_pass_enabled
+                && (!self.overlay_batch.is_empty() || !self.selected_mesh_indices.is_empty())
+            {
                 let overlay_begin = vk::RenderPassBeginInfo::default()
                     .render_pass(self.overlay_render_pass)
                     .framebuffer(
@@ -5266,6 +5469,16 @@ impl VulkanState {
 
         self.current_frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
         let total_objects = mesh_infos.iter().filter(|m| m.alive).count();
+        // Compositor chain: report the implemented passes that actually ran (B-091).
+        let post_passes = plan_post_passes(
+            &self.post_chain,
+            self.hdr_target,
+            self.tonemapping_enabled,
+            self.reflections_enabled,
+        )
+        .into_iter()
+        .filter(|p| is_post_pass_implemented(*p))
+        .collect();
         Ok(RenderStats {
             visible_objects: draw_calls,
             total_objects,
@@ -5274,7 +5487,7 @@ impl VulkanState {
             visible_triangles: visible_indices / 3,
             cpu_frame_ms,
             shadow_pass_rendered: need_shadow_pass,
-            reflections_pass_rendered: self.reflections_enabled,
+            reflections_pass_rendered: sr_enabled,
             ray_tracing_active: self.ray_tracing.active() && self.active_shader_name == "default",
             msaa_samples: self.msaa_samples.as_raw(),
             active_lights: if self.local_lights_enabled {
@@ -5296,6 +5509,7 @@ impl VulkanState {
             reflection_probes: self.reflection_probes.iter().filter(|p| p.baked).count(),
             lod_selections,
             auto_batches: auto_batches_drawn,
+            post_passes,
         })
     }
 }
@@ -6011,6 +6225,14 @@ impl RendererBackend for VulkanState {
         self.tonemapping_enabled
     }
 
+    fn set_post_chain(&mut self, chain: &[PassNode]) {
+        self.post_chain = normalize_post_chain(chain);
+    }
+
+    fn post_chain(&self) -> Vec<PassNode> {
+        self.post_chain.clone()
+    }
+
     fn set_forward_plus_enabled(&mut self, enabled: bool) {
         self.forward_plus_enabled = enabled;
     }
@@ -6608,7 +6830,7 @@ impl Renderer {
 
     /// Per-frame rendering and visibility culling statistics from the last rendered frame.
     pub fn stats(&self) -> RenderStats {
-        *self.last_stats.borrow()
+        self.last_stats.borrow().clone()
     }
 
     /// Aggregate world-space bounding sphere of the loaded scene.
@@ -6737,9 +6959,62 @@ impl Renderer {
         self.backend.borrow().is_tonemapping_enabled()
     }
 
+    /// Replaces the ordered compositor pass chain (B-091).
+    ///
+    /// The chain is normalized first: duplicate passes are dropped, `Lit` is
+    /// prepended when missing (nothing shades without it), and an empty slice
+    /// restores [`default_post_chain`]. Inactive nodes stay in place so runtime
+    /// toggles never reorder the frame.
+    pub fn set_post_chain(&self, chain: &[PassNode]) {
+        let normalized = if chain.is_empty() {
+            default_post_chain()
+        } else {
+            normalize_post_chain(chain)
+        };
+        self.backend.borrow_mut().set_post_chain(&normalized);
+    }
+
+    /// Returns the active compositor chain, in execution order.
+    pub fn post_chain(&self) -> Vec<PassNode> {
+        self.backend.borrow().post_chain()
+    }
+
+    /// Enables or disables one compositor pass without changing the chain order.
+    /// Returns `true` when a matching node was found.
+    pub fn set_post_pass_enabled(&self, pass: PostPass, enabled: bool) -> bool {
+        let mut chain = self.post_chain();
+        let mut found = false;
+        for node in chain.iter_mut() {
+            if node.pass == pass {
+                node.enabled = enabled;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            self.backend.borrow_mut().set_post_chain(&chain);
+        }
+        found
+    }
+
+    /// Returns whether a compositor pass would run right now (enabled in the
+    /// chain and supported by the current device state).
+    pub fn is_post_pass_enabled(&self, pass: PostPass) -> bool {
+        let chain = self.post_chain();
+        let stats = self.stats();
+        plan_post_passes(
+            &chain,
+            stats.hdr_target,
+            self.is_tonemapping_enabled(),
+            self.is_reflections_enabled(),
+        )
+        .contains(&pass)
+    }
+
     /// Enable or disable Forward+ tile light culling (16x16 tile light lists).
     /// Default is enabled. Has no effect when no local lights are active.
-    pub fn set_forward_plus_enabled(&self, enabled: bool) {        self.backend.borrow_mut().set_forward_plus_enabled(enabled);
+    pub fn set_forward_plus_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_forward_plus_enabled(enabled);
     }
 
     /// Returns whether Forward+ tile light culling is currently enabled.
@@ -8669,6 +8944,7 @@ impl VulkanState {
                 view,
                 sampler,
                 descriptor_sets,
+                mip_levels: 1,
             },
         });
         self.probe_uniform_dirty = true;
@@ -10362,6 +10638,239 @@ fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
     None
 }
 
+/// Number of mip levels in the prefiltered skybox IBL chain (B-090).
+///
+/// Six levels of roughness quantization are enough for `roughness * maxLod`
+/// lookups while keeping the CPU-side prefilter cost bounded on large skyboxes.
+pub const IBL_MAX_MIP_LEVELS: u32 = 6;
+
+/// Roughness-filtered mip count for a cubemap of edge `size` (1..=6 levels).
+#[must_use]
+pub fn ibl_mip_count(size: u32) -> u32 {
+    let size = size.max(1);
+    (u32::BITS - size.leading_zeros())
+        .min(IBL_MAX_MIP_LEVELS)
+        .max(1)
+}
+
+/// Edge length of mip `level` in a cubemap of edge `size`.
+#[must_use]
+pub fn ibl_mip_dim(size: u32, level: u32) -> u32 {
+    (size.max(1) >> level).max(1)
+}
+
+/// Direction of the texel center `(u, v)` on cube `face` (Vulkan face order
+/// `+X, -X, +Y, -Y, +Z, -Z`).
+fn cube_face_dir(face: usize, u: f32, v: f32) -> Vec3 {
+    let sc = 2.0 * u - 1.0;
+    let tc = 2.0 * v - 1.0;
+    let dir = match face {
+        0 => Vec3::new(1.0, -tc, -sc),
+        1 => Vec3::new(-1.0, -tc, sc),
+        2 => Vec3::new(sc, 1.0, tc),
+        3 => Vec3::new(sc, -1.0, -tc),
+        4 => Vec3::new(sc, -tc, 1.0),
+        _ => Vec3::new(-sc, -tc, -1.0),
+    };
+    dir.normalize()
+}
+
+/// Inverse of [`cube_face_dir`]: cube face index plus face-local `(u, v)` for a
+/// direction. `None` for a degenerate (zero-length) direction.
+fn cube_dir_to_face_uv(dir: Vec3) -> Option<(usize, f32, f32)> {
+    let (ax, ay, az) = (dir.x.abs(), dir.y.abs(), dir.z.abs());
+    let (face, sc, tc, m) = if ax >= ay && ax >= az {
+        if dir.x > 0.0 {
+            (0, -dir.z, -dir.y, ax)
+        } else {
+            (1, dir.z, -dir.y, ax)
+        }
+    } else if ay >= az {
+        if dir.y > 0.0 {
+            (2, dir.x, dir.z, ay)
+        } else {
+            (3, dir.x, -dir.z, ay)
+        }
+    } else if dir.z > 0.0 {
+        (4, dir.x, -dir.y, az)
+    } else {
+        (5, -dir.x, -dir.y, az)
+    };
+    if !(m > 1e-12) || !m.is_finite() {
+        return None;
+    }
+    Some((face, 0.5 * (sc / m + 1.0), 0.5 * (tc / m + 1.0)))
+}
+
+/// One RGBA8 cube face layer of the IBL chain (always `size * size * 4` bytes).
+struct IblLevel {
+    size: u32,
+    /// Six faces of linear-light RGB triples (no sRGB transfer applied yet).
+    faces: Vec<Vec<[f32; 3]>>,
+}
+
+impl IblLevel {
+    fn new(size: u32) -> Self {
+        let texels = (size * size) as usize;
+        Self {
+            size,
+            faces: (0..6).map(|_| vec![[0.0; 3]; texels]).collect(),
+        }
+    }
+
+    /// Bilinear sample in linear space with cube-face edge clamping.
+    fn sample(&self, dir: Vec3) -> [f32; 3] {
+        let Some((face, u, v)) = cube_dir_to_face_uv(dir) else {
+            return [0.0; 3];
+        };
+        let n = self.size as f32;
+        let x = (u * n - 0.5).clamp(0.0, n - 1.0);
+        let y = (v * n - 0.5).clamp(0.0, n - 1.0);
+        let x0 = x.floor() as u32;
+        let y0 = y.floor() as u32;
+        let x1 = (x0 + 1).min(self.size - 1);
+        let y1 = (y0 + 1).min(self.size - 1);
+        let tx = x - x0 as f32;
+        let ty = y - y0 as f32;
+        let texels = &self.faces[face];
+        let at = |ix: u32, iy: u32| texels[(iy * self.size + ix) as usize];
+        let c00 = at(x0, y0);
+        let c10 = at(x1, y0);
+        let c01 = at(x0, y1);
+        let c11 = at(x1, y1);
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let top = c00[c] * (1.0 - tx) + c10[c] * tx;
+            let bottom = c01[c] * (1.0 - tx) + c11[c] * tx;
+            out[c] = top * (1.0 - ty) + bottom * ty;
+        }
+        out
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Decodes one packed RGBA8 cube face set (base level) into linear-light texels.
+fn decode_cubemap_base(size: u32, packed: &[u8]) -> IblLevel {
+    let mut level = IblLevel::new(size);
+    let face_texels = (size * size) as usize;
+    for (face, out) in level.faces.iter_mut().enumerate() {
+        let base = face * face_texels * 4;
+        for (i, texel) in out.iter_mut().enumerate() {
+            let idx = base + i * 4;
+            if idx + 3 >= packed.len() {
+                continue;
+            }
+            *texel = [
+                srgb_to_linear(packed[idx] as f32 / 255.0),
+                srgb_to_linear(packed[idx + 1] as f32 / 255.0),
+                srgb_to_linear(packed[idx + 2] as f32 / 255.0),
+            ];
+        }
+    }
+    level
+}
+
+/// Prefilters `source` into `out` with a cosine-weighted cone of half-angle
+/// `cone` (radians), ramping the tap count with the mip index.
+fn prefilter_level(source: &IblLevel, out: &mut IblLevel, cone: f32, level: u32) {
+    let out_size = out.size;
+    let taps = (6 + 6 * level as usize).min(42);
+    let tan_cone = cone.tan();
+    for (face, texels) in out.faces.iter_mut().enumerate() {
+        for (i, texel) in texels.iter_mut().enumerate() {
+            let tx = (i as u32) % out_size;
+            let ty = (i as u32) / out_size;
+            let u = (tx as f32 + 0.5) / out_size as f32;
+            let v = (ty as f32 + 0.5) / out_size as f32;
+            let dir = cube_face_dir(face, u, v);
+            if cone <= 1e-4 {
+                *texel = source.sample(dir);
+                continue;
+            }
+            let up = if dir.y.abs() > 0.99 {
+                Vec3::new(0.0, 0.0, 1.0)
+            } else {
+                Vec3::Y
+            };
+            let tangent = dir.cross(up).normalize();
+            let bitangent = tangent.cross(dir);
+            let mut sum = [0.0f32; 3];
+            let mut weight_sum = 0.0f32;
+            for t in 0..taps {
+                // Golden-angle spiral keeps the disc evenly covered per tap count.
+                let ang = t as f32 * 2.399_963_1;
+                let radius = (((t as f32 + 0.5) / taps as f32).sqrt()) * tan_cone;
+                let offset = tangent * (radius * ang.cos()) + bitangent * (radius * ang.sin());
+                let sample_dir = (dir + offset).normalize();
+                // Cosine-weighted weight relative to the center direction.
+                let w = sample_dir.dot(dir).max(0.0);
+                let s = source.sample(sample_dir);
+                for c in 0..3 {
+                    sum[c] += s[c] * w;
+                }
+                weight_sum += w;
+            }
+            if weight_sum > 1e-6 {
+                *texel = [
+                    sum[0] / weight_sum,
+                    sum[1] / weight_sum,
+                    sum[2] / weight_sum,
+                ];
+            } else {
+                *texel = source.sample(dir);
+            }
+        }
+    }
+}
+
+/// Builds the roughness-filtered mip chain for `packed` (6 × `size`² RGBA8
+/// faces, sRGB encoded), returning one sRGB-encoded RGBA8 buffer per level.
+#[must_use]
+pub fn build_ibl_mip_chain(size: u32, packed: &[u8], levels: u32) -> Vec<Vec<u8>> {
+    let levels = levels.clamp(1, ibl_mip_count(size));
+    let mut chain: Vec<Vec<u8>> = Vec::with_capacity(levels as usize);
+    let base = decode_cubemap_base(size, packed);
+    let mut current = base;
+    for level in 0..levels {
+        if level > 0 {
+            let out_size = ibl_mip_dim(size, level);
+            let mut next = IblLevel::new(out_size);
+            // Roughness for this level maps to the cone half-angle of the blur.
+            let roughness = (level as f32 / (levels.saturating_sub(1)).max(1) as f32).sqrt();
+            let cone = roughness * 0.55;
+            prefilter_level(&current, &mut next, cone, level);
+            current = next;
+        }
+        let mut bytes = Vec::with_capacity((current.size * current.size * 4 * 6) as usize);
+        for face in &current.faces {
+            for texel in face {
+                bytes.push((linear_to_srgb(texel[0]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+                bytes.push((linear_to_srgb(texel[1]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+                bytes.push((linear_to_srgb(texel[2]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+                bytes.push(255);
+            }
+        }
+        chain.push(bytes);
+    }
+    chain
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_and_upload_cubemap_image(
     instance: &ash::Instance,
@@ -10372,7 +10881,29 @@ fn create_and_upload_cubemap_image(
     size: u32,
     packed_faces_rgba: &[u8],
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RendererError> {
-    let image_size = packed_faces_rgba.len() as vk::DeviceSize;
+    // Roughness-filtered mip chain (B-090): the base level holds the raw faces
+    // and every subsequent level is a progressively wider linear-space blur, so
+    // `textureLod(env, R, roughness * maxLod)` approximates prefiltered IBL.
+    let face_bytes = (size as usize) * (size as usize) * 4 * 6;
+    let base: Vec<u8> = if packed_faces_rgba.len() == face_bytes {
+        packed_faces_rgba.to_vec()
+    } else {
+        // Tolerate truncated/oversized face blocks so the upload stays well-formed.
+        let mut padded = vec![0u8; face_bytes];
+        let n = padded.len().min(packed_faces_rgba.len());
+        padded[..n].copy_from_slice(&packed_faces_rgba[..n]);
+        padded
+    };
+    let mip_levels = ibl_mip_count(size);
+    let chain = build_ibl_mip_chain(size, &base, mip_levels);
+    let mut packed = Vec::with_capacity(face_bytes * 4 / 3);
+    let mut level_offsets = Vec::with_capacity(chain.len());
+    for level in &chain {
+        level_offsets.push(packed.len() as vk::DeviceSize);
+        packed.extend_from_slice(level);
+    }
+
+    let image_size = packed.len() as vk::DeviceSize;
     let (staging_buf, staging_mem) = create_buffer(
         instance,
         physical_device,
@@ -10384,7 +10915,7 @@ fn create_and_upload_cubemap_image(
     unsafe {
         let ptr =
             device.map_memory(staging_mem, 0, image_size, vk::MemoryMapFlags::empty())? as *mut u8;
-        std::ptr::copy_nonoverlapping(packed_faces_rgba.as_ptr(), ptr, packed_faces_rgba.len());
+        std::ptr::copy_nonoverlapping(packed.as_ptr(), ptr, packed.len());
         device.unmap_memory(staging_mem);
     }
 
@@ -10397,7 +10928,7 @@ fn create_and_upload_cubemap_image(
             height: size,
             depth: 1,
         })
-        .mip_levels(1)
+        .mip_levels(mip_levels)
         .array_layers(6)
         .format(format)
         .tiling(vk::ImageTiling::OPTIMAL)
@@ -10423,7 +10954,7 @@ fn create_and_upload_cubemap_image(
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
-        level_count: 1,
+        level_count: mip_levels,
         base_array_layer: 0,
         layer_count: 6,
     };
@@ -10447,25 +10978,37 @@ fn create_and_upload_cubemap_image(
         );
     }
 
-    let region = vk::BufferImageCopy::default()
-        .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 6,
-        })
-        .image_extent(vk::Extent3D {
-            width: size,
-            height: size,
-            depth: 1,
-        });
+    let mut regions = Vec::with_capacity(chain.len());
+    for (level, level_bytes) in chain.iter().enumerate() {
+        let level_dim = ibl_mip_dim(size, level as u32);
+        debug_assert_eq!(
+            level_bytes.len(),
+            (level_dim * level_dim * 4 * 6) as usize,
+            "IBL mip level {level} has an unexpected byte length"
+        );
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(level_offsets[level])
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level as u32,
+                    base_array_layer: 0,
+                    layer_count: 6,
+                })
+                .image_extent(vk::Extent3D {
+                    width: level_dim,
+                    height: level_dim,
+                    depth: 1,
+                }),
+        );
+    }
     unsafe {
         device.cmd_copy_buffer_to_image(
             cmd,
             staging_buf,
             image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[region],
+            &regions,
         );
     }
 
@@ -10569,7 +11112,8 @@ fn upload_cubemap_rgba(
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .min_lod(0.0)
-        .max_lod(1.0)
+        // Expose the prefiltered IBL chain (B-090) to roughness-based lookups.
+        .max_lod((ibl_mip_count(size) - 1) as f32)
         .anisotropy_enable(false)
         .max_anisotropy(1.0);
     let sampler = unsafe { device.create_sampler(&sampler_info, None)? };
@@ -10589,6 +11133,7 @@ fn upload_cubemap_rgba(
         view,
         sampler,
         descriptor_sets,
+        mip_levels: ibl_mip_count(size),
     })
 }
 
@@ -11560,6 +12105,85 @@ pub extern "C" fn renderer_is_tonemapping_enabled(renderer: u64) -> bool {
         Renderer::is_tonemapping_enabled,
     )
     .unwrap_or(false)
+}
+
+/// `extern void renderer_set_post_chain(Renderer renderer, const char* passes);`
+///
+/// `passes` is a comma-separated ordered list of pass names (`lit`, `ssr`,
+/// `bloom`, `tonemap`, `ui`). Unknown names are ignored, `lit` is always
+/// included, and an empty/NULL string restores the default chain (B-091).
+#[no_mangle]
+/// # Safety
+/// `passes` must be NULL or point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_set_post_chain(
+    renderer: u64,
+    passes: *const libc::c_char,
+) {
+    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+        if passes.is_null() {
+            renderer.set_post_chain(&[]);
+            return;
+        }
+        let names = unsafe { crate::cstr_to_string(passes, "passes") };
+        let chain: Vec<PassNode> = names
+            .split(',')
+            .filter_map(PostPass::from_name)
+            .map(PassNode::new)
+            .collect();
+        renderer.set_post_chain(&chain);
+    }
+}
+
+/// `extern bool renderer_set_post_pass_enabled(Renderer renderer, const char* pass, bool enabled);`
+#[no_mangle]
+/// # Safety
+/// `pass` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_set_post_pass_enabled(
+    renderer: u64,
+    pass: *const libc::c_char,
+    enabled: bool,
+) -> bool {
+    if pass.is_null() {
+        return false;
+    }
+    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+        return false;
+    };
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.set_post_pass_enabled(name, enabled)
+    })
+    .unwrap_or(false)
+}
+
+/// `extern bool renderer_is_post_pass_enabled(Renderer renderer, const char* pass);`
+#[no_mangle]
+/// # Safety
+/// `pass` must point to a valid NUL-terminated C string.
+pub unsafe extern "C" fn renderer_is_post_pass_enabled(
+    renderer: u64,
+    pass: *const libc::c_char,
+) -> bool {
+    if pass.is_null() {
+        return false;
+    }
+    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+        return false;
+    };
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.is_post_pass_enabled(name)
+    })
+    .unwrap_or(false)
+}
+
+/// `extern int renderer_post_pass_count(Renderer renderer);`
+///
+/// Number of compositor passes that ran in the last frame (B-091).
+#[no_mangle]
+pub extern "C" fn renderer_post_pass_count(renderer: u64) -> libc::c_int {
+    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+        r.stats().post_passes.len() as libc::c_int
+    })
+    .unwrap_or(0)
 }
 
 /// `extern int renderer_add_reflection_probe(Renderer renderer, float x, float y, float z, float radius);`
@@ -12832,6 +13456,180 @@ mod tests {
         assert_eq!(u.uv_transform, [2.0, 4.0, 0.25, -0.5]);
         assert_eq!(u.map_flags, [0.0, 1.0, 1.0, 1.0]);
         assert_eq!(resolved.to_material_diffuse(), [0.5, 0.6, 0.7, 0.0]);
+    }
+
+    #[test]
+    fn test_compositor_chain_normalization_and_planning() {
+        // Default chain runs lit → ssr → bloom → tonemap → ui in order.
+        let chain = default_post_chain();
+        assert_eq!(
+            chain.iter().map(|n| n.pass).collect::<Vec<_>>(),
+            vec![
+                PostPass::Lit,
+                PostPass::Ssr,
+                PostPass::Bloom,
+                PostPass::Tonemap,
+                PostPass::Ui
+            ]
+        );
+        assert!(chain.iter().all(|n| n.enabled));
+
+        // `Lit` is mandatory: a disabled Lit node is re-enabled by normalization.
+        let lit_off = vec![
+            PassNode::new(PostPass::Lit).with_enabled(false),
+            PassNode::new(PostPass::Ui),
+        ];
+        let norm_lit = normalize_post_chain(&lit_off);
+        assert_eq!(norm_lit[0].pass, PostPass::Lit);
+        assert!(norm_lit[0].enabled);
+
+        // Normalization drops duplicates and prepends Lit when it is missing.
+        let dup = vec![
+            PassNode::new(PostPass::Tonemap),
+            PassNode::new(PostPass::Tonemap),
+            PassNode::new(PostPass::Ui),
+        ];
+        let norm = normalize_post_chain(&dup);
+        assert_eq!(
+            norm.iter().map(|n| n.pass).collect::<Vec<_>>(),
+            vec![PostPass::Lit, PostPass::Tonemap, PostPass::Ui]
+        );
+
+        // Planning honours enabled flags and device state.
+        let mut chain = default_post_chain();
+        let plan = plan_post_passes(&chain, true, true, true);
+        assert_eq!(
+            plan,
+            vec![
+                PostPass::Lit,
+                PostPass::Ssr,
+                PostPass::Bloom,
+                PostPass::Tonemap,
+                PostPass::Ui
+            ]
+        );
+        // Tonemap requires an HDR target plus tonemapping; SSR requires reflections.
+        let plan_no_hdr = plan_post_passes(&chain, false, true, true);
+        assert!(!plan_no_hdr.contains(&PostPass::Tonemap));
+        let plan_no_refl = plan_post_passes(&chain, true, true, false);
+        assert!(!plan_no_refl.contains(&PostPass::Ssr));
+        // Disabling a node keeps its position but removes it from the plan.
+        chain[1] = chain[1].with_enabled(false);
+        let plan_disabled = plan_post_passes(&chain, true, true, true);
+        assert_eq!(
+            plan_disabled,
+            vec![
+                PostPass::Lit,
+                PostPass::Bloom,
+                PostPass::Tonemap,
+                PostPass::Ui
+            ]
+        );
+
+        // Name round-trip and unknown names.
+        for pass in [
+            PostPass::Lit,
+            PostPass::Ssr,
+            PostPass::Bloom,
+            PostPass::Tonemap,
+            PostPass::Ui,
+        ] {
+            assert_eq!(PostPass::from_name(pass.as_str()), Some(pass));
+        }
+        assert_eq!(PostPass::from_name("nope"), None);
+        // Bloom is chainable but not yet implemented (B-092).
+        assert!(!is_post_pass_implemented(PostPass::Bloom));
+        assert!(is_post_pass_implemented(PostPass::Lit));
+    }
+
+    #[test]
+    fn test_ibl_mip_dimensions_and_count() {
+        // Count is clamped to the 6-level budget and never zero.
+        assert_eq!(ibl_mip_count(1), 1);
+        assert_eq!(ibl_mip_count(2), 2);
+        assert_eq!(ibl_mip_count(32), 6);
+        assert_eq!(ibl_mip_count(1024), IBL_MAX_MIP_LEVELS);
+        // Levels halve per mip and stop at 1x1.
+        assert_eq!(ibl_mip_dim(32, 0), 32);
+        assert_eq!(ibl_mip_dim(32, 3), 4);
+        assert_eq!(ibl_mip_dim(32, 5), 1);
+        assert_eq!(ibl_mip_dim(1, 3), 1);
+    }
+
+    #[test]
+    fn test_cube_face_dir_uv_roundtrip() {
+        for face in 0..6 {
+            // Interior texel centers only: exact cube edges are ambiguous by design.
+            for (u, v) in [(0.5f32, 0.5f32), (0.25, 0.75), (0.125, 0.875)] {
+                let dir = cube_face_dir(face, u, v);
+                let (rt_face, rt_u, rt_v) = cube_dir_to_face_uv(dir).expect("non-zero direction");
+                assert_eq!(rt_face, face, "face {face} at ({u}, {v})");
+                assert!((rt_u - u).abs() < 1e-4 && (rt_v - v).abs() < 1e-4);
+            }
+        }
+        assert!(cube_dir_to_face_uv(Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn test_ibl_mip_chain_level_lengths_and_blur() {
+        // 4x4 faces so the chain fits the 6-level budget.
+        let size = 4u32;
+        let face_texels = (size * size) as usize;
+        // Base level: a checkerboard of black/white so blurring is measurable.
+        let mut packed = vec![0u8; face_texels * 4 * 6];
+        for face in 0..6usize {
+            for y in 0..size {
+                for x in 0..size {
+                    let i = (face * face_texels + (y * size + x) as usize) * 4;
+                    let on = (x + y) % 2 == 0;
+                    let v = if on { 255u8 } else { 0u8 };
+                    packed[i] = v;
+                    packed[i + 1] = v;
+                    packed[i + 2] = v;
+                    packed[i + 3] = 255;
+                }
+            }
+        }
+        let chain = build_ibl_mip_chain(size, &packed, ibl_mip_count(size));
+        assert_eq!(chain.len(), ibl_mip_count(size) as usize);
+        for (level, bytes) in chain.iter().enumerate() {
+            let dim = ibl_mip_dim(size, level as u32);
+            assert_eq!(bytes.len(), (dim * dim * 4 * 6) as usize, "level {level}");
+        }
+        // Base level is the untouched source (linear round-trip within rounding).
+        assert!(chain[0]
+            .chunks_exact(4)
+            .zip(packed.chunks_exact(4))
+            .all(|(a, b)| (a[0] as i16 - b[0] as i16).abs() <= 1));
+        // The coarsest level is a wide-cone average: the checkerboard contrast
+        // must collapse toward mid grey rather than stay black/white. Because
+        // the blur runs in linear light, sRGB(0.5) ≈ 188 is the expected center.
+        let coarsest = chain.last().unwrap();
+        let mean: f32 = coarsest.chunks_exact(4).map(|p| p[0] as f32).sum::<f32>()
+            / coarsest.chunks_exact(4).count() as f32;
+        assert!((mean - 188.0).abs() < 12.0, "coarsest mean {mean}");
+        assert!(coarsest.chunks_exact(4).all(|p| p[0] > 120 && p[0] < 235));
+    }
+
+    #[test]
+    fn test_ibl_prefilter_of_uniform_cubemap_is_preserved() {
+        let size = 4u32;
+        let face_texels = (size * size) as usize;
+        let mut packed = vec![0u8; face_texels * 4 * 6];
+        for px in packed.chunks_exact_mut(4) {
+            px.copy_from_slice(&[128, 128, 128, 255]);
+        }
+        let chain = build_ibl_mip_chain(size, &packed, ibl_mip_count(size));
+        // A constant environment must survive prefiltering unchanged at every mip.
+        for (level, bytes) in chain.iter().enumerate() {
+            for px in bytes.chunks_exact(4) {
+                assert!(
+                    (px[0] as i16 - 128).abs() <= 2,
+                    "level {level} drifted to {}",
+                    px[0]
+                );
+            }
+        }
     }
 }
 

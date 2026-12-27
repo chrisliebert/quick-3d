@@ -21,6 +21,9 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     vec4 reflectionParams;
     vec4 viewport;
     mat4 invViewProj;
+    // x = local lights enabled, y = active light count, z = tonemap,
+    // w = prefiltered skybox IBL mip count (B-090)
+    vec4 lightParams;
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
@@ -115,15 +118,28 @@ vec3 proceduralSky(vec3 dir, vec3 sunDir) {
     return max(sky, vec3(0.0));
 }
 
-vec3 sampleEnvironment(vec3 R, vec3 sunDir) {
+vec3 sampleEnvironmentLod(vec3 R, vec3 sunDir, float lod) {
     if (ubo.reflectionParams.y > 0.5 && ubo.reflectionParams.z > 0.5) {
-        return texture(skyboxCubemap, R).rgb;
+        return textureLod(skyboxCubemap, R, lod).rgb;
     }
     if (ubo.reflectionParams.y > 0.5) {
         return proceduralSky(R, sunDir);
     }
     float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
     return mix(vec3(0.28, 0.25, 0.21), vec3(0.65, 0.80, 0.98), skyR);
+}
+
+vec3 sampleEnvironment(vec3 R, vec3 sunDir) {
+    return sampleEnvironmentLod(R, sunDir, 0.0);
+}
+
+// Diffuse irradiance from the coarsest prefiltered IBL mip (B-090).
+vec3 sampleIrradiance(vec3 N, vec3 sunDir, vec3 fallback) {
+    if (ubo.reflectionParams.y > 0.5 && ubo.reflectionParams.z > 0.5 && ubo.lightParams.w > 0.5) {
+        vec3 e = textureLod(skyboxCubemap, N, ubo.lightParams.w).rgb;
+        return max(e, vec3(0.0)) * 0.85 + fallback * 0.15;
+    }
+    return fallback;
 }
 
 bool traceOcclusion(vec3 origin, vec3 direction, float tMax) {
@@ -262,13 +278,15 @@ void main() {
     vec3 skyColor = vec3(0.45, 0.62, 0.85);
     vec3 groundColor = vec3(0.28, 0.25, 0.21);
     vec3 irradiance = mix(groundColor, skyColor, up);
+    irradiance = sampleIrradiance(N, L, irradiance);
     vec3 R = reflect(-V, N);
     vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
 
+    float maxIblLod = max(ubo.lightParams.w - 1.0, 0.0);
     vec3 specIBL = vec3(0.0);
     if (ubo.reflectionParams.x > 0.5) {
-        vec3 env = sampleEnvironment(R, L);
+        vec3 env = sampleEnvironmentLod(R, L, roughness * maxIblLod);
         vec3 reflected = traceReflection(fragWorldPos + N * 0.01, R, L, env);
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);

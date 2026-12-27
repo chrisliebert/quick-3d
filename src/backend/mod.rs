@@ -85,6 +85,11 @@ pub(crate) trait RendererBackend {
     fn is_tonemapping_enabled(&self) -> bool {
         true
     }
+    /// Ordered compositor pass chain (B-091).
+    fn set_post_chain(&mut self, _chain: &[crate::renderer::PassNode]) {}
+    fn post_chain(&self) -> Vec<crate::renderer::PassNode> {
+        crate::renderer::default_post_chain()
+    }
     fn set_auto_instancing_enabled(&mut self, _enabled: bool) {}
     fn is_auto_instancing_enabled(&self) -> bool {
         true

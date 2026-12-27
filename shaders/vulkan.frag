@@ -351,15 +351,32 @@ vec3 proceduralSky(vec3 dir, vec3 sunDir) {
     return max(sky, vec3(0.0));
 }
 
-vec3 sampleEnvironment(vec3 R, vec3 sunDir) {
+vec3 sampleEnvironmentLod(vec3 R, vec3 sunDir, float lod) {
     if (ubo.reflectionParams.y > 0.5 && ubo.reflectionParams.z > 0.5) {
-        return texture(skyboxCubemap, R).rgb;
+        return textureLod(skyboxCubemap, R, lod).rgb;
     }
     if (ubo.reflectionParams.y > 0.5) {
         return proceduralSky(R, sunDir);
     }
     float skyR = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
     return mix(vec3(0.28, 0.25, 0.21), vec3(0.65, 0.80, 0.98), skyR);
+}
+
+vec3 sampleEnvironment(vec3 R, vec3 sunDir) {
+    return sampleEnvironmentLod(R, sunDir, 0.0);
+}
+
+/// Diffuse irradiance from the prefiltered IBL chain: the coarsest mip is a
+/// wide-cone average of the environment, which stands in for the irradiance
+/// convolution on this CPU-prefiltered path (B-090).
+vec3 sampleIrradiance(vec3 N, vec3 sunDir, vec3 fallback) {
+    if (ubo.reflectionParams.y > 0.5 && ubo.reflectionParams.z > 0.5 && ubo.lightParams.w > 0.5) {
+        vec3 e = textureLod(skyboxCubemap, N, ubo.lightParams.w).rgb;
+        // Irradiance is ~PI-scaled radiance for a cosine lobe; the coarsest mip
+        // already carries the cosine weighting, so only a mild gain is applied.
+        return max(e, vec3(0.0)) * 0.85 + fallback * 0.15;
+    }
+    return fallback;
 }
 
 bool projectWorldToUv(vec3 worldPos, out vec2 uv, out float depth) {
@@ -499,18 +516,24 @@ void main() {
     vec3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
     Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
-    // Procedural sky/ground hemisphere IBL (matches daytime procedural skybox)
+    // Sky/ground hemisphere irradiance, refined by the prefiltered IBL chain.
     float up = N.y * 0.5 + 0.5;
     vec3 skyColor = vec3(0.45, 0.62, 0.85);
     vec3 groundColor = vec3(0.28, 0.25, 0.21);
     vec3 irradiance = mix(groundColor, skyColor, up);
+    irradiance = sampleIrradiance(N, L, irradiance);
     vec3 R = reflect(-V, N);
     vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
 
+    // Roughness selects the prefiltered mip: level 0 is mirror-sharp, the
+    // coarsest level is a wide-cone average (diffuse-like) radiance.
+    float maxIblLod = max(ubo.lightParams.w - 1.0, 0.0);
+    float iblLod = roughness * maxIblLod;
+
     vec3 specIBL = vec3(0.0);
     if (ubo.reflectionParams.x > 0.5) {
-        vec3 env = sampleEnvironment(R, L);
+        vec3 env = sampleEnvironmentLod(R, L, iblLod);
         vec3 reflected = env;
         // Screen-space scene hits replace the environment on smooth surfaces.
         float ssrWeight = (1.0 - roughness) * (1.0 - roughness);

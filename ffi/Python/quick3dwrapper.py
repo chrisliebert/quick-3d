@@ -85,6 +85,10 @@ _FUNCTION_NAMES = (
     "renderer_shadow_cascade_count",
     "renderer_set_tonemapping_enabled",
     "renderer_is_tonemapping_enabled",
+    "renderer_set_post_chain",
+    "renderer_set_post_pass_enabled",
+    "renderer_is_post_pass_enabled",
+    "renderer_post_pass_count",
     "renderer_add_reflection_probe",
     "renderer_remove_reflection_probe",
     "renderer_bake_reflection_probes",
@@ -337,6 +341,10 @@ if not _try_load_swig_backend():
     _c_renderer_shadow_cascade_count = _bind("renderer_shadow_cascade_count", [ctypes.c_uint64], ctypes.c_int)
     _c_renderer_set_tonemapping_enabled = _bind("renderer_set_tonemapping_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_tonemapping_enabled = _bind("renderer_is_tonemapping_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_post_chain = _bind("renderer_set_post_chain", [ctypes.c_uint64, ctypes.c_char_p], None)
+    _c_renderer_set_post_pass_enabled = _bind("renderer_set_post_pass_enabled", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_bool], ctypes.c_bool)
+    _c_renderer_is_post_pass_enabled = _bind("renderer_is_post_pass_enabled", [ctypes.c_uint64, ctypes.c_char_p], ctypes.c_bool)
+    _c_renderer_post_pass_count = _bind("renderer_post_pass_count", [ctypes.c_uint64], ctypes.c_int)
     _c_renderer_add_reflection_probe = _bind("renderer_add_reflection_probe", [ctypes.c_uint64] + [ctypes.c_float] * 4, ctypes.c_int)
     _c_renderer_remove_reflection_probe = _bind("renderer_remove_reflection_probe", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
     _c_renderer_bake_reflection_probes = _bind("renderer_bake_reflection_probes", [ctypes.c_uint64] * 3, ctypes.c_bool)
@@ -595,6 +603,18 @@ if not _try_load_swig_backend():
 
     def renderer_is_tonemapping_enabled(renderer: int) -> bool:
         return bool(_c_renderer_is_tonemapping_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_post_chain(renderer: int, passes: Union[str, bytes, None]) -> None:
+        _c_renderer_set_post_chain(_require_handle(renderer, "renderer"), _cstr(passes))
+
+    def renderer_set_post_pass_enabled(renderer: int, pass_name: Union[str, bytes], enabled: bool) -> bool:
+        return bool(_c_renderer_set_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name), bool(enabled)))
+
+    def renderer_is_post_pass_enabled(renderer: int, pass_name: Union[str, bytes]) -> bool:
+        return bool(_c_renderer_is_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name)))
+
+    def renderer_post_pass_count(renderer: int) -> int:
+        return _c_renderer_post_pass_count(_require_handle(renderer, "renderer"))
 
     def renderer_add_reflection_probe(renderer: int, x: float, y: float, z: float, radius: float) -> int:
         return _c_renderer_add_reflection_probe(_require_handle(renderer, "renderer"), x, y, z, radius)

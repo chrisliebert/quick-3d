@@ -615,6 +615,8 @@ pub struct MetalSurface {
     reflections_enabled: bool,
     /// Runtime Forward+ per-object light culling toggle (B-086).
     forward_plus_enabled: bool,
+    /// Ordered compositor pass chain (B-091).
+    post_chain: Vec<crate::renderer::PassNode>,
     /// Real Obj-C surface handle (None until the main-thread attach runs).
     layer: Option<RetainedLayer>,
     /// Real `id<MTLDevice>` (None → system default resolved on attach).
@@ -688,6 +690,7 @@ impl MetalSurface {
             shadows_enabled: true,
             reflections_enabled: true,
             forward_plus_enabled: true,
+            post_chain: crate::renderer::default_post_chain(),
             layer: None,
             device: None,
             pending_attach: true,
@@ -961,6 +964,14 @@ impl RendererBackend for MetalSurface {
 
     fn is_tonemapping_enabled(&self) -> bool {
         self.pipeline.tonemapping_enabled
+    }
+
+    fn set_post_chain(&mut self, chain: &[crate::renderer::PassNode]) {
+        self.post_chain = crate::renderer::normalize_post_chain(chain);
+    }
+
+    fn post_chain(&self) -> Vec<crate::renderer::PassNode> {
+        self.post_chain.clone()
     }
 
     fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize> {
@@ -1488,6 +1499,16 @@ impl RendererBackend for MetalSurface {
                 0
             },
             forward_plus: self.forward_plus_enabled && self.pipeline.light_table.len() > 0,
+            local_shadow_lights: 0,
+            post_passes: crate::renderer::plan_post_passes(
+                &self.post_chain,
+                false,
+                self.pipeline.tonemapping_enabled,
+                self.reflections_enabled,
+            )
+            .into_iter()
+            .filter(|p| crate::renderer::is_post_pass_implemented(*p))
+            .collect(),
         })
     }
 }

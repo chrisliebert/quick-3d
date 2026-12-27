@@ -66,6 +66,10 @@ extern void renderer_set_shadow_cascades(unsigned long long renderer, int cascad
 extern int renderer_shadow_cascade_count(unsigned long long renderer);
 extern void renderer_set_tonemapping_enabled(unsigned long long renderer, bool enabled);
 extern bool renderer_is_tonemapping_enabled(unsigned long long renderer);
+extern void renderer_set_post_chain(unsigned long long renderer, const char* passes);
+extern bool renderer_set_post_pass_enabled(unsigned long long renderer, const char* pass, bool enabled);
+extern bool renderer_is_post_pass_enabled(unsigned long long renderer, const char* pass);
+extern int renderer_post_pass_count(unsigned long long renderer);
 extern int renderer_add_reflection_probe(unsigned long long renderer, float x, float y, float z, float radius);
 extern bool renderer_remove_reflection_probe(unsigned long long renderer, int probe_id);
 extern bool renderer_bake_reflection_probes(unsigned long long renderer, unsigned long long shader, unsigned long long camera);

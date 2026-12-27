@@ -2,7 +2,9 @@
 
 > Status: research document. Evidence drawn from the OGRE 14 / 13 release notes, the Unity 6
 > "Render pipeline feature comparison", the Godot 4 features page, and the Bevy homepage.
-> quick-3d column reflects `master` at the time of writing (post ray-tracing #45).
+> quick-3d column reflects `master` after sprint S12's Tier-1/2/3 wave (point/spot lights,
+> Forward+ culling, cascaded shadows, local-light shadows, HDR + ACES tonemapping, reflection
+> probes, mesh LOD + Q3D3 cache, automatic instancing) and #45/#46 ray tracing.
 
 ## 1. Why OGRE is the right benchmark for quick-3d
 
@@ -17,16 +19,16 @@ Key structural similarities:
 | Concern | OGRE | quick-3d |
 |---|---|---|
 | Core language | C++ | Rust |
-| Primary API | Scene-oriented C++ classes | `Renderer` / `SceneGraph` / `Camera` structs + 69-export C ABI |
+| Primary API | Scene-oriented C++ classes | `Renderer` / `SceneGraph` / `Camera` structs + 97-export C ABI (genbind-generated [quick3d.h](../../quick3d.h)) |
 | Scripting | Python (HighPy), Java, C# (SWIG) | Python, Lua, Java, .NET (ctypes/SWIG/P-Invoke) |
 | Backends | Vulkan, D3D11, GL3+, GLES2, Metal (MoltenVK) | Vulkan 1.2, native Metal, WASM stub |
-| Asset pipeline | `.mesh` serializer + Blender exporter | OBJ/MTL, glTF, Q3D2 binary cache, SQLite |
-| Shader authoring | RTSS (runtime shader synthesis) + material scripts | Hand-written GLSL/MSL SPIR-V |
+| Asset pipeline | `.mesh` serializer + Blender exporter | OBJ/MTL, glTF, Q3D3 binary cache (with LODs), SQLite |
+| Shader authoring | RTSS (runtime shader synthesis) + material scripts | Hand-written GLSL/MSL SPIR-V (glslc recompiled in-tree) |
 
 The important difference: **OGRE's "shader generator" (RTSS) is its crown jewel.** Most of the
 features below are things RTSS gives you for free by toggling a sub-render-state in a material
-script, without writing a shader. quick-3d currently requires hand-written shaders for every
-lighting variation, which is the single biggest structural gap.
+script. quick-3d's hand-written shaders now cover most of what RTSS offers for lighting, shadows
+and HDR — the remaining structural gap is per-user shader generation, not fixed features.
 
 ## 2. Feature matrix
 
@@ -42,7 +44,7 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | Native Metal | ◐ (MoltenVK) | ✅ | ✅ | ✅ | ◐ (wgpu) |
 | Web / WASM | ✅ (Emscripten, WebGL2) | ◐ (compiles, no GPU path) | ✅ WebGPU | ✅ | ✅ (WebGL2/WebGPU) |
 | Android | ✅ (F-Droid sample) | ✅ (NativeActivity) | ✅ | ✅ | ✅ |
-| HDR display output (scRGB / FP16 swapchain) | ✅ (14.6) | ⬜ | ✅ HDRP | ◐ | ◐ |
+| HDR display output (scRGB / FP16 swapchain) | ✅ (14.6) | ◐ (FP16 offscreen + ACES tonemap; swapchain still LDR) | ✅ HDRP | ◐ | ◐ |
 | Wayland | ✅ (14.3) | ✅ (winit) | ⬜ | ✅ | ✅ (winit) |
 
 ### 2.2 Lighting
@@ -50,12 +52,12 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | Feature | OGRE 14 | quick-3d | Unity 6 URP | Unity 6 HDRP | Godot 4 | Bevy |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | Directional light | ✅ | ✅ (single, fixed) | ✅ | ✅ | ✅ | ✅ |
-| Point lights | ✅ | ⬜ | ✅ | ✅ | ✅ | ✅ |
-| Spot lights (cone) | ✅ | ⬜ | ✅ | ✅ | ✅ | ✅ |
-| Rect / tube area lights | ✅ (14.1) | ⬜ | ◐ baked | ✅ real-time | ◐ | ⬜ |
-| Multiple dynamic lights per object | ✅ | ⬜ (1 total) | ◐ 8 per object fwd | ✅ | ✅ | ✅ |
-| Clustered / Forward+ light culling | ✅ (14.6) | n/a | ✅ Forward+ | ✅ hybrid | ✅ | ◐ |
-| IBL from cubemap | ✅ (13.6) | ◐ skybox-only | ✅ | ✅ | ✅ | ✅ |
+| Point lights | ✅ | ✅ (16 slots, B-084) | ✅ | ✅ | ✅ | ✅ |
+| Spot lights (cone) | ✅ | ✅ (16-slot shared array, B-084) | ✅ | ✅ | ✅ | ✅ |
+| Rect / tube area lights | ✅ (14.1) | ⬜ | ◐ baked | ✅ real-time | ✅ real-time | ⬜ |
+| Multiple dynamic lights per object | ✅ | ✅ (16 global; Forward+ tiles per fragment) | ◐ 8 per object fwd | ✅ | ✅ | ✅ |
+| Clustered / Forward+ light culling | ✅ (14.6) | ✅ (Vulkan 16×16 tile lists; Metal per-object lists, B-086) | ✅ Forward+ | ✅ hybrid | ✅ | ◐ |
+| IBL from cubemap | ✅ (13.6) | ◐ skybox-only (prefiltered probes pending, B-090) | ✅ | ✅ | ✅ | ✅ |
 | Light cookies / IES profiles | ✅ | ⬜ | ✅ | ✅ | ◐ | ⬜ |
 | Physical light units | ◐ | ⬜ | ⬜ | ✅ | ✅ | ⬜ |
 | Baked / realtime GI | ◐ (via addons) | ⬜ | ✅ (APV) | ✅ (DDGI) | ✅ (SDFGI) | ⬜ |
@@ -66,11 +68,11 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | Directional shadow map | ✅ | ✅ 2048² D32 | ✅ | ✅ | ✅ | ✅ |
 | PCF filtering | ✅ | ✅ 16-tap Poisson | ✅ | ✅ | ✅ | ✅ |
-| Cascaded shadow maps (PSSM/CSM) | ✅ (PSSM3) | ⬜ | ✅ 1-4 | ✅ 1-4 | ✅ | ◐ |
-| Point-light (cube) shadows | ✅ (14.4 cubemap layers) | ⬜ | ✅ | ✅ | ✅ | ◐ |
-| Spot-light shadows | ✅ | ⬜ | ✅ | ✅ | ✅ | ✅ |
+| Cascaded shadow maps (PSSM/CSM) | ✅ (PSSM3) | ✅ 3 cascades in a 2D-array texture, runtime 1–3 (B-085) | ✅ 1-4 | ✅ 1-4 | ✅ | ◐ |
+| Point-light (cube) shadows | ✅ (14.4 cubemap layers) | ✅ cube-array atlas, 1024²/face (B-089) | ✅ | ✅ | ✅ | ◐ |
+| Spot-light shadows | ✅ | ✅ (1 cube-array face per light) | ✅ | ✅ | ✅ | ✅ |
 | Ray-traced shadows | ⬜ | ✅ (ray query) | ⬜ | ✅ (HDRP RT) | ✅ (4.4+) | ⬜ |
-| Shadow pancaking / stable cascades | ✅ (13.6) | ⬜ | ✅ | ✅ | ✅ | ◐ |
+| Shadow pancaking / stable cascades | ✅ (13.6) | ◐ (texel-snapped ortho cascades, no pancaking) | ✅ | ✅ | ✅ | ◐ |
 | Runtime shadow toggle | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ### 2.4 Materials & shading
@@ -80,13 +82,13 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | PBR metallic/roughness | ✅ RTSS (13.3) | ✅ (Filament-style factors + maps) | ✅ | ✅ | ✅ |
 | Runtime shader generation (RTSS / Shader Graph) | ✅ RTSS | ⬜ hand-written | ✅ Shader Graph | ✅ Visual Shader | ⬜ |
 | Normal mapping | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Parallax / relief mapping | ✅ (14 POM) | ⬜ | ✅ | ✅ | ⬜ |
+| Parallax / relief mapping | ✅ (14 POM) | ⬜ (planned, B-093) | ✅ | ✅ | ⬜ |
 | Triplanar texturing | ✅ | ⬜ | ✅ | ✅ | ◐ |
 | Clear coat / sheen / anisotropy | ◐ | ⬜ | ✅ HDRP | ◐ | ⬜ |
 | Transmission / refraction | ◐ | ⬜ | ✅ HDRP | ✅ | ⬜ |
 | Decals | ◐ (addon) | ⬜ | ✅ | ✅ | ⬜ |
-| Order-independent transparency | ✅ (13 weighted blended) | ⬜ | ◐ | ◐ | ⬜ |
-| Material LOD (one shader, multiple LODs) | ✅ (14.1) | ⬜ | ⬜ | ⬜ | ⬜ |
+| Order-independent transparency | ✅ (13 weighted blended) | ⬜ (planned, B-097) | ◐ | ◐ | ⬜ |
+| Material LOD (one shader, multiple LODs) | ✅ (14.1) | ◐ (geometry LODs via Q3D3; no shader-level LOD) | ⬜ | ⬜ | ⬜ |
 
 ### 2.5 Geometry, culling & instancing
 
@@ -95,9 +97,9 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | Scene graph with hierarchical transforms | ✅ | ✅ | ✅ | ✅ | ◐ (ECS parenting) |
 | Frustum culling | ✅ | ✅ SIMD (`frustum_query`) | ✅ | ✅ | ✅ |
 | BVH / spatial acceleration | ◐ | ✅ (`CullBvh`) | ◐ | ◐ | ⬜ |
-| Hardware instancing | ✅ (13.5 automatic) | ✅ `set_mesh_instances` (manual) | ✅ GPU instancing | ✅ | ✅ |
-| Automatic batching | ✅ | ⬜ | ✅ SRP Batcher | ◐ | ◐ |
-| Mesh LOD generation | ✅ MeshLodGenerator | ⬜ | ✅ | ✅ importer | ⬜ |
+| Hardware instancing | ✅ (13.5 automatic) | ✅ manual `set_mesh_instances` + ✅ automatic per-material batching ≥8 (B-095) | ✅ GPU instancing | ✅ | ✅ |
+| Automatic batching | ✅ | ✅ material-grouped auto-batches into a storage buffer, runtime toggle | ✅ SRP Batcher | ◐ | ◐ |
+| Mesh LOD generation | ✅ MeshLodGenerator | ✅ QEM edge collapse → 2 levels per mesh in the Q3D3 cache, screen-size selection (B-094) | ✅ | ✅ importer | ⬜ |
 | Impostors / billboard LOD | ◐ | ⬜ | ✅ | ◐ | ⬜ |
 | Occlusion culling | ◐ (addon) | ⬜ | ✅ Umbra | ✅ | ⬜ |
 | Mesh shaders (NV) | ✅ (14.3) | ⬜ | ⬜ | ⬜ | ⬜ |
@@ -113,17 +115,17 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | RT GI | ⬜ | ⬜ | ◐ (probe-based) | ◐ (4.5) | ⬜ |
 | Screen-space reflections (SSR) | ◐ (compositor sample) | ✅ | ◐ URP / ✅ HDRP | ✅ | ✅ |
 | Planar reflections | ✅ (compositor) | ⬜ | ✅ | ✅ | ✅ |
-| Screen-space AO / GI | ◐ | ⬜ | ✅ | ✅ | ◐ SSAO |
-| Reflection probes (baked cubemaps) | ✅ | ⬜ | ✅ | ✅ | ◐ |
+| Screen-space AO / GI | ◐ | ⬜ (planned, B-092) | ✅ | ✅ | ◐ SSAO |
+| Reflection probes (baked cubemaps) | ✅ | ✅ baked cube probes, roughness-blended with SSR (B-087); prefiltered IBL pending (B-090) | ✅ | ✅ | ◐ |
 
 ### 2.7 Post-processing & compositor
 
 | Feature | OGRE 14 | quick-3d | Unity 6 | Godot 4 | Bevy |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Compositor / render graph | ✅ Compositor | ⬜ | ✅ Render Graph | ✅ | ✅ Render Graph |
-| Bloom | ✅ | ⬜ | ✅ | ✅ | ✅ |
-| Tone mapping (ACES etc.) | ✅ | ◐ (in shader) | ✅ | ✅ | ✅ |
-| HDR pipeline (FP16 intermediates) | ✅ | ⬜ | ✅ | ✅ | ✅ |
+| Compositor / render graph | ✅ Compositor | ⬜ (planned, B-091) | ✅ Render Graph | ✅ | ✅ Render Graph |
+| Bloom | ✅ | ⬜ (planned, B-092) | ✅ | ✅ | ✅ |
+| Tone mapping (ACES etc.) | ✅ | ✅ Narkowicz ACES, runtime toggle, default on (B-088) | ✅ | ✅ | ✅ |
+| HDR pipeline (FP16 intermediates) | ✅ | ✅ offscreen R16G16B16A16_SFLOAT target (B-088) | ✅ | ✅ | ✅ |
 | Depth of field | ◐ | ⬜ | ✅ | ✅ | ◐ |
 | Motion blur / TAA | ◐ / ⬜ | ⬜ | ✅ | ✅ | ◐ / ⬜ |
 | FXAA / SMAA | ✅ | ⬜ | ✅ | ✅ | ✅ |
@@ -135,10 +137,10 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 
 | Feature | OGRE 14 | quick-3d | Unity 6 | Godot 4 | Bevy |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Skeletal animation (HW + SW skinning) | ✅ | ⬜ (glTF anim only, no skinning) | ✅ | ✅ | ✅ |
+| Skeletal animation (HW + SW skinning) | ✅ | ⬜ (glTF clips import; playback + skinning pending, B-064/B-096) | ✅ | ✅ | ✅ |
 | Morph targets / blend shapes | ◐ | ⬜ | ✅ | ✅ | ✅ |
 | Particle systems | ✅ | ⬜ | ✅ | ✅ | ◐ |
-| Terrain with LOD + splatting | ✅ | ◐ heightfield (no splatting/LOD) | ✅ | ✅ | ⬜ |
+| Terrain with LOD + splatting | ✅ | ◐ heightfield (CPU deformation; no splatting/LOD) | ✅ | ✅ | ⬜ |
 | Skybox / procedural sky | ✅ | ✅ (procedural Rayleigh/Mie + clouds) | ✅ | ✅ | ◐ |
 | Overlay text / 2D UI | ✅ Overlay + ImGui | ◐ overlay batch | ✅ | ✅ | ✅ |
 | Editor gizmos (grid, axes, wireframe) | ✅ (14.6) | ✅ `add_grid` / `add_axis_gizmo` / `add_mesh_wireframe` | ✅ | ✅ | ◐ |
@@ -158,42 +160,44 @@ These are worth protecting as differentiators:
    per-MovableObject culling.
 4. **Procedural sky with domain-warped cumulus clouds** — OGRE ships a static sky dome; the
    cloud layer is a real visual win for the beach scene.
-5. **Memory safety + FFI** — a 69-export C ABI from Rust with no UB surface is a cleaner
-   embedding story than OGRE's C++ ABI (which OGRE itself documents as breaking across minors).
+5. **Memory safety + FFI** — a 97-export C ABI from Rust with no UB surface (generated by
+   genbind, so the header can never drift from the Rust surface) is a cleaner embedding story
+   than OGRE's C++ ABI (which OGRE itself documents as breaking across minors).
+6. **Cascaded shadows ahead of OGRE's PSSM** — B-085's 3 cascades live in a single
+   `VK_IMAGE_2D_ARRAY` with per-cascade texel-snapped, frustum-slice-fitted ortho matrices and a
+   runtime 1–3 toggle; a cleaner implementation than OGRE's layered shadow samplers.
+7. **Local-light shadows with validation-tested correctness** — B-089 renders point/spot shadows
+   into a cube-array atlas with 9-tap PCF, and the verification pass surfaced (and fixed) six
+   latent backend bugs — a level of rigor OGRE's release notes don't offer.
 
-## 4. Recommended features to adopt, ranked
+## 4. Remaining gaps and roadmap
 
-Ranked by (visual impact for Studio look-dev) × (fit with existing architecture) ÷ effort.
+### Delivered in the S12 wave (from this document's original tiers)
 
-### Tier 1 — high impact, builds directly on what exists
+| Row | Feature | Shipped |
+|---|---|---|
+| B-084 | Point + spot lights (16-slot uniform array, Cook-Torrance loop, runtime toggle) | ✅ Vulkan GLSL + Metal MSL |
+| B-085 | 3-cascade CSM in a 2D-array texture, `set_shadow_cascades(1..=3)` | ✅ |
+| B-086 | Forward+ clustered light culling (Vulkan compute tile lists, Metal per-object) | ✅ |
+| B-087 | Baked reflection probes, blended with SSR by roughness | ✅ (prefiltered mips still open) |
+| B-088 | FP16 HDR target + Narkowicz ACES tonemap toggle (default on) | ✅ |
+| B-089 | Point/spot shadow cube-array atlas (1024²/face, 9-tap PCF) | ✅ |
+| B-094 | Mesh LOD generation (QEM edge collapse → Q3D3 cache, screen-size selection) | ✅ |
+| B-095 | Automatic GPU instancing (per-material batches ≥ 8, runtime toggle) | ✅ |
 
-| # | Feature | Why | Approach |
+### Still open
+
+| Row | Feature | Status | Notes |
 |---|---|---|---|
-| 1 | **Point & spot lights** (OGRE: unlimited per object; Unity URP: 8 fwd) | The single biggest lighting gap. Studio look-dev needs practical lights. | Add a `lights: Vec<Light>` to `FrameUniforms` with a fixed max (e.g. 16). Loop in the lit fragment shader. Add `Renderer::add_light / remove_light / set_light_transform`. Shadow support for these lands in Tier 2. |
-| 2 | **Cascade shadow maps (CSM, 3 splits)** | Removes shadow aliasing in the beach scene's near field; OGRE's PSSM3, Unity's 1–4 cascades. | Extend the shadow pass to 3 orthographic matrices; pack into a `texture2DArray`. 14.4's "layered shadow samplers" idea maps directly onto a Vulkan `VK_IMAGE_2D_ARRAY`. |
-| 3 | **Clustered light culling (Forward+)** | Without it, 16 lights × every fragment is wasteful. OGRE 14.6 added `SRS_CLUSTERED_LIGHT_CULLING`. | Compute a 16×16 tile light list in a compute pass (Vulkan already has compute via ray query infrastructure). Metal can start with per-object light lists. |
-| 4 | **Reflection probes** | SSR alone breaks off-screen and on rough surfaces. OGRE, Unity, Godot all ship baked cubemap probes. | Reuse `set_skybox_cubemap_faces` plumbing: capture 6 faces into a `VkCubeMap` once per probe, blend with SSR by roughness. |
-| 5 | **Tone mapping + sRGB-correct HDR intermediates** | Cheap, immediately improves the beach scene's blown-out water highlights. OGRE 13 moved lighting to linear space via `setTargetLinearColours`. | Add an ACES/AgX tonemap at the end of the lit shader; switch the color attachment to `R16G16B16A16_SFLOAT` when supported. |
-
-### Tier 2 — studio-grade rendering
-
-| # | Feature | Why | Approach |
-|---|---|---|---|
-| 6 | **Point/spot shadow maps (cube arrays)** | Completes #1. OGRE 14.4 renders point-light shadows into cubemap faces. | Single `VK_IMAGE_CUBE_ARRAY` atlas, 6 faces per light, 1024² each. |
-| 7 | **IBL with prefiltered mips (Filament-style)** | OGRE 13.6 uses the Filament `cmgen` workflow; quick-3d already uses Filament lighting equations. | Generate roughness mips for the skybox cubemap at upload; sample by `roughness`. Removes the hard skybox/SSR split. |
-| 8 | **Compositor framework (render graph)** | Prerequisite for bloom, DOF, SSAO, and any user post-FX. OGRE's Compositor scripts are the model. | Start with a `Vec<PassNode>` executed in order: lit → SSR → bloom → tonemap → UI. Expose `Renderer::set_post_chain(&[PostEffect])`. |
-| 9 | **Bloom + SSAO** | The two most requested look-dev effects once a compositor exists. Standard separable Gaussian bloom; SSAO from the existing depth buffer. |
-| 10 | **Parallax occlusion mapping** | OGRE 14 added `parallax_occlusion` to the terrain and RTSS. | Heights from the existing roughness/metallic textures or a new `height_texname`. |
-
-### Tier 3 — content pipeline & scalability
-
-| # | Feature | Why | Approach |
-|---|---|---|---|
-| 11 | **Mesh LOD generation** | OGRE's `MeshLodGenerator` with `-optvtxcache`. Quick-3d renders 1.46 M triangles for the beach scene; LOD would halve that. | Quadric-edge-collapse offline into the Q3D2 cache; runtime selects by screen-space size. |
-| 12 | **Automatic instancing / batching** | OGRE 13.5 batches visible SubEntities with zero user code. quick-3d has manual `set_mesh_instances`. | Auto-batch meshes sharing a material when `count ≥ N` by writing per-instance transforms into a storage buffer. |
-| 13 | **Skeletal skinning** | glTF animations load but there is no skinning; characters can't be posed. OGRE 13.5 moved bones to GPU ("object space bones"). | 4-bones-per-vertex skinning in the vertex shader; reuse the existing animation player. |
-| 14 | **Weighted blended OIT** | OGRE 13 ships it as an RTSS stage. The beach scene's water and glass would benefit. | Two render targets (weight + color), resolve in the compositor. |
-| 15 | **Shader permutation caching** | OGRE 14.1 `ACT_MATERIAL_LOD_INDEX`. Reduces shader variants. | Cache SPIR-V per (light count, shadow count, RT on/off) permutation; the RT toggle already implies this need. |
+| B-064 | glTF animation playback + skinning | open | S11's last row; gates B-096 |
+| B-090 | Prefiltered IBL (roughness mip chain for the skybox cubemap) | open | Builds on B-087 probes |
+| B-091 | Compositor v1 (ordered pass chain) | open | Prerequisite for B-092/B-097 |
+| B-092 | Bloom + SSAO | open | Blocked on B-091 |
+| B-093 | Parallax occlusion mapping | open | Blocked on B-088 ✅ (ready) |
+| B-096 | GPU skeletal skinning (4 bones/vertex) | open | Blocked on B-064 |
+| B-097 | Weighted-blended OIT | open | Blocked on B-091 |
+| B-098 | Shader permutation caching | open | Blocked on B-084/B-085 ✅ + B-088 ✅ → ready |
+| B-100 | Integration tests for the S12 feature set | open | tests stream |
 
 ### Explicitly not recommended
 
@@ -202,35 +206,9 @@ Ranked by (visual impact for Studio look-dev) × (fit with existing architecture
   a Windows-on-integrated-GPU target appears where Vulkan drivers are weak.
 - **Full game-engine features** (audio, physics, GDScript-like language): out of scope for a
   renderer library; let Studio own these.
-- **Rect/tube area lights** before point/spot: area lights are expensive and only matter after
-  the basic light types exist.
-
-## 5. Backlog rows
-
-Each row is independently shippable with a runtime toggle (matching the existing
-shadows / reflections / ray-tracing pattern, including `RenderStats` flags and C ABI exports).
-Added to `docs/backlog.md` via `scripts/backlog.py` (stream `core`, source = this document).
-
-| Tier | Row | Delivers | Depends on |
-|---|---|---|---|
-| 1 | B-084 | Point + spot lights, `RenderStats::active_lights` | — |
-| 1 | B-085 | 3-cascade CSM, `set_shadow_cascades(n)` | — |
-| 1 | B-086 | Forward+ tile light lists | B-084 |
-| 1 | B-087 | Reflection probes (`add_reflection_probe`, `bake_reflection_probes`) | — |
-| 1 | B-088 | Linear HDR + ACES tonemap toggle | — |
-| 2 | B-089 | Point/spot shadow cube arrays | B-084, B-085 |
-| 2 | B-090 | Prefiltered IBL | B-087 |
-| 2 | B-091 | Compositor v1 | B-088 |
-| 2 | B-092 | Bloom + SSAO | B-091 |
-| 2 | B-093 | Parallax occlusion mapping | B-088 |
-| 3 | B-094 | Mesh LOD generation | — |
-| 3 | B-095 | Automatic GPU instancing | — |
-| 3 | B-096 | GPU skeletal skinning | B-064 (glTF animation, open) |
-| 3 | B-097 | Weighted-blended OIT | B-091 |
-| 3 | B-098 | Shader permutation caching | B-084, B-085, B-088 |
-
-B-084, B-085, B-087, B-088, B-094, and B-095 have no dependencies and can start immediately
-in parallel streams; everything else unblocks as its prerequisites close.
+- **Rect/tube area lights**: the point/spot foundation (B-084) and Forward+ culling (B-086)
+  now exist, so area lights are a viable *future* extension rather than a blocker-shaped gap;
+  they remain the lowest-priority lighting addition.
 
 ## Sources
 
