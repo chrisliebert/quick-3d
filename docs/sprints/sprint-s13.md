@@ -5,12 +5,12 @@
 | Goal | Post-refactor critical review remediations: Vulkan teardown leak, FFI panic safety, vulkan/mod.rs decomposition, Metal/WASM verification, legacy SPV cleanup, clippy warnings, and docs path sync |
 | Dates | 2026-12-27..2027-01-17 |
 | Capacity | 4 concurrent lanes |
-| Status | active |
-| Updated | 2026-12-27T08:06Z |
+| Status | completed |
+| Updated | 2026-12-27T08:09Z |
 
 ## Progress
 
-- **Items:** 13 total — 12 done (92%), 0 claimed, 1 open (1 ready, 0 blocked)
+- **Items:** 13 total — 13 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
 
 ## Committed items
 
@@ -28,20 +28,20 @@
 | B-112 | P2 | docs | done | docs-worker-s13-L4 @ 2026-12-27T08:00Z | - | Update the 61 stale flat src/*.rs path references in README.md and docs/*.md to the new src/{assets,backend/{vulkan,metal},ffi,platform,renderer,scene}/ folder layout. |
 | B-113 | P3 | core | done | core-worker-s13-L1 @ 2026-12-27T08:06Z | - | Move remaining top-level C ABI exports (obj2*, create_display, create_hidden_display, free_display, thread_*, window_*) out of src/lib.rs into src/ffi/ and regenerate quick3d.h via genbind. |
 | B-114 | P3 | tests | done | tests-worker-s13-L5 @ 2026-12-27T08:01Z | - | Add regression coverage for FFI invalid/null-handle non-panicking behavior, Vulkan local-shadow teardown (0 VUIDs), and wasm32 --no-default-features build gate in CI. |
-| B-115 | P3 | core | open | - | ready | Export remaining S12 runtime APIs in src/ffi/renderer.rs and regenerate quick3d.h (renderer_set/is_oit_enabled, renderer_set/is_local_light_shadows_enabled, renderer_shader_permutation_cache_stats, GPU skinning APIs using signatures in ffi/c-abi-coverage.md). |
+| B-115 | P3 | core | done | core-worker-s13b-L1 @ 2026-12-27T08:09Z | - | Export remaining S12 runtime APIs in src/ffi/renderer.rs and regenerate quick3d.h (renderer_set/is_oit_enabled, renderer_set/is_local_light_shadows_enabled, renderer_shader_permutation_cache_stats, GPU skinning APIs using signatures in ffi/c-abi-coverage.md). |
 
 ## Streams
 
 - **build** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `.github/**`, `wercker.yml`
-- **core** (9 items: 8 done, 0 claimed, 1 open / 1 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
+- **core** (9 items: 9 done, 0 claimed, 0 open / 0 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
 - **docs** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
 - **ffi** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `quick3d.i`, `ffi/**`
 - **tests** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`
 
 ## Concurrent Wave Plan
 
-- **Capacity:** 4 max lanes (1 active reservation(s), 0 dispatchable lane(s))
+- **Capacity:** 4 max lanes (0 active reservation(s), 0 dispatchable lane(s))
 
 ## Notes
 
-- (none)
+All 13/13 Sprint S13 rows completed and verified (0 open, 0 claimed, 0 blocked).

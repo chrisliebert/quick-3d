@@ -4,7 +4,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::camera::Camera;
-use crate::common::AlphaMode;
+use crate::common::{AlphaMode, VertexSkinInfluence, MAX_SKIN_JOINTS, SKIN_INFLUENCES_PER_VERTEX};
 #[cfg(feature = "sqlite")]
 use crate::dbloader::DBLoader;
 use crate::display::Display;
@@ -546,6 +546,99 @@ pub extern "C" fn renderer_is_forward_plus_enabled(renderer: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// `extern void renderer_set_oit_enabled(unsigned long long renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_oit_enabled(renderer: u64, enabled: bool) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+            renderer.set_oit_enabled(enabled);
+        }
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in renderer_set_oit_enabled");
+    }
+}
+
+/// `extern bool renderer_is_oit_enabled(unsigned long long renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_oit_enabled(renderer: u64) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with(
+            renderer,
+            crate::ffi_handles::RENDERER,
+            Renderer::is_oit_enabled,
+        )
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_oit_enabled");
+        false
+    })
+}
+
+/// `extern void renderer_set_local_light_shadows_enabled(unsigned long long renderer, bool enabled);`
+#[no_mangle]
+pub extern "C" fn renderer_set_local_light_shadows_enabled(renderer: u64, enabled: bool) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+            renderer.set_local_light_shadows_enabled(enabled);
+        }
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in renderer_set_local_light_shadows_enabled");
+    }
+}
+
+/// `extern bool renderer_is_local_light_shadows_enabled(unsigned long long renderer);`
+#[no_mangle]
+pub extern "C" fn renderer_is_local_light_shadows_enabled(renderer: u64) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with(
+            renderer,
+            crate::ffi_handles::RENDERER,
+            Renderer::is_local_light_shadows_enabled,
+        )
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_local_light_shadows_enabled");
+        false
+    })
+}
+
+/// Writes `(cached_entries, hits, misses)` for the shader permutation cache to each non-null
+/// output pointer. Returns `true` if `renderer` is a live handle.
+#[no_mangle]
+/// # Safety
+/// Each non-null output pointer must point to a writable `unsigned long long`.
+pub unsafe extern "C" fn renderer_shader_permutation_cache_stats(
+    renderer: u64,
+    out_entries: *mut u64,
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let (entries, hits, misses) = renderer.shader_permutation_cache_stats();
+        if !out_entries.is_null() {
+            unsafe { *out_entries = entries as u64 };
+        }
+        if !out_hits.is_null() {
+            unsafe { *out_hits = hits };
+        }
+        if !out_misses.is_null() {
+            unsafe { *out_misses = misses };
+        }
+        true
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_shader_permutation_cache_stats");
+        false
+    })
+}
+
 /// `extern bool renderer_is_ray_tracing_supported(Renderer renderer);
 #[no_mangle]
 pub extern "C" fn renderer_is_ray_tracing_supported(renderer: u64) -> bool {
@@ -1057,6 +1150,174 @@ pub extern "C" fn renderer_mesh_instance_count(
         .mesh_instance_count(mesh_id)
         .map(|c| c as libc::c_int)
         .unwrap_or(-1)
+}
+
+/// Upload or replace per-vertex 4-bone skeletal skinning influences for a live mesh (`B-096`).
+/// Parallel arrays hold `vertex_count * 4` joint indices (`unsigned short`) and weights (`float`).
+/// Passing `vertex_count == 0` clears skinning (pointers may be NULL). Returns `true` on success.
+#[no_mangle]
+/// # Safety
+/// For positive `vertex_count`, `joints_u16` must point to `vertex_count * 4` readable
+/// `unsigned short` values and `weights_f32` must point to `vertex_count * 4` readable floats.
+pub unsafe extern "C" fn renderer_set_mesh_skin_influences(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    joints_u16: *const libc::c_ushort,
+    weights_f32: *const libc::c_float,
+    vertex_count: libc::c_int,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        if vertex_count < 0 {
+            return false;
+        }
+        if vertex_count == 0 {
+            return renderer.clear_mesh_skin_influences(mesh_id).is_ok();
+        }
+        if joints_u16.is_null() || weights_f32.is_null() {
+            return false;
+        }
+        let Some(total_elems) = (vertex_count as usize).checked_mul(SKIN_INFLUENCES_PER_VERTEX)
+        else {
+            return false;
+        };
+        let joints_raw = unsafe { std::slice::from_raw_parts(joints_u16, total_elems) };
+        let weights_raw = unsafe { std::slice::from_raw_parts(weights_f32, total_elems) };
+        let influences: Vec<VertexSkinInfluence> = joints_raw
+            .chunks_exact(SKIN_INFLUENCES_PER_VERTEX)
+            .zip(weights_raw.chunks_exact(SKIN_INFLUENCES_PER_VERTEX))
+            .map(|(j, w)| VertexSkinInfluence {
+                joints: [j[0], j[1], j[2], j[3]],
+                weights: [w[0], w[1], w[2], w[3]],
+            })
+            .collect();
+        renderer
+            .set_mesh_skin_influences(mesh_id, &influences)
+            .is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_mesh_skin_influences");
+        false
+    })
+}
+
+/// Clear skeletal skinning influences from a live mesh. Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_clear_mesh_skin_influences(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        renderer.clear_mesh_skin_influences(mesh_id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_clear_mesh_skin_influences");
+        false
+    })
+}
+
+/// Select which skin palette slot (`0`, `1`, ...) a live skinned mesh reads from (`B-096`).
+/// Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_set_mesh_skin_index(
+    renderer: u64,
+    mesh_index: libc::c_int,
+    mesh_gen: libc::c_int,
+    skin_index: libc::c_int,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        if skin_index < 0 {
+            return false;
+        }
+        renderer
+            .set_mesh_skin_index(mesh_id, skin_index as usize)
+            .is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_mesh_skin_index");
+        false
+    })
+}
+
+/// Upload the joint matrix palette (`joint_count` × 16 column-major floats, max 128 joints)
+/// for `skin_index`. Passing `joint_count == 0` clears the palette slot. Returns `true` on success.
+#[no_mangle]
+/// # Safety
+/// For positive `joint_count`, `matrices_col_major` must point to `joint_count * 16`
+/// readable floats.
+pub unsafe extern "C" fn renderer_set_skin_palette(
+    renderer: u64,
+    skin_index: libc::c_int,
+    matrices_col_major: *const libc::c_float,
+    joint_count: libc::c_int,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        if skin_index < 0 || joint_count < 0 {
+            return false;
+        }
+        if joint_count == 0 {
+            return renderer.clear_skin_palette(skin_index as usize).is_ok();
+        }
+        if (joint_count as usize) > MAX_SKIN_JOINTS || matrices_col_major.is_null() {
+            return false;
+        }
+        let Some(total_floats) = (joint_count as usize).checked_mul(16) else {
+            return false;
+        };
+        let raw = unsafe { std::slice::from_raw_parts(matrices_col_major, total_floats) };
+        let matrices: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+        renderer
+            .set_skin_palette(skin_index as usize, &matrices)
+            .is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_skin_palette");
+        false
+    })
+}
+
+/// Clear a skin palette slot (reverts meshes referencing it to unskinned fallback).
+/// Returns `true` on success.
+#[no_mangle]
+pub extern "C" fn renderer_clear_skin_palette(
+    renderer: u64,
+    skin_index: libc::c_int,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        if skin_index < 0 {
+            return false;
+        }
+        renderer.clear_skin_palette(skin_index as usize).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_clear_skin_palette");
+        false
+    })
 }
 
 /// Clear any active editor overlay batch.

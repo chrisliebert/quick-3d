@@ -59,6 +59,11 @@ extern void renderer_set_auto_instancing_enabled(unsigned long long renderer, bo
 extern bool renderer_is_auto_instancing_enabled(unsigned long long renderer);
 extern void renderer_set_forward_plus_enabled(unsigned long long renderer, bool enabled);
 extern bool renderer_is_forward_plus_enabled(unsigned long long renderer);
+extern void renderer_set_oit_enabled(unsigned long long renderer, bool enabled);
+extern bool renderer_is_oit_enabled(unsigned long long renderer);
+extern void renderer_set_local_light_shadows_enabled(unsigned long long renderer, bool enabled);
+extern bool renderer_is_local_light_shadows_enabled(unsigned long long renderer);
+extern bool renderer_shader_permutation_cache_stats(unsigned long long renderer, unsigned long long* out_entries, unsigned long long* out_hits, unsigned long long* out_misses);
 extern bool renderer_is_ray_tracing_supported(unsigned long long renderer);
 extern int renderer_upload_texture(unsigned long long renderer, const char* name, const void* rgba, int width, int height, bool linear, int* out_generation);
 extern bool renderer_remove_texture(unsigned long long renderer, int index, int generation);
@@ -73,6 +78,11 @@ extern bool renderer_remove_mesh(unsigned long long renderer, int mesh_index, in
 extern bool renderer_set_mesh_instances(unsigned long long renderer, int mesh_index, int mesh_gen, const float* matrices_col_major, int instance_count);
 extern bool renderer_clear_mesh_instances(unsigned long long renderer, int mesh_index, int mesh_gen);
 extern int renderer_mesh_instance_count(unsigned long long renderer, int mesh_index, int mesh_gen);
+extern bool renderer_set_mesh_skin_influences(unsigned long long renderer, int mesh_index, int mesh_gen, const unsigned short* joints_u16, const float* weights_f32, int vertex_count);
+extern bool renderer_clear_mesh_skin_influences(unsigned long long renderer, int mesh_index, int mesh_gen);
+extern bool renderer_set_mesh_skin_index(unsigned long long renderer, int mesh_index, int mesh_gen, int skin_index);
+extern bool renderer_set_skin_palette(unsigned long long renderer, int skin_index, const float* matrices_col_major, int joint_count);
+extern bool renderer_clear_skin_palette(unsigned long long renderer, int skin_index);
 extern void renderer_clear_overlay(unsigned long long renderer);
 extern int renderer_pick_ray(unsigned long long renderer, unsigned long long camera, float ndc_x, float ndc_y, int* out_mesh_gen, float* out_distance);
 extern bool renderer_resize(unsigned long long renderer, int width, int height);

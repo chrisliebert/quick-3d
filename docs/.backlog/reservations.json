@@ -1,8 +1,1 @@
-{
-  "core": {
-    "lane": "L1",
-    "agent": "core-worker-s13-L1",
-    "scope": "src/**, shaders/**, examples/**, build.rs, Cargo.toml, shaders.db",
-    "since": "2026-12-27T07:58Z"
-  }
-}
+{}

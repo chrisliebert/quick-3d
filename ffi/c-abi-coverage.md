@@ -1,6 +1,6 @@
 # C ABI Coverage Matrix & S12 Runtime API Audit
 
-Last audited: 2026-12-27 (Sprint S13, Lane L3 / `B-111`)
+Last audited: 2026-12-27 (Sprint S13, Lane L1 / `B-115`)
 Header source of truth: [`quick3d.h`](../quick3d.h) (`genbind v0.2.2`, generated from `src/lib.rs` / `src/ffi/**`)
 
 This document records:
@@ -16,32 +16,37 @@ This document records:
 
 ## 1. Cross-Language Wrapper Parity (against current `quick3d.h`)
 
-`quick3d.h` currently declares **101** `extern` C functions and **149** `KeyCode` enum variants.
+`quick3d.h` currently declares **111** `extern` C functions and **149** `KeyCode` enum variants.
 
 | Binding | Location | Header Exports Covered | Drift / Notes |
 | --- | --- | --- | --- |
-| **Header (`genbind`)** | [`quick3d.h`](../quick3d.h) | **101 / 101** | Source of truth; optional `gamepad_*` exports remain feature-gated and undeclared. |
-| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **101 / 101** | All 101 exports bound via `_bind()` and listed in `_FUNCTION_NAMES`; `POST_PASS_*` constants added for S12 post-pass names. Note: [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS` still lists the pre-S12 78 symbols (stale test list, does not affect runtime). |
-| **.NET (P/Invoke)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **78 / 101** | **Out of sync:** missing all 23 S12 exports listed in Section 2, and [`ffi/DotNet/Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) line 77 hard-asserts `externNames.Count == 78`. |
-| **Java (SWIG wrapper)** | [`ffi/Java/src/main/java/Renderer.java`](Java/src/main/java/Renderer.java) | **53 / 101** | Exposes `skybox`, `shadows`, `reflections`, `ray_tracing`, and `forward_plus` toggles. Missing 21 of 23 S12 exports plus earlier dynamic-scene / material / mesh / overlay / pick / resize / console / db / conversion helpers. |
-| **Lua / LuaJIT** | [`ffi/Lua/quick3d.lua`](Lua/quick3d.lua) | **35 / 101** (high-level tables) | LuaJIT mode calls `ffi.cdef()` on the full `quick3d.h`, so all 101 exports are directly callable via `wrapper.<fn>(...)`. High-level `Renderer` Lua table exposes only creation + `render`. |
-| **C examples / tests** | [`ffi/C/src/example.c`](C/src/example.c), [`ffi/C/src/test.c`](C/src/test.c) | **32 / 101** (referenced) | C callers include `quick3d.h` directly (after `<stdbool.h>` and `<stdint.h>`), so all 101 exports are available. |
+| **Header (`genbind`)** | [`quick3d.h`](../quick3d.h) | **111 / 111** | Source of truth; optional `gamepad_*` exports remain feature-gated and undeclared. |
+| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **111 / 111** | All 111 exports bound via `_bind()` and listed in `_FUNCTION_NAMES`; `POST_PASS_*` constants added for S12 post-pass names. Note: [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS` still lists the pre-S12 78 symbols (stale test list, does not affect runtime). |
+| **.NET (P/Invoke)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **78 / 111** | **Out of sync:** missing all 33 S12/S13 exports listed in Section 2, and [`ffi/DotNet/Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) line 77 hard-asserts `externNames.Count == 78`. |
+| **Java (SWIG wrapper)** | [`ffi/Java/src/main/java/Renderer.java`](Java/src/main/java/Renderer.java) | **53 / 111** | Exposes `skybox`, `shadows`, `reflections`, `ray_tracing`, and `forward_plus` toggles. Missing 31 of 33 S12/S13 exports plus earlier dynamic-scene / material / mesh / overlay / pick / resize / console / db / conversion helpers. |
+| **Lua / LuaJIT** | [`ffi/Lua/quick3d.lua`](Lua/quick3d.lua) | **35 / 111** (high-level tables) | LuaJIT mode calls `ffi.cdef()` on the full `quick3d.h`, so all 111 exports are directly callable via `wrapper.<fn>(...)`. High-level `Renderer` Lua table exposes only creation + `render`. |
+| **C examples / tests** | [`ffi/C/src/example.c`](C/src/example.c), [`ffi/C/src/test.c`](C/src/test.c) | **32 / 111** (referenced) | C callers include `quick3d.h` directly (after `<stdbool.h>` and `<stdint.h>`), so all 111 exports are available. |
 
-### Exact 23 S12 exports missing from `ffi/DotNet/Quick3D/NativeMethods.cs`
+### Exact 33 S12/S13 exports missing from `ffi/DotNet/Quick3D/NativeMethods.cs`
 
 ```text
-renderer_set_local_lights_enabled    renderer_is_local_lights_enabled
-renderer_add_point_light             renderer_add_spot_light
-renderer_remove_light                renderer_set_light_transform
-renderer_light_count                 renderer_set_shadow_cascades
-renderer_shadow_cascade_count        renderer_set_tonemapping_enabled
-renderer_is_tonemapping_enabled      renderer_set_post_chain
-renderer_set_post_pass_enabled       renderer_is_post_pass_enabled
-renderer_post_pass_count             renderer_add_reflection_probe
-renderer_remove_reflection_probe     renderer_bake_reflection_probes
-renderer_reflection_probe_count      renderer_set_auto_instancing_enabled
-renderer_is_auto_instancing_enabled  renderer_set_forward_plus_enabled
-renderer_is_forward_plus_enabled
+renderer_set_local_lights_enabled       renderer_is_local_lights_enabled
+renderer_add_point_light                renderer_add_spot_light
+renderer_remove_light                   renderer_set_light_transform
+renderer_light_count                    renderer_set_shadow_cascades
+renderer_shadow_cascade_count           renderer_set_tonemapping_enabled
+renderer_is_tonemapping_enabled         renderer_set_post_chain
+renderer_set_post_pass_enabled          renderer_is_post_pass_enabled
+renderer_post_pass_count                renderer_add_reflection_probe
+renderer_remove_reflection_probe        renderer_bake_reflection_probes
+renderer_reflection_probe_count         renderer_set_auto_instancing_enabled
+renderer_is_auto_instancing_enabled     renderer_set_forward_plus_enabled
+renderer_is_forward_plus_enabled        renderer_set_oit_enabled
+renderer_is_oit_enabled                 renderer_set_local_light_shadows_enabled
+renderer_is_local_light_shadows_enabled renderer_shader_permutation_cache_stats
+renderer_set_mesh_skin_influences       renderer_clear_mesh_skin_influences
+renderer_set_mesh_skin_index            renderer_set_skin_palette
+renderer_clear_skin_palette
 ```
 
 (Java `Renderer.java` is missing the same list except `renderer_set_forward_plus_enabled` and `renderer_is_forward_plus_enabled`, which it already exposes.)
@@ -50,7 +55,7 @@ renderer_is_forward_plus_enabled
 
 ## 2. S12 Runtime APIs Already Exposed in `quick3d.h`
 
-All 23 functions below are exported from [`src/ffi/renderer.rs`](../src/ffi/renderer.rs), declared in [`quick3d.h`](../quick3d.h), and wrapped in [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py):
+All 33 functions below are exported from [`src/ffi/renderer.rs`](../src/ffi/renderer.rs), declared in [`quick3d.h`](../quick3d.h), and wrapped in [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py):
 
 | Feature | Rust Method (`src/renderer/mod.rs`) | C ABI Export (`quick3d.h`) |
 | --- | --- | --- |
@@ -64,6 +69,10 @@ All 23 functions below are exported from [`src/ffi/renderer.rs`](../src/ffi/rend
 | Reflection probes | `add_reflection_probe`, `remove_reflection_probe`, `bake_reflection_probes`, `stats().reflection_probes` | `renderer_add_reflection_probe`, `renderer_remove_reflection_probe`, `renderer_bake_reflection_probes`, `renderer_reflection_probe_count` |
 | Auto-instancing | `set_auto_instancing_enabled` / `is_auto_instancing_enabled` | `renderer_set_auto_instancing_enabled`, `renderer_is_auto_instancing_enabled` |
 | Forward+ tile culling | `set_forward_plus_enabled` / `is_forward_plus_enabled` | `renderer_set_forward_plus_enabled`, `renderer_is_forward_plus_enabled` |
+| Weighted blended OIT (`B-115`) | `set_oit_enabled` / `is_oit_enabled` | `renderer_set_oit_enabled`, `renderer_is_oit_enabled` |
+| Local-light shadows (`B-115`) | `set_local_light_shadows_enabled` / `is_local_light_shadows_enabled` | `renderer_set_local_light_shadows_enabled`, `renderer_is_local_light_shadows_enabled` |
+| Shader permutation cache stats (`B-115`) | `shader_permutation_cache_stats` | `renderer_shader_permutation_cache_stats` |
+| GPU skeletal skinning (`B-115`) | `set_mesh_skin_influences`, `clear_mesh_skin_influences`, `set_mesh_skin_index`, `set_skin_palette`, `clear_skin_palette` | `renderer_set_mesh_skin_influences`, `renderer_clear_mesh_skin_influences`, `renderer_set_mesh_skin_index`, `renderer_set_skin_palette`, `renderer_clear_skin_palette` |
 
 *(Plus earlier renderer exports: `skybox`, `shadows`, `reflections`, `ray_tracing`, `ray_tracing_supported`, runtime textures/materials/mesh transforms/instancing, `clear_overlay`, `pick_ray`, `resize`, `render_with_extent`.)*
 
@@ -95,21 +104,21 @@ Default chain order: `lit,ssao,ssr,bloom,tonemap,ui`.
 | `is_bloom_enabled() -> bool` | **Reachable indirectly** | 1-line delegate to `is_post_pass_enabled(PostPass::Bloom)`. Call `renderer_is_post_pass_enabled(r, "bloom")`. |
 | `set_ssao_enabled(bool) -> bool` | **Reachable indirectly** | 1-line delegate to `set_post_pass_enabled(PostPass::Ssao, enabled)`. Call `renderer_set_post_pass_enabled(r, "ssao", enabled)`. |
 | `is_ssao_enabled() -> bool` | **Reachable indirectly** | 1-line delegate to `is_post_pass_enabled(PostPass::Ssao)`. Call `renderer_is_post_pass_enabled(r, "ssao")`. |
-| `set_oit_enabled(bool)` / `is_oit_enabled() -> bool` | **Missing** | Sets/reads `backend.oit_enabled` (independent of `post_chain`). Calling `renderer_set_post_pass_enabled(r, "oit", true)` returns `false` unless `"oit"` was first added with `renderer_set_post_chain`, and does **not** toggle `backend.oit_enabled`. |
-| `set_local_light_shadows_enabled(bool)` / `is_local_light_shadows_enabled() -> bool` | **Missing** | Backend flag implemented on Vulkan (`src/backend/vulkan/mod.rs`), stored on other backends. No C export exists. |
-| `shader_permutation_cache_stats() -> (usize, u64, u64)` | **Missing** | Returns `(cached_entries, hits, misses)` from the shader permutation cache (B-098). No C export exists. |
-| `set_mesh_skin_influences(MeshId, &[VertexSkinInfluence])` | **Missing** | GPU skeletal skinning (B-096). `VertexSkinInfluence` is `#[repr(C)]`, 24 bytes, no padding (`joints: [u16; 4]`, `weights: [f32; 4]`). |
-| `clear_mesh_skin_influences(MeshId)` | **Missing** | Clears per-vertex skin influences and reverts mesh to unskinned fast path. |
-| `set_mesh_skin_index(MeshId, usize)` | **Missing** | Selects skin palette slot (`0`, `1`, ...) for a live skinned mesh. |
-| `set_skin_palette(usize, &[Mat4])` | **Missing** | Uploads joint matrices (max `MAX_SKIN_JOINTS = 128`, 16 column-major `float`s each). |
-| `clear_skin_palette(usize)` | **Missing** | Clears a skin palette slot (meshes revert to unskinned fallback). |
+| `set_oit_enabled(bool)` / `is_oit_enabled() -> bool` | **Exported (`B-115`)** | Exposed as `renderer_set_oit_enabled` / `renderer_is_oit_enabled` (sets/reads `backend.oit_enabled`, independent of `post_chain`). |
+| `set_local_light_shadows_enabled(bool)` / `is_local_light_shadows_enabled() -> bool` | **Exported (`B-115`)** | Exposed as `renderer_set_local_light_shadows_enabled` / `renderer_is_local_light_shadows_enabled`. |
+| `shader_permutation_cache_stats() -> (usize, u64, u64)` | **Exported (`B-115`)** | Exposed as `renderer_shader_permutation_cache_stats`. |
+| `set_mesh_skin_influences(MeshId, &[VertexSkinInfluence])` | **Exported (`B-115`)** | Exposed as `renderer_set_mesh_skin_influences` (parallel `joints_u16` / `weights_f32` arrays). |
+| `clear_mesh_skin_influences(MeshId)` | **Exported (`B-115`)** | Exposed as `renderer_clear_mesh_skin_influences`. |
+| `set_mesh_skin_index(MeshId, usize)` | **Exported (`B-115`)** | Exposed as `renderer_set_mesh_skin_index`. |
+| `set_skin_palette(usize, &[Mat4])` | **Exported (`B-115`)** | Exposed as `renderer_set_skin_palette` (max `MAX_SKIN_JOINTS = 128`). |
+| `clear_skin_palette(usize)` | **Exported (`B-115`)** | Exposed as `renderer_clear_skin_palette`. |
 | `upload_gltf_mesh_skin(...)` | **Rust-only (by design)** | Gated behind `#[cfg(feature = "format-gltf")]` and takes `&GltfModel` + `&SceneGraph`, neither of which has a C handle type. |
 
 *(Other Rust-only APIs outside this S12 toggle/skinning scope: `set_skybox_cubemap_faces`, `use_procedural_skybox`, `set_overlay_batch`, `set_selected_meshes`, `stats`, `scene_bounds`, `extent`, `mesh_ids`, `add_mesh`, `update_mesh`, `add_mesh_with_material`, `update_mesh_with_material`, `update_heightfield_mesh`, and `post_chain` readback.)*
 
 ---
 
-## 5. Recommended C ABI Signatures (`genbind`-compatible)
+## 5. C ABI Signatures Added in `B-115` (`genbind`-compatible)
 
 All signatures below use only primitive C types, opaque `unsigned long long` handles, and raw pointers with explicit lengths so `genbind` can emit them directly into `quick3d.h` (no `#include`, no C structs required in the header so LuaJIT `ffi.cdef()` stays clean):
 

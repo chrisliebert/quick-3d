@@ -97,6 +97,11 @@ _FUNCTION_NAMES = (
     "renderer_is_auto_instancing_enabled",
     "renderer_set_forward_plus_enabled",
     "renderer_is_forward_plus_enabled",
+    "renderer_set_oit_enabled",
+    "renderer_is_oit_enabled",
+    "renderer_set_local_light_shadows_enabled",
+    "renderer_is_local_light_shadows_enabled",
+    "renderer_shader_permutation_cache_stats",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -110,6 +115,11 @@ _FUNCTION_NAMES = (
     "renderer_set_mesh_instances",
     "renderer_clear_mesh_instances",
     "renderer_mesh_instance_count",
+    "renderer_set_mesh_skin_influences",
+    "renderer_clear_mesh_skin_influences",
+    "renderer_set_mesh_skin_index",
+    "renderer_set_skin_palette",
+    "renderer_clear_skin_palette",
     "renderer_clear_overlay",
     "renderer_pick_ray",
     "renderer_resize",
@@ -390,6 +400,20 @@ if not _try_load_swig_backend():
     _c_renderer_is_auto_instancing_enabled = _bind("renderer_is_auto_instancing_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_set_forward_plus_enabled = _bind("renderer_set_forward_plus_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_forward_plus_enabled = _bind("renderer_is_forward_plus_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_oit_enabled = _bind("renderer_set_oit_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_oit_enabled = _bind("renderer_is_oit_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_local_light_shadows_enabled = _bind("renderer_set_local_light_shadows_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_local_light_shadows_enabled = _bind("renderer_is_local_light_shadows_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_shader_permutation_cache_stats = _bind(
+        "renderer_shader_permutation_cache_stats",
+        [
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_ulonglong),
+        ],
+        ctypes.c_bool,
+    )
     _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
     _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_add_material = _bind(
@@ -428,6 +452,26 @@ if not _try_load_swig_backend():
     _c_renderer_set_mesh_instances = _bind("renderer_set_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_bool)
     _c_renderer_clear_mesh_instances = _bind("renderer_clear_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_mesh_instance_count = _bind("renderer_mesh_instance_count", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+    _c_renderer_set_mesh_skin_influences = _bind(
+        "renderer_set_mesh_skin_influences",
+        [
+            ctypes.c_uint64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_ushort),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int,
+        ],
+        ctypes.c_bool,
+    )
+    _c_renderer_clear_mesh_skin_influences = _bind("renderer_clear_mesh_skin_influences", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_mesh_skin_index = _bind("renderer_set_mesh_skin_index", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_skin_palette = _bind(
+        "renderer_set_skin_palette",
+        [ctypes.c_uint64, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int],
+        ctypes.c_bool,
+    )
+    _c_renderer_clear_skin_palette = _bind("renderer_clear_skin_palette", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
     _c_renderer_clear_overlay = _bind("renderer_clear_overlay", [ctypes.c_uint64], None)
     _c_renderer_pick_ray = _bind("renderer_pick_ray", [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)], ctypes.c_int)
     _c_renderer_resize = _bind("renderer_resize", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
@@ -660,7 +704,7 @@ if not _try_load_swig_backend():
         (``"reflections"``), ``"tonemap"``, ``"ui"``, or ``"oit"``
         (``"transparency"``). Returns ``False`` if the pass is unknown or not
         present in the active chain. Note: ``"oit"`` is not in the default chain
-        and is currently separate from Rust's ``Renderer::set_oit_enabled``.
+        and is separate from :func:`renderer_set_oit_enabled`.
         """
         return bool(_c_renderer_set_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name), bool(enabled)))
 
@@ -698,6 +742,31 @@ if not _try_load_swig_backend():
 
     def renderer_is_forward_plus_enabled(renderer: int) -> bool:
         return bool(_c_renderer_is_forward_plus_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_oit_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_oit_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_oit_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_oit_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_local_light_shadows_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_local_light_shadows_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_local_light_shadows_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_local_light_shadows_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_shader_permutation_cache_stats(renderer: int) -> Optional[tuple[int, int, int]]:
+        """Return ``(cached_entries, hits, misses)`` or ``None`` if ``renderer`` is invalid."""
+        out_entries = ctypes.c_ulonglong(0)
+        out_hits = ctypes.c_ulonglong(0)
+        out_misses = ctypes.c_ulonglong(0)
+        ok = _c_renderer_shader_permutation_cache_stats(
+            _require_handle(renderer, "renderer"),
+            ctypes.byref(out_entries),
+            ctypes.byref(out_hits),
+            ctypes.byref(out_misses),
+        )
+        return None if not ok else (int(out_entries.value), int(out_hits.value), int(out_misses.value))
 
     def renderer_upload_texture(
         renderer: int,
@@ -861,6 +930,65 @@ if not _try_load_swig_backend():
 
     def renderer_mesh_instance_count(renderer: int, index: int, generation: int) -> int:
         return int(_c_renderer_mesh_instance_count(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_set_mesh_skin_influences(
+        renderer: int,
+        mesh_id: tuple[int, int],
+        joints_u16: list[int] | tuple[int, ...],
+        weights_f32: list[float] | tuple[float, ...],
+    ) -> bool:
+        if len(joints_u16) != len(weights_f32):
+            raise ValueError("joints_u16 and weights_f32 must have the same length")
+        if len(joints_u16) % 4 != 0:
+            raise ValueError("joints_u16 and weights_f32 length must be a multiple of 4")
+        vertex_count = len(joints_u16) // 4
+        if vertex_count == 0:
+            return bool(_c_renderer_set_mesh_skin_influences(
+                _require_handle(renderer, "renderer"),
+                int(mesh_id[0]), int(mesh_id[1]),
+                None, None, 0,
+            ))
+        joints_arr = (ctypes.c_ushort * len(joints_u16))(*(int(j) for j in joints_u16))
+        weights_arr = (ctypes.c_float * len(weights_f32))(*(float(w) for w in weights_f32))
+        return bool(_c_renderer_set_mesh_skin_influences(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            joints_arr, weights_arr, vertex_count,
+        ))
+
+    def renderer_clear_mesh_skin_influences(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_clear_mesh_skin_influences(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_set_mesh_skin_index(renderer: int, mesh_id: tuple[int, int], skin_index: int) -> bool:
+        return bool(_c_renderer_set_mesh_skin_index(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            int(skin_index),
+        ))
+
+    def renderer_set_skin_palette(
+        renderer: int,
+        skin_index: int,
+        matrices_col_major: list[float] | tuple[float, ...],
+    ) -> bool:
+        if len(matrices_col_major) % 16 != 0:
+            raise ValueError("matrices_col_major length must be a multiple of 16")
+        joint_count = len(matrices_col_major) // 16
+        if joint_count == 0:
+            return bool(_c_renderer_set_skin_palette(
+                _require_handle(renderer, "renderer"),
+                int(skin_index),
+                None, 0,
+            ))
+        arr = (ctypes.c_float * len(matrices_col_major))(*(float(x) for x in matrices_col_major))
+        return bool(_c_renderer_set_skin_palette(
+            _require_handle(renderer, "renderer"),
+            int(skin_index),
+            arr, joint_count,
+        ))
+
+    def renderer_clear_skin_palette(renderer: int, skin_index: int) -> bool:
+        return bool(_c_renderer_clear_skin_palette(_require_handle(renderer, "renderer"), int(skin_index)))
 
     def renderer_clear_overlay(renderer: int) -> None:
         _c_renderer_clear_overlay(_require_handle(renderer, "renderer"))

@@ -35,23 +35,27 @@ use quick3d::renderer::{
     create_renderer_from_binary, create_renderer_from_compressed_binary, create_renderer_from_obj,
     free_renderer, render, renderer_add_material, renderer_add_point_light,
     renderer_add_reflection_probe, renderer_add_spot_light, renderer_bake_reflection_probes,
-    renderer_clear_mesh_instances, renderer_clear_overlay, renderer_is_auto_instancing_enabled,
-    renderer_is_forward_plus_enabled, renderer_is_local_lights_enabled,
-    renderer_is_post_pass_enabled, renderer_is_ray_tracing_enabled,
-    renderer_is_ray_tracing_supported, renderer_is_reflections_enabled,
-    renderer_is_shadows_enabled, renderer_is_skybox_enabled, renderer_is_tonemapping_enabled,
-    renderer_light_count, renderer_material_id_by_name, renderer_mesh_id_by_name,
-    renderer_mesh_instance_count, renderer_pick_ray, renderer_post_pass_count,
-    renderer_reflection_probe_count, renderer_remove_light, renderer_remove_material,
-    renderer_remove_mesh, renderer_remove_reflection_probe, renderer_remove_texture,
-    renderer_render_with_extent, renderer_resize, renderer_set_auto_instancing_enabled,
-    renderer_set_forward_plus_enabled, renderer_set_light_transform,
+    renderer_clear_mesh_instances, renderer_clear_mesh_skin_influences, renderer_clear_overlay,
+    renderer_clear_skin_palette, renderer_is_auto_instancing_enabled,
+    renderer_is_forward_plus_enabled, renderer_is_local_light_shadows_enabled,
+    renderer_is_local_lights_enabled, renderer_is_oit_enabled, renderer_is_post_pass_enabled,
+    renderer_is_ray_tracing_enabled, renderer_is_ray_tracing_supported,
+    renderer_is_reflections_enabled, renderer_is_shadows_enabled, renderer_is_skybox_enabled,
+    renderer_is_tonemapping_enabled, renderer_light_count, renderer_material_id_by_name,
+    renderer_mesh_id_by_name, renderer_mesh_instance_count, renderer_pick_ray,
+    renderer_post_pass_count, renderer_reflection_probe_count, renderer_remove_light,
+    renderer_remove_material, renderer_remove_mesh, renderer_remove_reflection_probe,
+    renderer_remove_texture, renderer_render_with_extent, renderer_resize,
+    renderer_set_auto_instancing_enabled, renderer_set_forward_plus_enabled,
+    renderer_set_light_transform, renderer_set_local_light_shadows_enabled,
     renderer_set_local_lights_enabled, renderer_set_mesh_instances, renderer_set_mesh_material,
-    renderer_set_mesh_transform, renderer_set_post_chain, renderer_set_post_pass_enabled,
+    renderer_set_mesh_skin_index, renderer_set_mesh_skin_influences, renderer_set_mesh_transform,
+    renderer_set_oit_enabled, renderer_set_post_chain, renderer_set_post_pass_enabled,
     renderer_set_ray_tracing_enabled, renderer_set_reflections_enabled,
-    renderer_set_shadow_cascades, renderer_set_shadows_enabled, renderer_set_skybox_enabled,
-    renderer_set_tonemapping_enabled, renderer_shadow_cascade_count, renderer_update_material,
-    renderer_upload_texture,
+    renderer_set_shadow_cascades, renderer_set_shadows_enabled, renderer_set_skin_palette,
+    renderer_set_skybox_enabled, renderer_set_tonemapping_enabled,
+    renderer_shader_permutation_cache_stats, renderer_shadow_cascade_count,
+    renderer_update_material, renderer_upload_texture,
 };
 use quick3d::shader::{free_shader, shader_default, shader_source_is_valid};
 use quick3d::{free_display, window_hide, window_show};
@@ -163,6 +167,32 @@ fn assert_renderer_handle_rejected_safely(handle: u64) {
     assert!(!renderer_is_auto_instancing_enabled(handle));
     renderer_set_forward_plus_enabled(handle, true);
     assert!(!renderer_is_forward_plus_enabled(handle));
+    renderer_set_oit_enabled(handle, true);
+    assert!(!renderer_is_oit_enabled(handle));
+    renderer_set_local_light_shadows_enabled(handle, true);
+    assert!(!renderer_is_local_light_shadows_enabled(handle));
+
+    // Shader permutation cache telemetry (B-115).
+    let mut entries_sentinel = 111u64;
+    let mut hits_sentinel = 222u64;
+    let mut misses_sentinel = 333u64;
+    unsafe {
+        assert!(!renderer_shader_permutation_cache_stats(
+            handle,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ));
+        assert!(!renderer_shader_permutation_cache_stats(
+            handle,
+            &mut entries_sentinel,
+            &mut hits_sentinel,
+            &mut misses_sentinel,
+        ));
+    }
+    assert_eq!(entries_sentinel, 111);
+    assert_eq!(hits_sentinel, 222);
+    assert_eq!(misses_sentinel, 333);
 
     // Local lights and shadow cascades.
     assert_eq!(
@@ -361,6 +391,84 @@ fn assert_renderer_handle_rejected_safely(handle: u64) {
     assert!(!renderer_remove_mesh(handle, 0, 1));
     assert!(!renderer_clear_mesh_instances(handle, 0, 1));
     assert_eq!(renderer_mesh_instance_count(handle, 0, 1), -1);
+
+    // GPU skeletal skinning exports (B-115).
+    let joints = [0u16, 1, 2, 3];
+    let weights = [1.0f32, 0.0, 0.0, 0.0];
+    unsafe {
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            0,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            -1,
+        ));
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            0,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ));
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            0,
+            1,
+            std::ptr::null(),
+            weights.as_ptr(),
+            1,
+        ));
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            0,
+            1,
+            joints.as_ptr(),
+            std::ptr::null(),
+            1,
+        ));
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            0,
+            1,
+            joints.as_ptr(),
+            weights.as_ptr(),
+            1,
+        ));
+        assert!(!renderer_set_mesh_skin_influences(
+            handle,
+            -1,
+            1,
+            joints.as_ptr(),
+            weights.as_ptr(),
+            1,
+        ));
+        assert!(!renderer_set_skin_palette(
+            handle,
+            -1,
+            identity.as_ptr(),
+            1,
+        ));
+        assert!(!renderer_set_skin_palette(handle, 0, std::ptr::null(), -1));
+        assert!(!renderer_set_skin_palette(handle, 0, std::ptr::null(), 0));
+        assert!(!renderer_set_skin_palette(handle, 0, std::ptr::null(), 1));
+        assert!(!renderer_set_skin_palette(
+            handle,
+            0,
+            identity.as_ptr(),
+            129,
+        ));
+        assert!(!renderer_set_skin_palette(handle, 0, identity.as_ptr(), 1));
+    }
+    assert!(!renderer_clear_mesh_skin_influences(handle, 0, 1));
+    assert!(!renderer_clear_mesh_skin_influences(handle, -1, 1));
+    assert!(!renderer_set_mesh_skin_index(handle, 0, 1, -1));
+    assert!(!renderer_set_mesh_skin_index(handle, 0, 1, 0));
+    assert!(!renderer_set_mesh_skin_index(handle, -1, 1, 0));
+    assert!(!renderer_clear_skin_palette(handle, -1));
+    assert!(!renderer_clear_skin_palette(handle, 0));
+
     renderer_clear_overlay(handle);
 
     // Picking, resize, render, and free.
