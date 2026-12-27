@@ -152,9 +152,46 @@ _FUNCTION_NAMES = (
     "obj2compressed",
 )
 
+# Canonical compositor pass names accepted by renderer_set_post_chain /
+# renderer_set_post_pass_enabled / renderer_is_post_pass_enabled (case-insensitive).
+# See ffi/c-abi-coverage.md for accepted aliases and the OIT backend-flag caveat.
+POST_PASS_LIT = "lit"
+POST_PASS_SSAO = "ssao"
+POST_PASS_SSR = "ssr"
+POST_PASS_OIT = "oit"
+POST_PASS_BLOOM = "bloom"
+POST_PASS_TONEMAP = "tonemap"
+POST_PASS_UI = "ui"
+POST_PASS_NAMES = (
+    POST_PASS_LIT,
+    POST_PASS_SSAO,
+    POST_PASS_SSR,
+    POST_PASS_OIT,
+    POST_PASS_BLOOM,
+    POST_PASS_TONEMAP,
+    POST_PASS_UI,
+)
+DEFAULT_POST_CHAIN_PASSES = (
+    POST_PASS_LIT,
+    POST_PASS_SSAO,
+    POST_PASS_SSR,
+    POST_PASS_BLOOM,
+    POST_PASS_TONEMAP,
+    POST_PASS_UI,
+)
+
 __all__ = [
     "KeyCode",
     "Mouse",
+    "POST_PASS_LIT",
+    "POST_PASS_SSAO",
+    "POST_PASS_SSR",
+    "POST_PASS_OIT",
+    "POST_PASS_BLOOM",
+    "POST_PASS_TONEMAP",
+    "POST_PASS_UI",
+    "POST_PASS_NAMES",
+    "DEFAULT_POST_CHAIN_PASSES",
     *_KEYCODE_NAMES,
     *_FUNCTION_NAMES,
 ]
@@ -605,12 +642,34 @@ if not _try_load_swig_backend():
         return bool(_c_renderer_is_tonemapping_enabled(_require_handle(renderer, "renderer")))
 
     def renderer_set_post_chain(renderer: int, passes: Union[str, bytes, None]) -> None:
+        """Replace the ordered compositor pass chain.
+
+        ``passes`` is a comma-separated list of pass names (canonical: ``"lit"``,
+        ``"ssao"``, ``"ssr"``, ``"oit"``, ``"bloom"``, ``"tonemap"``, ``"ui"``).
+        Pass ``""`` or ``None`` to restore the default chain
+        (``"lit,ssao,ssr,bloom,tonemap,ui"``). Unknown names are ignored and
+        ``"lit"`` is always forced first and enabled.
+        """
         _c_renderer_set_post_chain(_require_handle(renderer, "renderer"), _cstr(passes))
 
     def renderer_set_post_pass_enabled(renderer: int, pass_name: Union[str, bytes], enabled: bool) -> bool:
+        """Enable or disable a compositor pass without reordering the chain.
+
+        Use canonical names such as ``"bloom"`` (aliases: none), ``"ssao"``
+        (aliases: ``"ao"``, ``"ambient_occlusion"``), ``"ssr"``
+        (``"reflections"``), ``"tonemap"``, ``"ui"``, or ``"oit"``
+        (``"transparency"``). Returns ``False`` if the pass is unknown or not
+        present in the active chain. Note: ``"oit"`` is not in the default chain
+        and is currently separate from Rust's ``Renderer::set_oit_enabled``.
+        """
         return bool(_c_renderer_set_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name), bool(enabled)))
 
     def renderer_is_post_pass_enabled(renderer: int, pass_name: Union[str, bytes]) -> bool:
+        """Return whether a compositor pass would execute under current device state.
+
+        Accepts the same pass names as :func:`renderer_set_post_pass_enabled`
+        (e.g. ``POST_PASS_BLOOM``, ``POST_PASS_SSAO``, ``POST_PASS_OIT``).
+        """
         return bool(_c_renderer_is_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name)))
 
     def renderer_post_pass_count(renderer: int) -> int:

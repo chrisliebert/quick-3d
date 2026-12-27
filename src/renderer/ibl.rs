@@ -13,9 +13,7 @@ pub const IBL_MAX_MIP_LEVELS: u32 = 6;
 #[must_use]
 pub fn ibl_mip_count(size: u32) -> u32 {
     let size = size.max(1);
-    (u32::BITS - size.leading_zeros())
-        .min(IBL_MAX_MIP_LEVELS)
-        .max(1)
+    (u32::BITS - size.leading_zeros()).clamp(1, IBL_MAX_MIP_LEVELS)
 }
 
 /// Edge length of mip `level` in a cubemap of edge `size`.
@@ -61,7 +59,7 @@ pub(crate) fn cube_dir_to_face_uv(dir: Vec3) -> Option<(usize, f32, f32)> {
     } else {
         (5, -dir.x, -dir.y, az)
     };
-    if !(m > 1e-12) || !m.is_finite() {
+    if m <= 1e-12 || !m.is_finite() {
         return None;
     }
     Some((face, 0.5 * (sc / m + 1.0), 0.5 * (tc / m + 1.0)))

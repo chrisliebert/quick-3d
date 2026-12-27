@@ -74,7 +74,7 @@ Ray tracing adds hardware ray-query lighting with contact shadows along geometri
 ### Requirements
 
 * **Rust toolchain** (Edition 2021 — tested on modern `cargo` / `rustc`)
-* **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs))
+* **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal/shaders.rs`](src/backend/metal/shaders.rs))
 * **Linux / Windows / Android (Vulkan 1.2):** Vulkan 1.2 capable GPU or software ICD for running examples
 * **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
 * **SQLite3 library** *(optional — only required when enabling `--features sqlite` for `rusqlite`)*
@@ -133,7 +133,7 @@ cargo run --features sqlite --example example path/to/scene.db
 
 ### Custom Cubemap Skybox
 
-By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag` on Vulkan; `quick3d_skybox` in [`src/backend/metal_shaders.rs`](src/backend/metal_shaders.rs) on macOS Metal). To supply a custom cubemap instead:
+By default, `Renderer` renders the built-in procedural daytime coastal skybox (`shaders/skybox.vert` and `shaders/skybox.frag` on Vulkan; `quick3d_skybox` in [`src/backend/metal/shaders.rs`](src/backend/metal/shaders.rs) on macOS Metal). To supply a custom cubemap instead:
 
 1. Place six square `.png`, `.jpg`/`.jpeg`, `.tga`, or `.bmp` face textures inside `textures/skybox/` using one of the supported naming conventions:
    * `px`, `nx`, `py`, `ny`, `pz`, `nz`

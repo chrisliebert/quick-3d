@@ -318,9 +318,7 @@ impl Heightfield {
         let (row, fz) = self.world_z_to_row(z)?;
         let split = if fx + fz <= 1.0 { 0 } else { 1 };
         let points = self.triangle_points(row, column, split);
-        if Self::barycentric_height(points, x, z).is_none() {
-            return None;
-        }
+        Self::barycentric_height(points, x, z)?;
         Some(Self::triangle_normal(points))
     }
 

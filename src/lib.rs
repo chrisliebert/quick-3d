@@ -67,10 +67,23 @@ pub unsafe extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
     database_file: *const libc::c_char,
 ) {
-    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
-    dbloader::obj_to_sqlite(&filename1, &filename2)
-        .unwrap_or_else(|e| panic!("Unable to convert {} to {}: {:?}", filename1, filename2, e));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if wavefront_file.is_null() || database_file.is_null() {
+            eprintln!("quick3d: obj2sqlite path pointer must not be null");
+            return;
+        }
+        let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+        let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
+        if let Err(e) = dbloader::obj_to_sqlite(&filename1, &filename2) {
+            eprintln!(
+                "quick3d: Unable to convert {} to {}: {:?}",
+                filename1, filename2, e
+            );
+        }
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in obj2sqlite");
+    }
 }
 
 #[cfg(not(any(feature = "sqlite", target_arch = "wasm32")))]
@@ -81,12 +94,21 @@ pub unsafe extern "C" fn obj2sqlite(
     wavefront_file: *const libc::c_char,
     database_file: *const libc::c_char,
 ) {
-    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
-    panic!(
-        "Unable to convert {} to {}, the SQLite feature is not enabled.",
-        filename1, filename2
-    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if wavefront_file.is_null() || database_file.is_null() {
+            eprintln!("quick3d: obj2sqlite path pointer must not be null");
+            return;
+        }
+        let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+        let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
+        eprintln!(
+            "quick3d: Unable to convert {} to {}, the SQLite feature is not enabled.",
+            filename1, filename2
+        );
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in obj2sqlite");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -126,14 +148,30 @@ unsafe fn convert_obj_file<F>(
 ) where
     F: FnOnce(&Scene, String) -> Result<(), SceneError>,
 {
-    let filename = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let out_str = unsafe { cstr_to_string(out_file, "filename") };
-    let scene = Scene::from_obj_file(&filename)
-        .unwrap_or_else(|e| panic!("Unable to load OBJ file {}: {:?}", filename, e));
-    let legacy_scene = scene_with_unindexed_triangles(scene);
-    save(&legacy_scene, out_str.clone())
-        .unwrap_or_else(|e| panic!("Unable to save {} {}: {:?}", kind, out_str, e));
-    println!("Saved {}", out_str);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if wavefront_file.is_null() || out_file.is_null() {
+            eprintln!("quick3d: {} path pointer must not be null", kind);
+            return;
+        }
+        let filename = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
+        let out_str = unsafe { cstr_to_string(out_file, "filename") };
+        let scene = match Scene::from_obj_file(&filename) {
+            Ok(scene) => scene,
+            Err(e) => {
+                eprintln!("quick3d: Unable to load OBJ file {}: {:?}", filename, e);
+                return;
+            }
+        };
+        let legacy_scene = scene_with_unindexed_triangles(scene);
+        if let Err(e) = save(&legacy_scene, out_str.clone()) {
+            eprintln!("quick3d: Unable to save {} {}: {:?}", kind, out_str, e);
+            return;
+        }
+        println!("Saved {}", out_str);
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in convert_obj_file ({})", kind);
+    }
 }
 
 /// `extern void obj2bin(const char* wavefront, const char* filename);`
@@ -172,6 +210,39 @@ pub unsafe extern "C" fn obj2compressed(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+unsafe fn create_display_ffi(
+    screen_width: i32,
+    screen_height: i32,
+    title: *const libc::c_char,
+    visible: bool,
+) -> u64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if title.is_null() {
+            eprintln!("quick3d: display title pointer must not be null");
+            return 0;
+        }
+        let window_title = unsafe { cstr_to_string(title, "title") };
+        let display = match Display::new(
+            screen_width.max(1) as u32,
+            screen_height.max(1) as u32,
+            &window_title,
+            visible,
+        ) {
+            Ok(display) => display,
+            Err(e) => {
+                eprintln!("quick3d: Unable to create display: {:?}", e);
+                return 0;
+            }
+        };
+        ffi_handles::insert(ffi_handles::DISPLAY, display)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in create_display");
+        0
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 /// # Safety
 /// `title` must point to a valid NUL-terminated C string.
@@ -180,15 +251,7 @@ pub unsafe extern "C" fn create_display(
     screen_height: i32,
     title: *const libc::c_char,
 ) -> u64 {
-    let window_title = unsafe { cstr_to_string(title, "title") };
-    let display = Display::new(
-        screen_width.max(1) as u32,
-        screen_height.max(1) as u32,
-        &window_title,
-        true,
-    )
-    .expect("Unable to create display");
-    ffi_handles::insert(ffi_handles::DISPLAY, display)
+    unsafe { create_display_ffi(screen_width, screen_height, title, true) }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,15 +263,7 @@ pub unsafe extern "C" fn create_hidden_display(
     screen_height: i32,
     title: *const libc::c_char,
 ) -> u64 {
-    let window_title = unsafe { cstr_to_string(title, "title") };
-    let display = Display::new(
-        screen_width.max(1) as u32,
-        screen_height.max(1) as u32,
-        &window_title,
-        false,
-    )
-    .expect("Unable to create display");
-    ffi_handles::insert(ffi_handles::DISPLAY, display)
+    unsafe { create_display_ffi(screen_width, screen_height, title, false) }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,4 +1,3 @@
-use crate::backend::vulkan::DecodedRgba;
 // Copyright(C) 2016-2026 Chris Liebert
 
 use std::collections::HashMap;
@@ -941,19 +940,6 @@ impl SlotTable {
     }
 }
 
-pub(crate) struct GpuMeshBuffer {
-    pub(crate) vertex_buffer: vk::Buffer,
-    pub(crate) vertex_memory: vk::DeviceMemory,
-    pub(crate) index_buffer: vk::Buffer,
-    pub(crate) index_memory: vk::DeviceMemory,
-}
-
-pub(crate) struct GpuInstanceBuffer {
-    pub(crate) buffer: vk::Buffer,
-    pub(crate) memory: vk::DeviceMemory,
-    pub(crate) count: u32,
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct InstanceData {
@@ -1069,28 +1055,17 @@ pub fn encode_skin_push_cols(
     base_normal_cols
 }
 
-pub(crate) struct RetiredBuffer {
-    pub(crate) buffer: vk::Buffer,
-    pub(crate) memory: vk::DeviceMemory,
-}
-
-pub(crate) struct RetiredTexture {
-    pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
-    pub(crate) view: vk::ImageView,
-    pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-}
-
-pub(crate) struct RetiredMaterial {
-    pub(crate) ubo_buffer: vk::Buffer,
-    pub(crate) ubo_memory: vk::DeviceMemory,
-    pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-}
-
 pub(crate) struct SceneGpuInit {
     pub(crate) mesh_infos: Vec<MeshRenderInfo>,
     pub(crate) texture_by_key: HashMap<(String, TextureColorSpace), usize>,
     pub(crate) texture_names: Vec<Option<String>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DecodedRgba {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 pub(crate) fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> HashMap<&'a str, (bool, bool)> {
@@ -1115,15 +1090,17 @@ pub(crate) fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> Has
     usage
 }
 
-pub(crate) fn plan_scene_texture_uploads(
-    scene: &Scene,
-    decoded_images: Vec<Option<DecodedRgba>>,
-) -> (
+pub(crate) type PlannedTextureUploads = (
     Vec<DecodedRgba>,
     Vec<TextureColorSpace>,
     HashMap<(String, TextureColorSpace), usize>,
     Vec<Option<String>>,
-) {
+);
+
+pub(crate) fn plan_scene_texture_uploads(
+    scene: &Scene,
+    decoded_images: Vec<Option<DecodedRgba>>,
+) -> PlannedTextureUploads {
     let usage = collect_texture_color_spaces(&scene.materials);
     let mut texture_inputs: Vec<DecodedRgba> = Vec::with_capacity(decoded_images.len() + 1);
     let mut texture_color_spaces: Vec<TextureColorSpace> =
@@ -1251,31 +1228,6 @@ pub(crate) struct MeshRenderInfo {
     pub has_custom_buffers: bool,
     /// Index ranges of the generated LOD levels (coarsest first) in the shared index buffer.
     pub lod_ranges: Vec<(u32, u32)>,
-}
-
-pub(crate) struct VulkanMaterial {
-    pub(crate) ubo_buffer: vk::Buffer,
-    pub(crate) ubo_memory: vk::DeviceMemory,
-    pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-}
-
-#[derive(Clone)]
-pub(crate) struct VulkanTexture {
-    pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
-    pub(crate) view: vk::ImageView,
-    pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-}
-
-#[derive(Clone)]
-pub(crate) struct VulkanCubemap {
-    pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
-    pub(crate) view: vk::ImageView,
-    pub(crate) sampler: vk::Sampler,
-    pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-    /// Mip levels present in `image` (base + prefiltered IBL chain, B-090).
-    pub(crate) mip_levels: u32,
 }
 
 #[doc(hidden)]

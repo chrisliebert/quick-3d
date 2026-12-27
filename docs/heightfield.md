@@ -5,10 +5,10 @@ row-major grid of `f32` heights, generates an indexed terrain `Mesh`, answers
 height / normal / ray queries against the exact triangles it renders, and
 supports circular brush deformation that updates the samples, mesh, and bounds.
 
-The implementation is in [src/heightfield.rs](../src/heightfield.rs), with
+The implementation is in [src/scene/heightfield.rs](../src/scene/heightfield.rs), with
 integration coverage in [tests/heightfield.rs](../tests/heightfield.rs) and
 renderer upload support in `Renderer::update_heightfield_mesh`
-([src/renderer.rs](../src/renderer.rs)).
+([src/renderer/mod.rs](../src/renderer/mod.rs)).
 
 ## Construction and validation
 

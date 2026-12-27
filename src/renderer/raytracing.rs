@@ -183,7 +183,7 @@ impl VulkanRayTracing {
 }
 
 pub(crate) fn rt_fragment_spv_words() -> Result<Vec<u32>, RendererError> {
-    if RT_FRAG_SPV.is_empty() || RT_FRAG_SPV.len() % 4 != 0 {
+    if RT_FRAG_SPV.is_empty() || !RT_FRAG_SPV.len().is_multiple_of(4) {
         return Err(RendererError::VulkanError(
             "ray-tracing fragment SPIR-V is missing or truncated".to_string(),
         ));

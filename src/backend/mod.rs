@@ -49,7 +49,7 @@ impl BackendKind {
 /// (`Scene`, `SceneGraph`, `CullBvh`, `Camera`, `Shader`, `MeshId`, `TextureId`).
 ///
 /// Milestone roadmap for native macOS Metal (`GH #23`):
-/// 1. Implement `RendererBackend` in `src/backend/metal.rs` behind `#[cfg(target_os = "macos")]`.
+/// 1. Implement `RendererBackend` in `src/backend/metal/{mod,pipeline,shaders}.rs` behind `#[cfg(target_os = "macos")]`.
 /// 2. Add `CAMetalLayer` / `MetalCanvasHandle` surface creation and resize handling.
 /// 3. Compile SPIR-V shaders to MSL via `naga` (or build-time shader step).
 /// 4. Verify `RenderStats`, shadows, skybox, PBR, transparency, instancing, and overlays on Apple Silicon CI.

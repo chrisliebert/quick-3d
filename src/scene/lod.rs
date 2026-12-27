@@ -92,7 +92,7 @@ fn plane_quadric(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], area: f64) -> Quadric
     let d = -(n[0] * p0[0] + n[1] * p0[1] + n[2] * p0[2]);
     let mut q = Quadric::from_plane(n[0], n[1], n[2], d);
     // Weight by triangle area so large surfaces resist collapsing.
-    let w = area.max(1e-9) as f64;
+    let w = area.max(1e-9);
     for x in q.m.iter_mut() {
         *x *= w;
     }

@@ -46,6 +46,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install shader compiler (glslang-tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools
+
       - name: Setup Rust toolchain (stable + wasm32 target)
         uses: dtolnay/rust-toolchain@stable
         with:

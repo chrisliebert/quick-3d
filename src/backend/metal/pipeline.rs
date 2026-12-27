@@ -120,6 +120,9 @@ pub struct MetalCommandPipeline {
     pub(super) reflections_enabled: bool,
     pub(super) reflections_history_valid: bool,
     pub(super) local_lights_enabled: bool,
+    pub(super) forward_plus_enabled: bool,
+    pub(super) mesh_local_bounds: Vec<crate::common::BoundingSphere>,
+    pub(super) mesh_bounds: Vec<crate::common::BoundingSphere>,
     pub(super) light_table: crate::renderer::LightTable,
     pub(super) shadow_cascades: u32,
     pub(super) tonemapping_enabled: bool,
@@ -295,6 +298,9 @@ impl MetalCommandPipeline {
             reflections_enabled: true,
             reflections_history_valid: false,
             local_lights_enabled: true,
+            forward_plus_enabled: true,
+            mesh_local_bounds: Vec::new(),
+            mesh_bounds: Vec::new(),
             light_table: crate::renderer::LightTable::with_capacity(crate::renderer::MAX_LIGHTS),
             shadow_cascades: 3,
             tonemapping_enabled: true,
@@ -784,11 +790,11 @@ impl MetalCommandPipeline {
         ring_idx: usize,
         draws: &[MetalFrameDraw],
     ) -> Result<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, Vec<usize>)>, RendererError> {
-        if !self.forward_plus_enabled || self.pipeline.light_table.len() == 0 {
+        if !self.forward_plus_enabled || self.light_table.is_empty() {
             return Ok(None);
         }
         let mut lights = [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS];
-        let light_count = self.pipeline.light_table.pack(&mut lights);
+        let light_count = self.light_table.pack(&mut lights);
         if light_count == 0 {
             return Ok(None);
         }

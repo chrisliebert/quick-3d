@@ -51,12 +51,12 @@ See the [README](../README.md) for controls, asset formats, and shader recompila
 The native Apple Metal backend gives macOS first-class rendering via
 `objc2-metal` / `objc2-quartz-core` / `raw-window-metal` instead of MoltenVK,
 and supports external view embedding via `MetalCanvasHandle`
-([`src/backend/metal.rs`](../src/backend/metal.rs)).
+([`src/backend/metal/mod.rs`](../src/backend/metal/mod.rs)).
 
 ### Current repository state
 
 `Renderer::new`, `Renderer::from_window_handle`, and `Renderer::from_raw_handles`
-([`src/renderer.rs`](../src/renderer.rs)) automatically select `MetalSurface` on
+([`src/renderer/mod.rs`](../src/renderer/mod.rs)) automatically select `MetalSurface` on
 `#[cfg(target_os = "macos")]` (via `Renderer::build_with_metal_surface`), so
 `Renderer::backend_name()` returns `"metal"` on macOS and `"vulkan"` on other
 native targets. `src/lib.rs` also re-exports `MetalSurface` on macOS.
@@ -121,7 +121,7 @@ What is implemented and running on screen today:
     `LessEqual` depth test (`depthWrite = false`) and `clipPos.xyww` early-Z
     rejection, matching Vulkan's Rayleigh/Mie sky, domain-warped FBM clouds,
     and `texturecube<half>` cubemap sampling.
-* **MSL shader pipeline ([`src/backend/metal_shaders.rs`](../src/backend/metal_shaders.rs))**:
+* **MSL shader pipeline ([`src/backend/metal/shaders.rs`](../src/backend/metal/shaders.rs))**:
   * Compiled at runtime by the Metal framework via
     `MTLDevice::newLibraryWithSource:options:error:` (`compile_all_msl_libraries`),
     avoiding MoltenVK or external SPIR-V transpiler dependencies.
@@ -136,7 +136,7 @@ What is implemented and running on screen today:
     `visible_triangles`, `cpu_frame_ms`).
 * **macOS validation, tests & CI**:
   * Headless GPU and offscreen visual-parity tests run via `cargo test`
-    (`src/backend/metal.rs`, [`tests/metal_parity.rs`](../tests/metal_parity.rs),
+    (`src/backend/metal/mod.rs`, [`tests/metal_parity.rs`](../tests/metal_parity.rs),
     [`tests/metal_culling_stats.rs`](../tests/metal_culling_stats.rs), and
     [`tests/metal_visual_parity.rs`](../tests/metal_visual_parity.rs)).
   * Enable Apple's Metal API validation layer locally with
@@ -203,7 +203,7 @@ built and verified by [`.github/workflows/wasm.yml`](../.github/workflows/wasm.y
   `wasm32` dependency graph.
 * Portable CPU-side modules (`camera`, `common`, `dbloader`, `objloader`,
   `scene`, `scenegraph`, `shader`) compile on `wasm32`, and
-  [`src/renderer_wasm.rs`](../src/renderer_wasm.rs) exposes the WASM-safe
+  [`src/renderer/wasm.rs`](../src/renderer/wasm.rs) exposes the WASM-safe
   `renderer` types (`OverlayBatch`, `RenderStats`, `RendererError`,
   `fit_directional_shadow_matrix`).
 * Enabling `--features wasm-export` pulls in `wasm-bindgen`, `js-sys`,

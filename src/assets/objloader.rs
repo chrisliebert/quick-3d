@@ -187,15 +187,12 @@ pub fn resolve_model_path(requested: &Path) -> Option<PathBuf> {
         return Some(requested.to_path_buf());
     }
     let file_part = requested.strip_prefix(MODEL_DIR).unwrap_or(requested);
-    for candidate in [
+    [
         Path::new(MODEL_DIR).join(file_part),
         Path::new("../sdlgl3-wavefront/models").join(file_part),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {

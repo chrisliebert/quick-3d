@@ -305,6 +305,7 @@ pub struct Vertex8f32 {
 
 impl Vertex8f32 {
     /// Create a `Vertex8f32` from `f64` values.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_f64(
         px: f64,
         py: f64,

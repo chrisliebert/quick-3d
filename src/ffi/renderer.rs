@@ -34,25 +34,42 @@ macro_rules! ffi_mut {
 #[cfg(feature = "sqlite")]
 #[no_mangle]
 pub extern "C" fn create_renderer_from_db_loader(dbloader: u64, display: u64) -> u64 {
-    let (Some(dbloader), Some(display)) = (
-        crate::ffi_handles::get_ptr::<DBLoader>(dbloader, crate::ffi_handles::DB_LOADER),
-        crate::ffi_handles::get_ptr::<Display>(display, crate::ffi_handles::DISPLAY),
-    ) else {
-        return 0;
-    };
-    let dbloader = unsafe { &*dbloader };
-    let display = unsafe { &*display };
-    let scene = dbloader
-        .load_scene()
-        .expect("Unable to load scene from SQLite");
-    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(dbloader), Some(display)) = (
+            crate::ffi_handles::get_ptr::<DBLoader>(dbloader, crate::ffi_handles::DB_LOADER),
+            crate::ffi_handles::get_ptr::<Display>(display, crate::ffi_handles::DISPLAY),
+        ) else {
+            return 0;
+        };
+        let dbloader = unsafe { &*dbloader };
+        let display = unsafe { &*display };
+        let scene = match dbloader.load_scene() {
+            Ok(scene) => scene,
+            Err(e) => {
+                eprintln!("quick3d: Unable to load scene from SQLite: {:?}", e);
+                return 0;
+            }
+        };
+        let renderer = match Renderer::new(display, scene) {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                eprintln!("quick3d: Unable to create renderer: {:?}", e);
+                return 0;
+            }
+        };
+        crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in create_renderer_from_db_loader");
+        0
+    })
 }
 
 #[cfg(not(feature = "sqlite"))]
 #[no_mangle]
 pub extern "C" fn create_renderer_from_db_loader(_dbloader: u64, _display: u64) -> u64 {
-    panic!("The SQLite feature is not enabled");
+    eprintln!("quick3d: The SQLite feature is not enabled");
+    0
 }
 
 unsafe fn renderer_from_scene_file<F>(
@@ -64,17 +81,38 @@ unsafe fn renderer_from_scene_file<F>(
 where
     F: FnOnce(String) -> Result<Scene, crate::scene::SceneError>,
 {
-    let Some(display) =
-        crate::ffi_handles::get_ptr::<Display>(display_handle, crate::ffi_handles::DISPLAY)
-    else {
-        return 0;
-    };
-    let display = unsafe { &*display };
-    let filename = unsafe { crate::cstr_to_string(file, "file") };
-    let scene = load(filename.clone())
-        .unwrap_or_else(|e| panic!("Unable to load {} {}: {:?}", kind, filename, e));
-    let renderer = Renderer::new(display, scene).expect("Unable to create renderer");
-    crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(display) =
+            crate::ffi_handles::get_ptr::<Display>(display_handle, crate::ffi_handles::DISPLAY)
+        else {
+            return 0;
+        };
+        if file.is_null() {
+            eprintln!("quick3d: {} file pointer must not be null", kind);
+            return 0;
+        }
+        let display = unsafe { &*display };
+        let filename = unsafe { crate::cstr_to_string(file, "file") };
+        let scene = match load(filename.clone()) {
+            Ok(scene) => scene,
+            Err(e) => {
+                eprintln!("quick3d: Unable to load {} {}: {:?}", kind, filename, e);
+                return 0;
+            }
+        };
+        let renderer = match Renderer::new(display, scene) {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                eprintln!("quick3d: Unable to create renderer: {:?}", e);
+                return 0;
+            }
+        };
+        crate::ffi_handles::insert(crate::ffi_handles::RENDERER, renderer)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_from_scene_file ({})", kind);
+        0
+    })
 }
 
 #[no_mangle]
@@ -1108,15 +1146,20 @@ pub extern "C" fn free_renderer(handle: u64) {
 
 #[no_mangle]
 pub extern "C" fn render(renderer: u64, shader: u64, camera: u64, display: u64) {
-    let (Some(renderer), Some(shader), Some(camera), Some(display)) = (
-        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
-        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
-        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
-        ffi_ref!(Display, crate::ffi_handles::DISPLAY, display),
-    ) else {
-        return;
-    };
-    if let Err(e) = renderer.render(display, shader, camera) {
-        panic!("Vulkan render failed: {:?}", e);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(renderer), Some(shader), Some(camera), Some(display)) = (
+            ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+            ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+            ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+            ffi_ref!(Display, crate::ffi_handles::DISPLAY, display),
+        ) else {
+            return;
+        };
+        if let Err(e) = renderer.render(display, shader, camera) {
+            eprintln!("quick3d: Vulkan render failed: {:?}", e);
+        }
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in render");
     }
 }

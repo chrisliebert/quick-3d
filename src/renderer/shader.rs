@@ -44,7 +44,7 @@ pub struct Shader {
 }
 
 fn bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, ShaderError> {
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(ShaderError::InvalidSpirv(format!(
             "SPIR-V byte length {} must be a non-zero multiple of 4",
             bytes.len()

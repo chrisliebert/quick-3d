@@ -35,6 +35,13 @@ struct VertexSkinInfluence {
     float weights[4];
 };
 
+struct LightUniforms {
+    float4 position;   // xyz = world position, w = range
+    float4 color;      // rgb = color, w = intensity
+    float4 direction;  // xyz = spot direction, w = type (0 point, 1 spot)
+    float4 spot;       // x = cos(inner), y = cos(outer)
+};
+
 struct FrameUniforms {
     float4x4 projection;
     float4x4 view;
@@ -50,13 +57,7 @@ struct FrameUniforms {
     LightUniforms lights[16];
     // xyz = probe position, w = probe radius (0 disables probe blending;
     // the Metal backend has no probe capture yet and always uploads 0)
-    float4 probePosition;};
-
-struct LightUniforms {
-    float4 position;   // xyz = world position, w = range
-    float4 color;      // rgb = color, w = intensity
-    float4 direction;  // xyz = spot direction, w = type (0 point, 1 spot)
-    float4 spot;       // x = cos(inner), y = cos(outer)
+    float4 probePosition;
 };
 
 struct DrawBlock {

@@ -410,10 +410,6 @@ struct MetalFrameUniforms {
     light_params: [f32; 4],
     lights: [crate::renderer::LightUniforms; crate::renderer::MAX_LIGHTS],
     probe_position: [f32; 4],
-    /// Forward+ per-object culling flag (mirrors light_params[3] in the MSL
-    /// `FrameUniforms.lightParams.w`); the per-object list itself is a
-    /// separate buffer(6)/buffer(7) pair.
-    forward_plus_padding: [f32; 4],
 }
 
 /// The camera-space -> Metal clip-space conversion matrix (z remap only).
@@ -466,7 +462,6 @@ fn build_metal_frame_uniforms(
         light_params: [1.0, 0.0, 0.0, 0.0],
         lights: [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS],
         probe_position: [0.0; 4],
-        forward_plus_padding: [0.0; 4],
     }
 }
 
@@ -623,8 +618,6 @@ pub struct MetalSurface {
     shadows_enabled: bool,
     /// Runtime scene-reflection toggle (skybox environment + SSR).
     reflections_enabled: bool,
-    /// Runtime Forward+ per-object light culling toggle (B-086).
-    forward_plus_enabled: bool,
     /// Ordered compositor pass chain (B-091).
     post_chain: Vec<crate::renderer::PassNode>,
     oit_enabled: bool,
@@ -646,9 +639,6 @@ pub struct MetalSurface {
     visible_meshes_scratch: Vec<usize>,
     opaque_scratch: Vec<usize>,
     blended_scratch: Vec<(f32, usize)>,
-    /// Per-mesh cached world bounding spheres (center, radius) for the Forward+
-    /// per-object light culling (B-086).
-    mesh_bounds: Vec<crate::common::BoundingSphere>,
     /// Per-mesh 4-bone skeletal skinning influences (parity hook for B-064 / B-096).
     mesh_skin_influences: Vec<Vec<crate::common::VertexSkinInfluence>>,
     /// Per-skin joint matrix palettes (`inverse(mesh_world) * joint_world * IBM`).
@@ -704,7 +694,6 @@ impl MetalSurface {
             skybox_enabled: false,
             shadows_enabled: true,
             reflections_enabled: true,
-            forward_plus_enabled: true,
             post_chain: crate::renderer::default_post_chain(),
             oit_enabled: false,
             layer: None,
@@ -716,7 +705,6 @@ impl MetalSurface {
             visible_meshes_scratch: Vec::new(),
             opaque_scratch: Vec::new(),
             blended_scratch: Vec::new(),
-            mesh_bounds: Vec::new(),
             mesh_skin_influences: Vec::new(),
             skin_palettes: Vec::new(),
             draws_scratch: Vec::new(),
@@ -960,11 +948,11 @@ impl RendererBackend for MetalSurface {
     }
 
     fn set_forward_plus_enabled(&mut self, enabled: bool) {
-        self.forward_plus_enabled = enabled;
+        self.pipeline.forward_plus_enabled = enabled;
     }
 
     fn is_forward_plus_enabled(&self) -> bool {
-        self.forward_plus_enabled
+        self.pipeline.forward_plus_enabled
     }
 
     fn set_shadow_cascades(&mut self, cascades: u32) {
@@ -1170,16 +1158,29 @@ impl RendererBackend for MetalSurface {
         }
         self.last_mesh_matrices[slot_idx] = transform;
         self.last_mesh_normal_cols[slot_idx] = normal_cols;
-        if self.mesh_bounds.len() <= slot_idx {
-            self.mesh_bounds
-                .resize(slot_idx + 1, crate::common::BoundingSphere {
-                    center: glam::Vec3::ZERO,
-                    radius: 0.0,
-                });
+        if self.pipeline.mesh_bounds.len() <= slot_idx {
+            let empty = crate::common::BoundingSphere {
+                center: glam::Vec3::ZERO,
+                radius: 0.0,
+            };
+            self.pipeline.mesh_local_bounds.resize(slot_idx + 1, empty);
+            self.pipeline.mesh_bounds.resize(slot_idx + 1, empty);
         }
-        self.mesh_bounds[slot_idx] = crate::common::BoundingSphere {
-            center: transform.transform_point3(mesh.center),
-            radius: mesh.radius * transform.x_axis.truncate().length().max(transform.w_axis.truncate().length()).max(1e-4),
+        let local_center = glam::Vec3::from_array(mesh.center);
+        let max_scale = transform
+            .x_axis
+            .truncate()
+            .length()
+            .max(transform.y_axis.truncate().length())
+            .max(transform.z_axis.truncate().length())
+            .max(1e-4);
+        self.pipeline.mesh_local_bounds[slot_idx] = crate::common::BoundingSphere {
+            center: local_center,
+            radius: mesh.radius,
+        };
+        self.pipeline.mesh_bounds[slot_idx] = crate::common::BoundingSphere {
+            center: transform.transform_point3(local_center),
+            radius: mesh.radius * max_scale,
         };
         Ok(self
             .pipeline
@@ -1198,9 +1199,19 @@ impl RendererBackend for MetalSurface {
             self.last_mesh_matrices[slot_idx] = transform;
             self.last_mesh_normal_cols[slot_idx] = normal_cols;
         }
-        if let Some(bounds) = self.mesh_bounds.get_mut(slot_idx) {
-            let local = *bounds;
+        if let (Some(local), Some(bounds)) = (
+            self.pipeline.mesh_local_bounds.get(slot_idx).copied(),
+            self.pipeline.mesh_bounds.get_mut(slot_idx),
+        ) {
+            let max_scale = transform
+                .x_axis
+                .truncate()
+                .length()
+                .max(transform.y_axis.truncate().length())
+                .max(transform.z_axis.truncate().length())
+                .max(1e-4);
             bounds.center = transform.transform_point3(local.center);
+            bounds.radius = local.radius * max_scale;
         }
     }
 
@@ -1326,11 +1337,6 @@ impl RendererBackend for MetalSurface {
             },
         ];
         frame_uniforms.light_pos[3] = if self.shadows_enabled { 1.0 } else { 0.0 };
-        frame_uniforms.light_params[2] = if self.pipeline.tonemapping_enabled {
-            1.0
-        } else {
-            0.0
-        };
         let light_count = if self.pipeline.local_lights_enabled {
             self.pipeline.light_table.pack(&mut frame_uniforms.lights)
         } else {
@@ -1343,8 +1349,16 @@ impl RendererBackend for MetalSurface {
                 0.0
             },
             light_count as f32,
-            0.0,
-            if self.forward_plus_enabled { 1.0 } else { 0.0 },
+            if self.pipeline.tonemapping_enabled {
+                1.0
+            } else {
+                0.0
+            },
+            if self.pipeline.forward_plus_enabled {
+                1.0
+            } else {
+                0.0
+            },
         ];
         frame_uniforms.viewport = [vw, vh, 1.0 / vw, 1.0 / vh];
         self.pipeline
@@ -1556,7 +1570,7 @@ impl RendererBackend for MetalSurface {
             } else {
                 0
             },
-            forward_plus: self.forward_plus_enabled && self.pipeline.light_table.len() > 0,
+            forward_plus: self.pipeline.forward_plus_enabled && !self.pipeline.light_table.is_empty(),
             local_shadow_lights: 0,
             post_passes: crate::renderer::plan_post_passes(
                 &self.post_chain,
@@ -1808,7 +1822,7 @@ mod device_runtime_tests {
         assert_eq!(surface.pipeline().frame_index(), 1);
         assert_eq!(
             surface.pipeline().uniform_payload_len(),
-            4 * 64 + 32 + 16 + 16 + 64
+            std::mem::size_of::<MetalFrameUniforms>()
         );
     }
 

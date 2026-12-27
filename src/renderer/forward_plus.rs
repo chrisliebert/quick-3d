@@ -25,8 +25,8 @@ pub fn tile_coord(x: f32, y: f32) -> (u32, u32) {
 #[inline]
 pub fn tile_grid(width: u32, height: u32) -> (u32, u32) {
     (
-        (width.max(1) + TILE_SIZE - 1) / TILE_SIZE,
-        (height.max(1) + TILE_SIZE - 1) / TILE_SIZE,
+        width.max(1).div_ceil(TILE_SIZE),
+        height.max(1).div_ceil(TILE_SIZE),
     )
 }
 
@@ -98,6 +98,7 @@ fn sphere_intersects_planes(center: Vec3, radius: f32, planes: &[[f32; 4]; 6]) -
 /// light indices assigned to `(tile_x, tile_y)`, ascending, matching
 /// `shaders/vulkan_light_cull.comp` exactly.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn cull_tile_lights(
     tile_x: u32,
     tile_y: u32,
@@ -124,8 +125,6 @@ pub fn cull_tile_lights(
     }
     out
 }
-
-/// Packs per-tile light lists
 
 /// Packs per-tile light lists into the storage buffer layout consumed by
 /// `shaders/vulkan_light_cull.comp` and `shaders/vulkan.frag`: `TILE_LIST_STRIDE`

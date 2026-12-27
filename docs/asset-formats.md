@@ -6,10 +6,10 @@ means it parses the file and returns summary metadata without producing a
 renderable scene. Export support and the underlying dependency writers are
 listed separately below. Formats that are feature-gated are not compiled
 unless their feature is enabled. The implementation is in
-[formats.rs](../src/formats.rs), [export.rs](../src/export.rs),
-[objloader.rs](../src/objloader.rs), [dbloader.rs](../src/dbloader.rs), and
-[scene.rs](../src/scene.rs); renderer texture conversion is in
-[renderer.rs](../src/renderer.rs).
+[formats.rs](../src/assets/formats.rs), [export.rs](../src/assets/export.rs),
+[objloader.rs](../src/assets/objloader.rs), [dbloader.rs](../src/assets/dbloader.rs), and
+[scene/mod.rs](../src/scene/mod.rs); renderer texture conversion is in
+[renderer/mod.rs](../src/renderer/mod.rs).
 
 ## Model, scene, and texture-container formats
 

@@ -410,6 +410,7 @@ impl Renderer {
 
     /// Adds a spot light (cone half-angles in radians). Returns its light id,
     /// or `None` when all 16 slots are in use.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_spot_light(
         &self,
         position: Vec3,

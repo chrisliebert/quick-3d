@@ -27,7 +27,7 @@ Output summary compared against hand-maintained [`quick3d.h`](../quick3d.h):
 - **Default vs `--features sqlite` diff (`#12` resolved):** Only `typedef struct DBLoader DBLoader;` and 4 signatures (`free_db_loader`, `create_db_loader`, `create_renderer_from_db_loader`, `get_shader_from_dbloader`) differed (`void*` vs `DBLoader*`).
 - **Remaining differences vs hand-written `quick3d.h`:**
   - `genbind` emits typed opaque pointers (`const Display*`, `Renderer*`, `Camera*`, etc.) rather than `typedef void* T;`.
-  - `key_pressed` / `key_released` in `src/input.rs` take `libc::c_int` instead of `KeyCode`, so `--exported-only` treats `KeyCode` as unreachable and omits the `149`-variant enum (changing those two parameter types to `KeyCode` causes `--exported-only` to emit it).
+  - `key_pressed` / `key_released` in `src/platform/input.rs` take `libc::c_int` instead of `KeyCode`, so `--exported-only` treats `KeyCode` as unreachable and omits the `149`-variant enum (changing those two parameter types to `KeyCode` causes `--exported-only` to emit it).
   - `shader_default` / `get_shader_*` emit `const void* _display` (matching the unused `_display` parameter type).
 
 ## Upstream Issues on `chrisliebert/rust-genbind`
