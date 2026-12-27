@@ -1010,7 +1010,7 @@ fn gpu_skinning_shader_contracts_and_packing_parity() {
         Mat4::IDENTITY,
         Mat4::from_translation(Vec3::new(4.0, -2.0, 0.0)),
     ];
-    let (packed_pal, counts) = pack_skin_palettes(&[palette.clone()]);
+    let (packed_pal, counts) = pack_skin_palettes(std::slice::from_ref(&palette));
     assert_eq!(counts, vec![2]);
     assert_eq!(packed_pal.len(), MAX_SKIN_JOINTS);
     assert_eq!(packed_pal[2], Mat4::IDENTITY.to_cols_array_2d());

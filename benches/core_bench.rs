@@ -51,6 +51,7 @@ fn build_synthetic_scene(count: usize) -> Scene {
             radius: 1.0,
             center: [0.0, 0.5, 0.0],
             matrix: RefCell::new(Mat4::from_translation(Vec3::new(x, 0.0, z))),
+            lods: Vec::new(),
         });
     }
     Scene {
@@ -121,7 +122,7 @@ fn main() {
     let mut scratch = CullScratch::default();
     let mut visible = Vec::with_capacity(500);
     bench("cull_bvh.collect_visible_into(500)", 5000, || {
-        bvh.collect_visible_into(&frustum, &mut scratch, &mut visible);
+        bvh.collect_visible_into(&graph, &frustum, &mut scratch, &mut visible);
         black_box(visible.len());
     });
 

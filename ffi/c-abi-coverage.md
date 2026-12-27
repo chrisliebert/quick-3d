@@ -1,6 +1,6 @@
 # C ABI Coverage Matrix & S12 Runtime API Audit
 
-Last audited: 2026-12-27 (Sprint S13, Lane L1 / `B-115`)
+Last audited: 2026-12-27 (Sprint S14, Lane L4 / `B-121`)
 Header source of truth: [`quick3d.h`](../quick3d.h) (`genbind v0.2.2`, generated from `src/lib.rs` / `src/ffi/**`)
 
 This document records:
@@ -21,13 +21,13 @@ This document records:
 | Binding | Location | Header Exports Covered | Drift / Notes |
 | --- | --- | --- | --- |
 | **Header (`genbind`)** | [`quick3d.h`](../quick3d.h) | **111 / 111** | Source of truth; optional `gamepad_*` exports remain feature-gated and undeclared. |
-| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **111 / 111** | All 111 exports bound via `_bind()` and listed in `_FUNCTION_NAMES`; `POST_PASS_*` constants added for S12 post-pass names. Note: [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS` still lists the pre-S12 78 symbols (stale test list, does not affect runtime). |
-| **.NET (P/Invoke)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **78 / 111** | **Out of sync:** missing all 33 S12/S13 exports listed in Section 2, and [`ffi/DotNet/Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) line 77 hard-asserts `externNames.Count == 78`. |
-| **Java (SWIG wrapper)** | [`ffi/Java/src/main/java/Renderer.java`](Java/src/main/java/Renderer.java) | **53 / 111** | Exposes `skybox`, `shadows`, `reflections`, `ray_tracing`, and `forward_plus` toggles. Missing 31 of 33 S12/S13 exports plus earlier dynamic-scene / material / mesh / overlay / pick / resize / console / db / conversion helpers. |
+| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **111 / 111** | All 111 exports bound via `_bind()`, listed in `_FUNCTION_NAMES`, and verified by [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS` (111 / 111); `POST_PASS_*` constants added for S12 post-pass names. |
+| **.NET (P/Invoke)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **111 / 111** | All 111 exports declared with `LibraryImport` / `CallConvCdecl` (including all 33 S12/S13 exports); [`ffi/DotNet/Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) asserts `externNames.Count == 111`. |
+| **Java (SWIG wrapper)** | [`ffi/Java/src/main/java/Renderer.java`](Java/src/main/java/Renderer.java) | **84 / 111** | Covers all S12/S13 renderer exports (31 added in `B-121`, including `SWIGTYPE_p_*` wrappers for cache stats and skinning arrays). Remaining 27 are pre-S12 dynamic-scene / material / mesh / overlay / pick / resize / console / db / conversion helpers. |
 | **Lua / LuaJIT** | [`ffi/Lua/quick3d.lua`](Lua/quick3d.lua) | **35 / 111** (high-level tables) | LuaJIT mode calls `ffi.cdef()` on the full `quick3d.h`, so all 111 exports are directly callable via `wrapper.<fn>(...)`. High-level `Renderer` Lua table exposes only creation + `render`. |
 | **C examples / tests** | [`ffi/C/src/example.c`](C/src/example.c), [`ffi/C/src/test.c`](C/src/test.c) | **32 / 111** (referenced) | C callers include `quick3d.h` directly (after `<stdbool.h>` and `<stdint.h>`), so all 111 exports are available. |
 
-### Exact 33 S12/S13 exports missing from `ffi/DotNet/Quick3D/NativeMethods.cs`
+### S12/S13 exports synced in `B-121` (all 33 now in Python tests, .NET `NativeMethods.cs`, and Java `Renderer.java`)
 
 ```text
 renderer_set_local_lights_enabled       renderer_is_local_lights_enabled
@@ -48,8 +48,6 @@ renderer_set_mesh_skin_influences       renderer_clear_mesh_skin_influences
 renderer_set_mesh_skin_index            renderer_set_skin_palette
 renderer_clear_skin_palette
 ```
-
-(Java `Renderer.java` is missing the same list except `renderer_set_forward_plus_enabled` and `renderer_is_forward_plus_enabled`, which it already exposes.)
 
 ---
 

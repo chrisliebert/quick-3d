@@ -440,7 +440,7 @@ mod tests {
         let t0 = lods[0].indices.len() / 3;
         let t1 = lods[1].indices.len() / 3;
         assert!(t0 <= 64 && t0 > 24, "lod0 triangles {t0}");
-        assert!(t1 <= 32 && t1 >= 4, "lod1 triangles {t1}");
+        assert!((4..=32).contains(&t1), "lod1 triangles {t1}");
     }
 
     #[test]

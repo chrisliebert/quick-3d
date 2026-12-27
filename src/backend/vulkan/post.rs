@@ -799,6 +799,7 @@ impl PostProcessResources {
         bloom_active: bool,
         ssao_active: bool,
         oit_active: bool,
+        tonemap_active: bool,
     ) {
         let active_mips = self.bloom_config.mip_levels.clamp(1, BLOOM_MIP_LEVELS);
         let init_needed = !self.layouts_initialized;
@@ -1187,7 +1188,12 @@ impl PostProcessResources {
                 if bloom_active { 1.0 } else { 0.0 },
                 if ssao_active { 1.0 } else { 0.0 },
             ],
-            oit_params: [if oit_active { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            oit_params: [
+                if oit_active { 1.0 } else { 0.0 },
+                if tonemap_active { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         unsafe {
             let scratch_begin = [image_barrier(

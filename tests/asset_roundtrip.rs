@@ -185,6 +185,7 @@ fn mesh_with(name: &str, positions: Vec<[f32; 3]>, indices: Vec<u32>, matrix: Ma
         radius: 1.0,
         center: [0.0, 0.0, 0.0],
         matrix: RefCell::new(matrix),
+        lods: Vec::new(),
     }
 }
 
@@ -250,6 +251,7 @@ fn ply_roundtrip(scene: &Scene) -> Scene {
         radius: 1.0,
         center: [0.0; 3],
         matrix: RefCell::new(Mat4::IDENTITY),
+        lods: Vec::new(),
     }])
 }
 
@@ -286,7 +288,7 @@ enum Format {
 }
 
 #[cfg(any(feature = "format-stl", feature = "format-ply", feature = "format-3mf"))]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::vec_init_then_push)]
 fn all_formats() -> Vec<Format> {
     let mut formats = Vec::new();
     #[cfg(feature = "format-stl")]

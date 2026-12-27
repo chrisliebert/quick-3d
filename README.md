@@ -50,22 +50,48 @@ Ray tracing adds hardware ray-query lighting with contact shadows along geometri
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
 | **HDR & ACES Tonemapping** | Supported | The Vulkan lit pass renders into an `R16G16B16A16_SFLOAT` linear HDR target when the device supports it, closed by an ACES tonemap: `Renderer::set_tonemapping_enabled` / `is_tonemapping_enabled` (default enabled). |
 | **Asset format support** | Built-in + opt-in Cargo features | Format-by-format loader capability, limitations, sample sources, and end-to-end test instructions are documented in the [asset format matrix](docs/asset-formats.md); the glTF loader's node hierarchy and animation playback, its lack of skinning, and per-format export losses are detailed there. |
-| **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET) | 69-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i)) with modernized [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java), and [`ffi/DotNet`](ffi/DotNet/README.md) bindings ([FFI guide](docs/ffi.md)). |
+| **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET) | 111-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i), [coverage matrix](ffi/c-abi-coverage.md)) with [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java), and [`ffi/DotNet`](ffi/DotNet/README.md) bindings ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
 | **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus downloaded asset format end-to-end coverage on Ubuntu and `wasm32-unknown-unknown` builds. |
 | **Apple Metal Backend** | Active (Lit + Skybox + Alpha) | Native macOS Metal backend (`MetalSurface`, default in `Renderer::new`, `from_window_handle`, and `from_raw_handles` on macOS): `CAMetalLayer`, triple-buffered command/uniform rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, runtime MSL shaders, and `CullBvh`/`RenderStats`; shadows, MSAA > 1, and overlays remain in progress. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
-| **Heightfield Terrain** | Supported (CPU) | Validated row-major height grid, indexed grid mesh (`to_mesh`/`mesh`), height/normal/ray queries matching the rendered triangulation, circular brush deformation (`Linear`/`Smooth` falloff), live bounds, and `Renderer::update_heightfield_mesh` upload. See the [Heightfield guide](docs/heightfield.md). |
+| **Heightfield Terrain** | Supported (CPU) | Validated row-major height grid, indexed grid mesh (`to_mesh`/`mesh`), height/normal/ray queries matching the rendered triangulation, circular brush deformation (`Linear`/`Smooth` falloff), live bounds, and `Renderer::update_heightfield_mesh` upload (completed in [Sprint S10](docs/sprints/sprint-s10.md), 11/11 items). See the [Heightfield guide](docs/heightfield.md). |
 | **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
 ## Language Bindings (`ffi/`)
 
-`quick-3d` exposes 69 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples):
+`quick-3d` exposes 111 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples, and [`ffi/c-abi-coverage.md`](ffi/c-abi-coverage.md) for the per-binding parity audit):
 
 - **C11 ([`ffi/C`](ffi/C)):** CMake (`>= 3.16`) static or shared linking; verify with `cargo test --manifest-path ffi/C/Cargo.toml`.
 - **Python 3 ([`ffi/Python`](ffi/Python)):** SWIG wrapper with automatic `ctypes` fallback; verify with `python -B ffi/Python/test.py --headless` or `cargo test --manifest-path ffi/Python/Cargo.toml`.
 - **Lua / LuaJIT ([`ffi/Lua`](ffi/Lua/README.md)):** LuaJIT `ffi.cdef` or SWIG module; verify with `cargo test --manifest-path ffi/Lua/Cargo.toml`.
 - **Java 25 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI; verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
 - **.NET 11 / C# ([`ffi/DotNet`](ffi/DotNet/README.md)):** Zero-SWIG source-generated `[LibraryImport]` P/Invoke + `IDisposable` wrappers; verify with `dotnet run --project ffi/DotNet/Quick3D.Tests`.
+
+---
+
+## Architecture & Module Layout
+
+Following the post-S13 modularization, the crate is organized into focused subdirectories under `src/`, with build-time header and shader generation handled by [`build.rs`](build.rs):
+
+```text
+src/
+├── lib.rs                 # Crate root: public re-exports and FFI entry points
+├── assets/                # OBJ/MTL loader, optional SQLite (dbloader), multi-format importers, exporters
+├── backend/
+│   ├── vulkan/            # Vulkan 1.2 backend (pipelines, post, probes, shadows, swapchain, resources, textures)
+│   └── metal/             # Native macOS Metal backend (pipelines, runtime MSL shaders)
+├── ffi/                   # Generation-checked handle table and C ABI exports (platform, renderer)
+├── platform/              # Camera, display/windowing, input, optional gamepad support
+├── renderer/              # Renderer API, Forward+ culling, IBL, post compositor, ray tracing, types, WASM stub
+└── scene/                 # Common scene/skinning types, SceneGraph, Heightfield terrain, mesh LOD, Q3D2/Q3D3 cache
+```
+
+### Build-Time Code & Shader Generation (`build.rs`)
+
+- **SPIR-V Shaders:** [`build.rs`](build.rs) automatically discovers every `shaders/*.{vert,frag,comp}` source and compiles it targeting Vulkan 1.2 (`--target-env=vulkan1.2`) into `$OUT_DIR/shaders/*.spv`, using `glslc` (from `VULKAN_SDK` or `PATH`) with `glslangValidator` (`-V --target-env vulkan1.2`) as fallback. Pre-compiled `.spv` files do not need to be committed; the Vulkan backend embeds them via `include_bytes!(concat!(env!("OUT_DIR"), "/shaders/<name>.spv"))`.
+- **C ABI Header:** [`build.rs`](build.rs) invokes `genbind v0.2.2` against `src/lib.rs` to write `$OUT_DIR/quick3d.h` (including `KeyCode`). After changing C exports, copy the generated header to [`quick3d.h`](quick3d.h).
+
+*Recent milestone note:* [Sprint S10](docs/sprints/sprint-s10.md) completed all 11/11 items covering CPU heightfield terrain/deformation, SQLite/format/exporter hardening, gamepad/camera/input ABI tests, WASM browser smoke tests, and cross-language FFI checks.
 
 ---
 
@@ -76,7 +102,7 @@ Ray tracing adds hardware ray-query lighting with contact shadows along geometri
 * **Rust toolchain** (Edition 2021 — tested on modern `cargo` / `rustc`)
 * **macOS (Apple Metal):** macOS system Metal framework (no MoltenVK or Vulkan SDK required; MSL shaders compile at runtime via [`src/backend/metal/shaders.rs`](src/backend/metal/shaders.rs))
 * **Linux / Windows / Android (Vulkan 1.2):** Vulkan 1.2 capable GPU or software ICD for running examples
-* **Vulkan SDK (`glslc`)** *(optional — only needed if modifying `.vert`/`.frag` GLSL sources under `shaders/`; pre-compiled `.spv` modules are included)*
+* **GLSL-to-SPIR-V compiler (`glslc` or `glslangValidator`)** *(required at build time by [`build.rs`](build.rs) — installs with the Vulkan SDK, `shaderc`, or `glslang-tools`; ensure it is on `PATH` or set `VULKAN_SDK`)*
 * **SQLite3 library** *(optional — only required when enabling `--features sqlite` for `rusqlite`)*
 
 ### Building and Running Tests
@@ -179,16 +205,7 @@ if renderer.is_ray_tracing_supported() {
 
 C ABI: `renderer_set_ray_tracing_enabled` / `renderer_is_ray_tracing_enabled` / `renderer_is_ray_tracing_supported`. `RenderStats::ray_tracing_active` is `true` when the last frame used the ray-query lit path. See [Hardware Ray Tracing & Reflections — On vs Off](#hardware-ray-tracing--reflections--on-vs-off) for a side-by-side comparison.
 
-If modifying Vulkan GLSL shaders under `shaders/`, recompile SPIR-V modules with `glslc`:
-
-```bash
-glslc shaders/vulkan.vert -o shaders/vulkan.vert.spv
-glslc shaders/vulkan.frag -o shaders/vulkan.frag.spv
-glslc shaders/vulkan_shadow_depth.vert -o shaders/vulkan_shadow_depth.vert.spv
-glslc shaders/skybox.vert -o shaders/skybox.vert.spv
-glslc shaders/skybox.frag -o shaders/skybox.frag.spv
-glslc --target-env=vulkan1.2 shaders/vulkan_rt.frag -o shaders/vulkan_rt.frag.spv
-```
+If modifying Vulkan GLSL shaders (`*.vert`, `*.frag`, `*.comp`) under `shaders/`, just re-run `cargo check` or `cargo build` — [`build.rs`](build.rs) tracks `shaders/` via `cargo:rerun-if-changed` and automatically recompiles every shader into `$OUT_DIR/shaders/*.spv` (using `glslc` from `VULKAN_SDK`/`PATH`, or `glslangValidator` as fallback). No committed `.spv` files are required.
 
 ---
 

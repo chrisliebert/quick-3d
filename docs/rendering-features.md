@@ -1,11 +1,19 @@
 # Runtime Rendering Features
 
-Runtime toggles and resources added in Sprint S12, motivated and benchmarked
-against other engines in the [feature deep dive](research/alt-framework-feature-deep-dive.md).
-Every name below is taken from the current implementation:
+Runtime toggles and resources added in Sprint S12 and exposed through the C ABI in
+Sprint S13 (`B-115`), motivated and benchmarked against other engines in the
+[feature deep dive](research/alt-framework-feature-deep-dive.md). For the full
+111-export C ABI audit and per-language wrapper parity matrix, see
+[`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md). Every name below is taken
+from the current implementation:
 [`src/renderer/mod.rs`](../src/renderer/mod.rs), [`src/backend/vulkan/`](../src/backend/vulkan/), [`src/renderer/forward_plus.rs`](../src/renderer/forward_plus.rs),
-[`src/scene/lod.rs`](../src/scene/lod.rs), [`src/scene/mod.rs`](../src/scene/mod.rs),
+[`src/scene/lod.rs`](../src/scene/lod.rs), [`src/scene/common.rs`](../src/scene/common.rs), [`src/scene/mod.rs`](../src/scene/mod.rs),
 [`quick3d.h`](../quick3d.h), and [`ffi/Python/quick3dwrapper.py`](../ffi/Python/quick3dwrapper.py).
+
+Vulkan GLSL sources (`shaders/*.{vert,frag,comp}`) are compiled automatically at
+build time by [`build.rs`](../build.rs) into `$OUT_DIR/shaders/*.spv` via `glslc`
+or `glslangValidator` (`--target-env=vulkan1.2`), with no committed `.spv` files
+required.
 
 Rust examples assume `use glam::Vec3;` and an existing `renderer: Renderer`,
 `shader: Shader`, `camera: Camera`. C ABI examples use the handle-based
@@ -326,6 +334,155 @@ off = q3d.renderer_is_forward_plus_enabled(renderer)
 
 **RenderStats:** `forward_plus` (`true` when tile culling was active in the
 last frame — Vulkan path with local lights).
+
+---
+
+## Weighted Blended OIT (`B-115` C ABI)
+
+Toggles the backend weighted blended order-independent transparency flag
+(`shaders/vulkan_oit.frag` on Vulkan). This flag is separate from enabling or
+reordering the `"oit"` pass inside `post_chain`.
+
+Defaults: disabled (`false`).
+
+**Rust**
+
+```rust
+renderer.set_oit_enabled(true);
+assert!(renderer.is_oit_enabled());
+```
+
+**C ABI**
+
+```c
+renderer_set_oit_enabled(renderer, true);
+bool on = renderer_is_oit_enabled(renderer);
+```
+
+**Python**
+
+```python
+q3d.renderer_set_oit_enabled(renderer, True)
+on = q3d.renderer_is_oit_enabled(renderer)
+```
+
+---
+
+## Local-Light Shadows (`B-115` C ABI)
+
+Toggles shadow mapping for registered point and spot lights independently of
+directional cascaded shadows.
+
+Defaults: enabled (`true`).
+
+**Rust**
+
+```rust
+renderer.set_local_light_shadows_enabled(false);
+assert!(!renderer.is_local_light_shadows_enabled());
+```
+
+**C ABI**
+
+```c
+renderer_set_local_light_shadows_enabled(renderer, false);
+bool off = renderer_is_local_light_shadows_enabled(renderer);
+```
+
+**Python**
+
+```python
+q3d.renderer_set_local_light_shadows_enabled(renderer, False)
+off = q3d.renderer_is_local_light_shadows_enabled(renderer)
+```
+
+**RenderStats:** `local_shadow_lights` (number of local lights that rendered
+shadow faces in the last frame).
+
+---
+
+## Shader Permutation Cache Stats (`B-115` C ABI)
+
+Queries `(entries, hits, misses)` from the backend shader permutation cache.
+In C ABI, the `out_*` parameters are `unsigned long long*` and the function
+returns `true` when `renderer` is a live handle. In Python, it returns
+`(entries, hits, misses)` or `None` for an invalid handle.
+
+**Rust**
+
+```rust
+let (entries, hits, misses) = renderer.shader_permutation_cache_stats();
+```
+
+**C ABI**
+
+```c
+unsigned long long entries = 0, hits = 0, misses = 0;
+bool ok = renderer_shader_permutation_cache_stats(renderer, &entries, &hits, &misses);
+```
+
+**Python**
+
+```python
+stats = q3d.renderer_shader_permutation_cache_stats(renderer)  # (entries, hits, misses) or None
+```
+
+---
+
+## GPU Skeletal Skinning (`B-115` C ABI)
+
+Configures 4-bone linear-blend skinning (`SKIN_INFLUENCES_PER_VERTEX = 4`,
+`MAX_SKIN_JOINTS = 128` in [`src/scene/common.rs`](../src/scene/common.rs)).
+To keep [`quick3d.h`](../quick3d.h) free of packed C structs (preserving
+LuaJIT `ffi.cdef()` compatibility), the C ABI accepts parallel
+`joints_u16` (`vertex_count * 4` indices) and `weights_f32`
+(`vertex_count * 4` weights) arrays, plus column-major `Mat4` joint palettes
+(`joint_count * 16` floats).
+
+**Rust**
+
+```rust
+renderer.set_mesh_skin_influences(mesh_id, &influences)?;
+renderer.set_mesh_skin_index(mesh_id, 0)?;
+renderer.set_skin_palette(0, &joint_matrices)?;
+renderer.clear_mesh_skin_influences(mesh_id)?;
+renderer.clear_skin_palette(0)?;
+```
+
+**C ABI**
+
+```c
+renderer_set_mesh_skin_influences(renderer, mesh_index, mesh_gen, joints_u16, weights_f32, vertex_count);
+renderer_set_mesh_skin_index(renderer, mesh_index, mesh_gen, 0);
+renderer_set_skin_palette(renderer, 0, matrices_col_major, joint_count);
+renderer_clear_mesh_skin_influences(renderer, mesh_index, mesh_gen);
+renderer_clear_skin_palette(renderer, 0);
+```
+
+**Python**
+
+```python
+q3d.renderer_set_mesh_skin_influences(renderer, (mesh_index, mesh_gen), joints_u16, weights_f32)
+q3d.renderer_set_mesh_skin_index(renderer, (mesh_index, mesh_gen), 0)
+q3d.renderer_set_skin_palette(renderer, 0, matrices_col_major)
+q3d.renderer_clear_mesh_skin_influences(renderer, mesh_index, mesh_gen)
+q3d.renderer_clear_skin_palette(renderer, 0)
+```
+
+---
+
+## Summary of `B-115` C ABI Exports
+
+All 10 exports added in Sprint S13 (`B-115`) are declared in
+[`quick3d.h`](../quick3d.h) and audited in
+[`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md):
+
+| Feature | C ABI Export (`quick3d.h`) |
+| --- | --- |
+| Weighted blended OIT | `renderer_set_oit_enabled`, `renderer_is_oit_enabled` |
+| Local-light shadows | `renderer_set_local_light_shadows_enabled`, `renderer_is_local_light_shadows_enabled` |
+| Shader permutation cache stats | `renderer_shader_permutation_cache_stats` |
+| GPU skeletal skinning | `renderer_set_mesh_skin_influences`, `renderer_clear_mesh_skin_influences`, `renderer_set_mesh_skin_index`, `renderer_set_skin_palette`, `renderer_clear_skin_palette` |
 
 ---
 

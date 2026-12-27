@@ -83,7 +83,7 @@ layout(set = 1, binding = 3) uniform samplerCube reflectionProbe;
 // Forward+ per-tile light lists ([count, idx0, ...] per 16x16 tile), filled by
 // the compute pass in vulkan_light_cull.comp. Unbound (length 0) when
 // Forward+ culling is disabled.
-layout(std430, set = 1, binding = 4) readonly buffer TileLightLists {
+layout(std430, set = 2, binding = 1) readonly buffer TileLightLists {
     uint lists[];
 } tileLists;
 
@@ -268,7 +268,7 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
 
     // Forward+ tile light list: iterate only indices whose light range sphere
     // intersects this 16x16 tile's frustum.
-    if (tileLists.lists.length() > 0u) {
+    if (tileLists.lists.length() > 0u && tileLists.lists[0] != 0xFFFFFFFFu) {
         uint tileX = uint(gl_FragCoord.x) / 16u;
         uint tileY = uint(gl_FragCoord.y) / 16u;
         uint gridX = (uint(ubo.viewport.x) + 15u) / 16u;
@@ -604,7 +604,9 @@ void main() {
     }
 
     vec3 color = diffuseIBL + specIBL + Lo;
-    // Lighting above is linear HDR; compress to display range when tonemapping is on.
+    // Lighting above is linear HDR. On HDR targets `lightParams.z` is 0 and ACES
+    // runs at the end of `post_composite.comp` after SSAO/OIT/bloom; on the
+    // direct-to-swapchain fallback `lightParams.z` is 1 so tonemapping runs here.
     if (ubo.lightParams.z > 0.5) {
         color = acesTonemap(color);
     }

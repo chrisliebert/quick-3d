@@ -433,8 +433,8 @@ mod tests {
             selected: Vec::new(),
         });
         assert_eq!(backend.kind().as_str(), "metal");
-        assert_eq!(backend.resize(0, 600).unwrap(), false);
-        assert_eq!(backend.resize(1280, 720).unwrap(), true);
+        assert!(!backend.resize(0, 600).unwrap());
+        assert!(backend.resize(1280, 720).unwrap());
         assert_eq!(backend.extent(), (1280, 720));
         backend.set_skybox_enabled(false);
         assert!(!backend.is_skybox_enabled());

@@ -5,8 +5,8 @@
 | Goal | Heightfield terrain with sampling and CPU deformation |
 | Dates | unscheduled |
 | Capacity | 1 concurrent lanes |
-| Status | planned |
-| Updated | 2026-12-25T05:02Z |
+| Status | completed |
+| Updated | 2026-12-27T23:34Z |
 
 ## Progress
 
@@ -40,4 +40,4 @@
 
 ## Notes
 
-CPU height samples are authoritative; support generated grid mesh, terrain height/normal/ray queries, and brush edits. Defer physics and optimized GPU partial uploads; image-file import can follow separately.
+All 11/11 Sprint S10 rows completed and verified (flipped from planned during S14 review hygiene).

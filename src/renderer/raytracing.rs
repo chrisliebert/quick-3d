@@ -594,8 +594,18 @@ impl VulkanRayTracing {
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?);
 
-        let pos_addr = unsafe { buffer_address(device, self.positions.as_ref().unwrap().buffer) };
-        let idx_addr = unsafe { buffer_address(device, self.indices.as_ref().unwrap().buffer) };
+        let pos_buf = self
+            .positions
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT positions buffer missing".to_string()))?
+            .buffer;
+        let idx_buf = self
+            .indices
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT indices buffer missing".to_string()))?
+            .buffer;
+        let pos_addr = unsafe { buffer_address(device, pos_buf) };
+        let idx_addr = unsafe { buffer_address(device, idx_buf) };
 
         let mut max_scratch = 0u64;
         let mut blas_sizes = Vec::with_capacity(packed.blas.len());
@@ -694,7 +704,12 @@ impl VulkanRayTracing {
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?);
-        let inst_addr = unsafe { buffer_address(device, self.instances.as_ref().unwrap().buffer) };
+        let inst_buf = self
+            .instances
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT instances buffer missing".to_string()))?
+            .buffer;
+        let inst_addr = unsafe { buffer_address(device, inst_buf) };
 
         let instances_data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
             .array_of_pointers(false)
@@ -731,8 +746,13 @@ impl VulkanRayTracing {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?);
+        let scratch_buf = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT scratch buffer missing".to_string()))?
+            .buffer;
         let scratch_addr = align_up(
-            unsafe { buffer_address(device, self.scratch.as_ref().unwrap().buffer) },
+            unsafe { buffer_address(device, scratch_buf) },
             self.scratch_align as u64,
         );
 
@@ -851,11 +871,26 @@ impl VulkanRayTracing {
             .tlas
             .as_ref()
             .ok_or_else(|| RendererError::VulkanError("TLAS missing".to_string()))?;
-        let positions = self.positions.as_ref().unwrap();
-        let indices = self.indices.as_ref().unwrap();
-        let meshes = self.meshes.as_ref().unwrap();
-        let diffuse = self.diffuse.as_ref().unwrap();
-        let transforms = self.transforms.as_ref().unwrap();
+        let positions = self
+            .positions
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT positions buffer missing".to_string()))?;
+        let indices = self
+            .indices
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT indices buffer missing".to_string()))?;
+        let meshes = self
+            .meshes
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT meshes buffer missing".to_string()))?;
+        let diffuse = self
+            .diffuse
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT diffuse buffer missing".to_string()))?;
+        let transforms = self
+            .transforms
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("RT transforms buffer missing".to_string()))?;
         let tlas_handles = [tlas.handle];
         let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(&tlas_handles);

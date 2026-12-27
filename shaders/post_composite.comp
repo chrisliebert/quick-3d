@@ -17,9 +17,19 @@ layout(set = 0, binding = 5) uniform sampler2D oitRevealTex;
 layout(push_constant) uniform PostCompositeParams {
     // x = bloomIntensity, y = activeBloomMips, z = bloomActive, w = ssaoActive
     vec4 params;
-    // x = oitActive, yzw = reserved
+    // x = oitActive, y = tonemapActive, zw = reserved
     vec4 oitParams;
 } pc;
+
+// Narkowicz ACES filmic approximation (linear input, linear output in [0, 1]).
+vec3 acesTonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
 
 void main() {
     ivec2 dstSize = imageSize(outTex);
@@ -69,5 +79,10 @@ void main() {
         color += (bloom / float(mipCount)) * max(pc.params.x, 0.0);
     }
 
-    imageStore(outTex, gid, vec4(color, src.a));
+    // Tonemap strictly last so SSAO, OIT, and bloom all composite in linear HDR space.
+    if (pc.oitParams.y > 0.5) {
+        color = acesTonemap(color);
+    }
+
+    imageStore(outTex, gid, vec4(max(color, vec3(0.0)), src.a));
 }

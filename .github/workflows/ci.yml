@@ -121,6 +121,49 @@ jobs:
       - name: Run SQLite feature tests
         run: cargo test --features sqlite
 
+  all-formats-and-checks:
+    name: All formats, benches, clippy & docs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            glslang-tools
+
+      - name: Setup Rust toolchain (stable, Edition 2021, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests with all optional formats
+        run: cargo test --features all-formats
+
+      - name: Check benchmarks
+        run: cargo check --benches
+
+      - name: Run clippy
+        run: cargo clippy --lib --examples --tests --benches
+
+      - name: Build documentation
+        run: cargo doc --no-deps
+
   asset-format-e2e:
     name: Downloaded asset format end-to-end tests
     runs-on: ubuntu-latest

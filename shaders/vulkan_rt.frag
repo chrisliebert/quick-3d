@@ -10,7 +10,29 @@ layout(location = 4) in vec4 fragTangent;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D diffuseTex;
-layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+layout(set = 0, binding = 1) uniform sampler2DArray shadowMap;
+
+struct LightUniforms {
+    // xyz = world position, w = range (<= 0 disables the slot)
+    vec4 position;
+    // rgb = color, w = intensity
+    vec4 color;
+    // xyz = spot direction, w = type (0 = point, 1 = spot)
+    vec4 direction;
+    // x = cos(inner cone), y = cos(outer cone)
+    vec4 spot;
+};
+
+struct LocalShadowUniforms {
+    // xyz = light position, w = far plane (light range)
+    vec4 positionFar;
+    // x = base cube-array layer, y = face count (6 point / 1 spot), z = near plane, w = shadows enabled
+    vec4 params;
+    // spot light-space matrix (spot only)
+    mat4 spotMatrix;
+    // cube-face view-projection matrices (GL face convention, point lights only)
+    mat4 faceMatrices[6];
+};
 
 layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 projection;
@@ -21,14 +43,23 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     vec4 reflectionParams;
     vec4 viewport;
     mat4 invViewProj;
-    // x = local lights enabled, y = active light count, z = tonemap,
+    // x = local lights enabled, y = active light count, z = tonemap (fallback only),
     // w = prefiltered skybox IBL mip count (B-090)
     vec4 lightParams;
+    LightUniforms lights[16];
+    mat4 cascadeLightSpace[3];
+    // xyz = cascade split end distances from the camera, w = cascade count
+    vec4 cascadeSplits;
+    // xyz = probe position, w = probe radius (0 disables probe blending)
+    vec4 probePosition;
+    LocalShadowUniforms localShadows[16];
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
 layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
 layout(set = 0, binding = 5) uniform sampler2D metallicTex;
+layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
+layout(set = 0, binding = 8) uniform sampler2D heightTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 pbrParams;
@@ -40,6 +71,7 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
 layout(set = 1, binding = 1) uniform sampler2D sceneHistoryColor;
 layout(set = 1, binding = 2) uniform sampler2D sceneHistoryDepth;
+layout(set = 1, binding = 3) uniform samplerCube reflectionProbe;
 
 layout(set = 2, binding = 0) uniform accelerationStructureEXT topLevelAS;
 layout(set = 2, binding = 1, std430) readonly buffer RtPositions {
@@ -208,8 +240,117 @@ vec3 traceReflection(vec3 origin, vec3 direction, vec3 lightDir, vec3 fallback) 
     return shadeRayHit(instanceId, primitiveId, origin, direction, tHit, lightDir);
 }
 
+// Narkowicz ACES filmic approximation (linear input, linear output in [0, 1]).
+vec3 acesTonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
+                            float metallic, vec3 worldPos, vec3 F0) {
+    float range = ubo.lights[i].position.w;
+    if (range <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 toLight = ubo.lights[i].position.xyz - worldPos;
+    float dist = max(length(toLight), 1e-4);
+    vec3 L = toLight / dist;
+    float cutoff = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+    float attenuation = cutoff * cutoff / max(dist * dist, 1e-4);
+
+    float spotAtten = 1.0;
+    if (ubo.lights[i].direction.w > 0.5) {
+        float cosAngle = dot(-L, ubo.lights[i].direction.xyz);
+        spotAtten = smoothstep(ubo.lights[i].spot.y, ubo.lights[i].spot.x, cosAngle);
+    }
+
+    vec3 H = normalize(V + L);
+    float NdotL = max(dot(N, L), 0.0);
+    float NDF = distributionGGX(N, H, roughness);
+    float G = geometrySmith(N, V, L, roughness);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
+    float shadow = 0.0;
+    if (ubo.localShadows[i].params.w > 0.5) {
+        shadow = traceOcclusion(worldPos + N * 0.01, L, dist) ? 1.0 : 0.0;
+    }
+    return (1.0 - shadow) * (kD * albedo / PI + specular) * ubo.lights[i].color.rgb
+         * ubo.lights[i].color.w * attenuation * spotAtten * NdotL;
+}
+
+vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, vec3 worldPos) {
+    vec3 acc = vec3(0.0);
+    if (ubo.lightParams.x < 0.5) {
+        return acc;
+    }
+    int count = clamp(int(ubo.lightParams.y), 0, 16);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    for (int i = 0; i < count; ++i) {
+        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+    }
+    return acc;
+}
+
+vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
+    float vz = abs(viewDirTS.z);
+    if (heightScale <= 0.0 || vz < 1e-4) {
+        return texCoords;
+    }
+    const float minLayers = 8.0;
+    const float maxLayers = 32.0;
+    float numLayers = mix(maxLayers, minLayers, clamp(vz, 0.0, 1.0));
+    float layerDepth = 1.0 / numLayers;
+    float currentLayerDepth = 0.0;
+    vec2 p = viewDirTS.xy / max(vz, 0.1) * heightScale;
+    vec2 deltaTexCoords = p / numLayers;
+
+    vec2 currentTexCoords = texCoords;
+    float currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
+    for (int i = 0; i < 32; ++i) {
+        if (currentLayerDepth >= currentDepthMapValue || float(i) >= numLayers) {
+            break;
+        }
+        currentTexCoords -= deltaTexCoords;
+        currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
+        currentLayerDepth += layerDepth;
+    }
+
+    vec2 prevTexCoords = currentTexCoords + deltaTexCoords;
+    float afterDepth = currentDepthMapValue - currentLayerDepth;
+    float beforeDepth =
+        (1.0 - textureLod(heightTex, prevTexCoords, 0.0).r) - (currentLayerDepth - layerDepth);
+    float denom = afterDepth - beforeDepth;
+    float weight = (abs(denom) > 1e-6) ? clamp(afterDepth / denom, 0.0, 1.0) : 0.0;
+    return mix(currentTexCoords, prevTexCoords, weight);
+}
+
 void main() {
+    float nLenSq = dot(fragNormal, fragNormal);
+    vec3 geomN = (nLenSq > 1e-12) ? (fragNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+    vec3 V = normalize(ubo.cameraPos.xyz - fragWorldPos);
+
+    vec3 T = vec3(1.0, 0.0, 0.0);
+    vec3 B = vec3(0.0, 1.0, 0.0);
+    bool hasTangent = false;
+    float tLenSq = dot(fragTangent.xyz, fragTangent.xyz);
+    if (tLenSq > 1e-8) {
+        T = fragTangent.xyz * inversesqrt(tLenSq);
+        T = normalize(T - geomN * dot(geomN, T));
+        B = cross(geomN, T) * (fragTangent.w < 0.0 ? -1.0 : 1.0);
+        hasTangent = true;
+    }
+
     vec2 uv = fragTexCoord * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
+    if (hasTangent && matUbo.parallaxParams.x > 0.5 && matUbo.parallaxParams.z > 0.5) {
+        vec3 viewDirTS = vec3(dot(V, T), dot(V, B), dot(V, geomN));
+        uv = parallaxOcclusionMap(uv, viewDirTS, matUbo.parallaxParams.y);
+    }
+
     vec3 matColor = pcs.materialDiffuse.rgb;
     float hasCustomTexture = max(pcs.materialDiffuse.a, matUbo.mapFlags.x);
     vec4 texColor = (hasCustomTexture > 0.5)
@@ -227,18 +368,10 @@ void main() {
         discard;
     }
 
-    float nLenSq = dot(fragNormal, fragNormal);
-    vec3 N = (nLenSq > 1e-12) ? (fragNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
-
-    if (matUbo.mapFlags.y > 0.5) {
-        float tLenSq = dot(fragTangent.xyz, fragTangent.xyz);
-        if (tLenSq > 1e-8) {
-            vec3 T = fragTangent.xyz * inversesqrt(tLenSq);
-            T = normalize(T - N * dot(N, T));
-            vec3 B = cross(N, T) * (fragTangent.w < 0.0 ? -1.0 : 1.0);
-            vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
-            N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
-        }
+    vec3 N = geomN;
+    if (hasTangent && matUbo.mapFlags.y > 0.5) {
+        vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
+        N = normalize(T * mapN.x + B * mapN.y + geomN * mapN.z);
     }
 
     float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
@@ -255,7 +388,6 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 V = normalize(ubo.cameraPos.xyz - fragWorldPos);
     vec3 H = normalize(V + L);
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
@@ -274,6 +406,7 @@ void main() {
 
     vec3 sunRadiance = vec3(2.45, 2.38, 2.25);
     vec3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
+    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
     float up = N.y * 0.5 + 0.5;
     vec3 skyColor = vec3(0.45, 0.62, 0.85);
@@ -289,10 +422,21 @@ void main() {
     if (ubo.reflectionParams.x > 0.5) {
         vec3 env = sampleEnvironmentLod(R, L, roughness * maxIblLod);
         vec3 reflected = traceReflection(fragWorldPos + N * 0.01, R, L, env);
+        // Baked probe radiance takes over as roughness rises.
+        if (ubo.probePosition.w > 0.0) {
+            float probeDist = length(fragWorldPos - ubo.probePosition.xyz);
+            float inside = 1.0 - smoothstep(ubo.probePosition.w * 0.6, ubo.probePosition.w, probeDist);
+            vec3 probeColor = textureLod(reflectionProbe, R, roughness * 4.0).rgb;
+            reflected = mix(reflected, probeColor, smoothstep(0.15, 0.75, roughness) * inside);
+        }
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
 
     vec3 color = diffuseIBL + specIBL + Lo;
-    outColor = vec4(color, outAlpha);
+    // On HDR targets `lightParams.z` is 0 and ACES runs at the end of `post_composite.comp`.
+    if (ubo.lightParams.z > 0.5) {
+        color = acesTonemap(color);
+    }
+    outColor = vec4(max(color, vec3(0.0)), outAlpha);
 }

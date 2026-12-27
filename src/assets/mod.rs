@@ -4,4 +4,6 @@
 pub mod dbloader;
 pub mod export;
 pub mod formats;
+#[cfg(feature = "format-gltf")]
+pub mod gltf;
 pub mod objloader;

@@ -721,7 +721,7 @@ impl MetalCommandPipeline {
         }
         let buf = self.frame_ubo_ring[ring_idx]
             .as_ref()
-            .expect("just created")
+            .ok_or_else(|| RendererError::VulkanError("frame UBO ring slot missing".to_string()))?
             .clone();
         // SAFETY: the buffer was allocated for at least `uniform_bytes.len()` bytes
         // and the ring slot is idle because in_flight_buffers is drained beyond 3.
@@ -756,7 +756,7 @@ impl MetalCommandPipeline {
         }
         let buf = self.draw_block_ring[ring_idx]
             .as_ref()
-            .expect("just allocated")
+            .ok_or_else(|| RendererError::VulkanError("draw block ring slot missing".to_string()))?
             .1
             .clone();
         let base_ptr = buf.contents().as_ptr().cast::<u8>();
@@ -833,7 +833,7 @@ impl MetalCommandPipeline {
         }
         let buf = self.light_list_ring[ring_idx]
             .as_ref()
-            .expect("just allocated")
+            .ok_or_else(|| RendererError::VulkanError("light list ring slot missing".to_string()))?
             .1
             .clone();
         let base_ptr = buf.contents().as_ptr().cast::<u8>();
@@ -864,7 +864,9 @@ impl MetalCommandPipeline {
         }
         let buf = self.material_block_ring[ring_idx]
             .as_ref()
-            .expect("just allocated")
+            .ok_or_else(|| {
+                RendererError::VulkanError("material block ring slot missing".to_string())
+            })?
             .1
             .clone();
         let base_ptr = buf.contents().as_ptr().cast::<u8>();
@@ -941,8 +943,14 @@ impl MetalCommandPipeline {
             self.shadow_depth_stencil = Some(ds);
         }
         Ok((
-            self.shadow_pipeline_state.as_ref().unwrap().clone(),
-            self.shadow_depth_stencil.as_ref().unwrap().clone(),
+            self.shadow_pipeline_state
+                .as_ref()
+                .ok_or_else(|| RendererError::VulkanError("shadow pipeline state missing".to_string()))?
+                .clone(),
+            self.shadow_depth_stencil
+                .as_ref()
+                .ok_or_else(|| RendererError::VulkanError("shadow depth stencil missing".to_string()))?
+                .clone(),
         ))
     }
 
@@ -1184,7 +1192,9 @@ impl MetalCommandPipeline {
         }
         let vbuf = self.overlay_vertex_ring[ring_idx]
             .as_ref()
-            .expect("just allocated")
+            .ok_or_else(|| {
+                RendererError::VulkanError("overlay vertex ring slot missing".to_string())
+            })?
             .1
             .clone();
         let base_ptr = vbuf.contents().as_ptr().cast::<u8>();
@@ -1213,7 +1223,9 @@ impl MetalCommandPipeline {
         }
         let ubuf = self.overlay_ubo_ring[ring_idx]
             .as_ref()
-            .expect("just allocated")
+            .ok_or_else(|| {
+                RendererError::VulkanError("overlay UBO ring slot missing".to_string())
+            })?
             .clone();
         unsafe {
             let bytes = bytemuck::bytes_of(&self.overlay_view_proj);
@@ -1227,18 +1239,34 @@ impl MetalCommandPipeline {
         Ok((
             self.overlay_depth_line_psos
                 .get(&sample_count)
-                .unwrap()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("overlay depth line PSO missing".to_string())
+                })?
                 .clone(),
             self.overlay_xray_line_psos
                 .get(&sample_count)
-                .unwrap()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("overlay xray line PSO missing".to_string())
+                })?
                 .clone(),
             self.overlay_xray_tri_psos
                 .get(&sample_count)
-                .unwrap()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("overlay xray tri PSO missing".to_string())
+                })?
                 .clone(),
-            self.overlay_depth_stencil.as_ref().unwrap().clone(),
-            self.overlay_xray_stencil.as_ref().unwrap().clone(),
+            self.overlay_depth_stencil
+                .as_ref()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("overlay depth stencil missing".to_string())
+                })?
+                .clone(),
+            self.overlay_xray_stencil
+                .as_ref()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("overlay xray stencil missing".to_string())
+                })?
+                .clone(),
             vbuf,
             ubuf,
             depth_count,
@@ -1391,7 +1419,7 @@ impl MetalCommandPipeline {
         let pbuf = self
             .skybox_params_buffer
             .as_ref()
-            .expect("just created")
+            .ok_or_else(|| RendererError::VulkanError("skybox params buffer missing".to_string()))?
             .clone();
         let params: [f32; 4] = [
             if self.skybox_has_cubemap { 1.0 } else { 0.0 },
@@ -1409,11 +1437,26 @@ impl MetalCommandPipeline {
         Ok((
             self.skybox_pipeline_states
                 .get(&sample_count)
-                .unwrap()
+                .ok_or_else(|| RendererError::VulkanError("skybox PSO missing".to_string()))?
                 .clone(),
-            self.skybox_depth_stencil.as_ref().unwrap().clone(),
-            self.skybox_vertex_buffer.as_ref().unwrap().clone(),
-            self.skybox_index_buffer.as_ref().unwrap().clone(),
+            self.skybox_depth_stencil
+                .as_ref()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("skybox depth stencil missing".to_string())
+                })?
+                .clone(),
+            self.skybox_vertex_buffer
+                .as_ref()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("skybox vertex buffer missing".to_string())
+                })?
+                .clone(),
+            self.skybox_index_buffer
+                .as_ref()
+                .ok_or_else(|| {
+                    RendererError::VulkanError("skybox index buffer missing".to_string())
+                })?
+                .clone(),
             pbuf,
         ))
     }
@@ -2068,7 +2111,9 @@ impl MetalCommandPipeline {
                 })?;
             self.depth_stencil = Some(state);
         }
-        Ok(self.depth_stencil.as_ref().expect("just set"))
+        self.depth_stencil
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("depth stencil state missing".to_string()))
     }
 
     /// Build a color (+optional depth) MSAA render pass descriptor for a frame

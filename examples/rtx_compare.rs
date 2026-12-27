@@ -15,13 +15,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::FlyCameraController;
 use glam::Vec3;
 use quick3d::camera::Camera;
 use quick3d::display::Display;
 use quick3d::renderer::Renderer;
 use quick3d::scene::Scene;
 use quick3d::shader::Shader;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 fn load_scene(filename: String) -> Scene {
@@ -43,6 +46,7 @@ enum Cmd {
     Rt(bool),
     Refl(bool),
     LocalShadows(bool),
+    Oit(bool),
     Shot(String),
     Quit,
 }
@@ -50,8 +54,8 @@ enum Cmd {
 fn stdin_reader(tx: Sender<Cmd>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        let mut lines = BufReader::new(stdin).lines();
-        while let Some(line) = lines.next() {
+        let lines = BufReader::new(stdin).lines();
+        for line in lines {
             match line {
                 Ok(line) => {
             let line = line.trim().to_ascii_lowercase();
@@ -62,6 +66,8 @@ fn stdin_reader(tx: Sender<Cmd>) -> std::thread::JoinHandle<()> {
                 "refl off" | "refl false" | "noref" => Some(Cmd::Refl(false)),
                 "lshadows" | "lshadows on" | "lshadows true" => Some(Cmd::LocalShadows(true)),
                 "lshadows off" | "lshadows false" | "nolshadows" => Some(Cmd::LocalShadows(false)),
+                "oit" | "oit on" | "oit true" => Some(Cmd::Oit(true)),
+                "oit off" | "oit false" | "nooit" => Some(Cmd::Oit(false)),
                 "quit" | "exit" => Some(Cmd::Quit),
                 _ if line.starts_with("shot ") => {
                     Some(Cmd::Shot(line["shot ".len()..].trim().to_string()))
@@ -142,22 +148,7 @@ fn main() {
     );
     std::io::stdout().flush().ok();
 
-    let mut key_forward = false;
-    let mut key_backward = false;
-    let mut key_left = false;
-    let mut key_right = false;
-    let mut key_sprint = false;
-
-    let mut left_button_pressed = false;
-    let mut has_last_mouse = false;
-    let mut mouse_last_x: f64 = 0.0;
-    let mut mouse_last_y: f64 = 0.0;
-    let mut pending_aim_x: f64 = 0.0;
-    let mut pending_aim_y: f64 = 0.0;
-    let mouse_sensitivity: f64 = 0.35;
-
-    let mut vel_forward = 0.0f32;
-    let mut vel_right = 0.0f32;
+    let mut fly_cam = FlyCameraController::new(base_speed);
     let mut last_frame = Instant::now();
     let mut hud_frames: u32 = 0;
     let mut last_hud_update = Instant::now();
@@ -174,102 +165,21 @@ fn main() {
         // Pump the winit event loop so the OS can deliver input and paint/focus
         // messages (PrintWindow captures block until the window processes WM_PRINT).
         for event in display.poll_events() {
+            fly_cam.handle_event(&event, &mut camera);
             match event {
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => break 'running,
-                WindowEvent::Focused(false) => {
-                    key_forward = false;
-                    key_backward = false;
-                    key_left = false;
-                    key_right = false;
-                    key_sprint = false;
-                    left_button_pressed = false;
-                    has_last_mouse = false;
-                    pending_aim_x = 0.0;
-                    pending_aim_y = 0.0;
-                }
-                WindowEvent::Resized(new_size) => {
-                    if new_size.width > 0 && new_size.height > 0 {
-                        camera = camera.set_aspect(new_size.width as f32, new_size.height as f32);
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state == ElementState::Pressed =>
+                {
+                    if let PhysicalKey::Code(KeyCode::Escape) = event.physical_key {
+                        break 'running;
                     }
-                }
-                WindowEvent::KeyboardInput { event, .. } => {
-                    let pressed = event.state == ElementState::Pressed;
-                    if let PhysicalKey::Code(code) = event.physical_key {
-                        match code {
-                            KeyCode::Escape if pressed => break 'running,
-                            KeyCode::KeyW | KeyCode::ArrowUp => key_forward = pressed,
-                            KeyCode::KeyS | KeyCode::ArrowDown => key_backward = pressed,
-                            KeyCode::KeyA | KeyCode::ArrowLeft => key_left = pressed,
-                            KeyCode::KeyD | KeyCode::ArrowRight => key_right = pressed,
-                            KeyCode::ShiftLeft | KeyCode::ShiftRight => key_sprint = pressed,
-                            _ => {}
-                        }
-                    }
-                }
-                WindowEvent::MouseInput {
-                    state,
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    left_button_pressed = state == ElementState::Pressed;
-                    has_last_mouse = false;
-                }
-                WindowEvent::CursorLeft { .. } if !left_button_pressed => {
-                    has_last_mouse = false;
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    if left_button_pressed && has_last_mouse {
-                        let dx = mouse_last_x - position.x;
-                        let dy = mouse_last_y - position.y;
-                        pending_aim_x += dx * mouse_sensitivity;
-                        pending_aim_y += dy * mouse_sensitivity;
-                    }
-                    mouse_last_x = position.x;
-                    mouse_last_y = position.y;
-                    has_last_mouse = true;
                 }
                 _ => {}
             }
         }
 
-        let aim_alpha = (1.0 - (-35.0_f64 * dt as f64).exp()).clamp(0.0, 1.0);
-        let step_x = pending_aim_x * aim_alpha;
-        let step_y = pending_aim_y * aim_alpha;
-        pending_aim_x -= step_x;
-        pending_aim_y -= step_y;
-        if step_x.abs() > 1e-6 || step_y.abs() > 1e-6 {
-            camera = camera.aim(step_x, step_y);
-        }
-
-        let mut axis_forward = (key_forward as i32 - key_backward as i32) as f32;
-        let mut axis_right = (key_right as i32 - key_left as i32) as f32;
-        let axis_len = (axis_forward * axis_forward + axis_right * axis_right).sqrt();
-        if axis_len > 1.0 {
-            axis_forward /= axis_len;
-            axis_right /= axis_len;
-        }
-        let speed = if key_sprint {
-            base_speed * 2.5
-        } else {
-            base_speed
-        };
-        let target_forward = axis_forward * speed;
-        let target_right = axis_right * speed;
-        let accel_alpha = (1.0 - (-22.0_f32 * dt).exp()).clamp(0.0, 1.0);
-        vel_forward += (target_forward - vel_forward) * accel_alpha;
-        vel_right += (target_right - vel_right) * accel_alpha;
-        if target_forward == 0.0 && vel_forward.abs() < 1e-4 {
-            vel_forward = 0.0;
-        }
-        if target_right == 0.0 && vel_right.abs() < 1e-4 {
-            vel_right = 0.0;
-        }
-        if vel_forward != 0.0 {
-            camera = camera.move_forward(vel_forward * dt);
-        }
-        if vel_right != 0.0 {
-            camera = camera.move_right(vel_right * dt);
-        }
+        fly_cam.step(dt, &mut camera);
 
         renderer.render(&display, &shader, &camera).expect("render failed");
 
@@ -320,6 +230,16 @@ fn main() {
                         "CMD lshadows={} local_shadow_lights={}",
                         on,
                         renderer.stats().local_shadow_lights
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::Oit(on) => {
+                    renderer.set_oit_enabled(on);
+                    println!(
+                        "CMD oit={} active={} stats={:?}",
+                        on,
+                        renderer.is_oit_enabled(),
+                        renderer.stats()
                     );
                     std::io::stdout().flush().ok();
                 }

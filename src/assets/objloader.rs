@@ -286,6 +286,13 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
         if let Some(existing_key) = loaded_textures.get(&norm_key) {
             return Some(existing_key.clone());
         }
+        const MAX_TEXTURE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+        if fs::metadata(&full_path)
+            .map(|m| m.len() > MAX_TEXTURE_FILE_BYTES)
+            .unwrap_or(true)
+        {
+            return None;
+        }
         let raw_bytes = fs::read(&full_path).ok()?;
         let final_bytes = sanitize_png_bytes(&raw_bytes).unwrap_or(raw_bytes);
         images.push(ImageBlob {

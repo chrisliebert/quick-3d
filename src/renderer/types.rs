@@ -174,6 +174,12 @@ pub const MAX_SHADOW_CASCADES: usize = 3;
 /// (`MAX_LIGHTS * 6`; only the rounded capacity is actually allocated).
 pub const MAX_LOCAL_SHADOW_LAYERS: usize = MAX_LIGHTS * 6;
 pub(crate) const MIN_DESCRIPTOR_TEXTURES: u32 = 1024;
+/// Ring depth for per-frame history (`reflection_history_color/depth`) and
+/// deferred GPU resource retirement. Command submissions are deliberately
+/// serialized at the frame boundary (waiting on `in_flight_fences` before
+/// recording) because the large GPU-only render targets (HDR color, 4x MSAA,
+/// D32 depth, cascade shadow map, local shadow cube atlas, bloom, SSAO, OIT,
+/// and scratch images) are shared across slots rather than doubled in VRAM.
 pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 #[inline]
@@ -519,7 +525,7 @@ pub(crate) fn compute_normal_matrix_cols(model: Mat4) -> [[f32; 4]; 3] {
     compute_normal_matrix_cols_pub(model)
 }
 
-/// Public alias of [`compute_normal_matrix_cols`] for the Metal backend, which
+/// Public alias of the internal `compute_normal_matrix_cols` helper for the Metal backend, which
 /// mirrors the Vulkan per-mesh normal-matrix computation.
 #[inline]
 pub fn compute_normal_matrix_cols_public(model: Mat4) -> [[f32; 4]; 3] {

@@ -66,7 +66,7 @@ layout(set = 1, binding = 1) uniform sampler2D sceneHistoryColor;
 layout(set = 1, binding = 2) uniform sampler2D sceneHistoryDepth;
 layout(set = 1, binding = 3) uniform samplerCube reflectionProbe;
 
-layout(std430, set = 1, binding = 4) readonly buffer TileLightLists {
+layout(std430, set = 2, binding = 1) readonly buffer TileLightLists {
     uint lists[];
 } tileLists;
 
@@ -140,7 +140,7 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
     }
     int count = clamp(int(ubo.lightParams.y), 0, 16);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    if (tileLists.lists.length() > 0u) {
+    if (tileLists.lists.length() > 0u && tileLists.lists[0] != 0xFFFFFFFFu) {
         uint tileX = uint(gl_FragCoord.x) / 16u;
         uint tileY = uint(gl_FragCoord.y) / 16u;
         uint gridX = (uint(ubo.viewport.x) + 15u) / 16u;

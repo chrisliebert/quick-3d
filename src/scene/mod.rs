@@ -28,6 +28,10 @@ const MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCENE_ITEMS: usize = 1_000_000;
 const MAX_VERTICES: usize = 50_000_000;
 const MAX_INDICES: usize = 150_000_000;
+/// Cap total decompressed payload bytes when reading zlib-compressed `.bin.gz` scenes.
+const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Bound eager `Vec::with_capacity` reservations before validating stream contents.
+const MAX_INITIAL_CAPACITY: usize = 4_096;
 
 /// Errors produced when encoding or decoding scene files.
 #[derive(Debug)]
@@ -80,6 +84,15 @@ fn check_len(raw: u64, max: usize, label: &str) -> Result<usize, SceneError> {
 fn to_u32_len(len: usize, label: &str) -> Result<u32, SceneError> {
     u32::try_from(len)
         .map_err(|_| SceneError::Format(format!("{} {} exceeds u32 maximum", label, len)))
+}
+
+fn read_f32_le_at(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, SceneError> {
@@ -238,7 +251,7 @@ impl Scene {
     /// restore newer PBR/alpha material fields or mesh indices.
     pub fn decode_from_reader<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
         let num_materials = check_len(read_u64_be(r)?, MAX_SCENE_ITEMS, "material count")?;
-        let mut materials = Vec::with_capacity(num_materials);
+        let mut materials = Vec::with_capacity(num_materials.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_materials {
             let name = read_string_be(r)?;
             let diffuse = read_f32_seq::<R, 3>(r)?;
@@ -247,11 +260,11 @@ impl Scene {
         }
 
         let num_meshes = check_len(read_u64_be(r)?, MAX_SCENE_ITEMS, "mesh count")?;
-        let mut meshes = Vec::with_capacity(num_meshes);
+        let mut meshes = Vec::with_capacity(num_meshes.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_meshes {
             let name = read_string_be(r)?;
             let num_vertices = check_len(read_u64_be(r)?, MAX_VERTICES, "vertex count")?;
-            let mut vertices = Vec::with_capacity(num_vertices);
+            let mut vertices = Vec::with_capacity(num_vertices.min(MAX_INITIAL_CAPACITY));
             for _ in 0..num_vertices {
                 let position = read_f32_seq::<R, 3>(r)?;
                 let normal = read_f32_seq::<R, 3>(r)?;
@@ -289,7 +302,7 @@ impl Scene {
         }
 
         let num_images = check_len(read_u64_be(r)?, MAX_SCENE_ITEMS, "image count")?;
-        let mut images = Vec::with_capacity(num_images);
+        let mut images = Vec::with_capacity(num_images.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_images {
             let name = read_string_be(r)?;
             let image = read_bytes_be(r)?;
@@ -409,37 +422,36 @@ impl Scene {
 
     fn read_q3d_body<R: Read>(r: &mut R, with_lods: bool) -> Result<Scene, SceneError> {
         let num_materials = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "material count")?;
-        let mut materials = Vec::with_capacity(num_materials);
+        let mut materials = Vec::with_capacity(num_materials.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_materials {
             let name = read_string_le(r)?;
             let mut dbuf = [0u8; 12];
             r.read_exact(&mut dbuf)?;
             let diffuse = [
-                f32::from_le_bytes(dbuf[0..4].try_into().unwrap()),
-                f32::from_le_bytes(dbuf[4..8].try_into().unwrap()),
-                f32::from_le_bytes(dbuf[8..12].try_into().unwrap()),
+                read_f32_le_at(&dbuf, 0),
+                read_f32_le_at(&dbuf, 4),
+                read_f32_le_at(&dbuf, 8),
             ];
             let diffuse_texname = read_string_le(r)?;
             materials.push(Material::new(name, diffuse, diffuse_texname));
         }
 
         let num_meshes = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "mesh count")?;
-        let mut meshes = Vec::with_capacity(num_meshes);
+        let mut meshes = Vec::with_capacity(num_meshes.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_meshes {
             let name = read_string_le(r)?;
             let material_index = read_u32_le(r)? as usize;
             let mut fbuf = [0u8; 16 + 64];
             r.read_exact(&mut fbuf)?;
-            let radius = f32::from_le_bytes(fbuf[0..4].try_into().unwrap());
+            let radius = read_f32_le_at(&fbuf, 0);
             let center = [
-                f32::from_le_bytes(fbuf[4..8].try_into().unwrap()),
-                f32::from_le_bytes(fbuf[8..12].try_into().unwrap()),
-                f32::from_le_bytes(fbuf[12..16].try_into().unwrap()),
+                read_f32_le_at(&fbuf, 4),
+                read_f32_le_at(&fbuf, 8),
+                read_f32_le_at(&fbuf, 12),
             ];
             let mut cols = [0.0f32; 16];
             for (i, c) in cols.iter_mut().enumerate() {
-                let s = 16 + i * 4;
-                *c = f32::from_le_bytes(fbuf[s..s + 4].try_into().unwrap());
+                *c = read_f32_le_at(&fbuf, 16 + i * 4);
             }
             let num_verts = check_len(read_u64_le(r)?, MAX_VERTICES, "vertex count")?;
             let mut vertices = vec![
@@ -484,7 +496,7 @@ impl Scene {
         }
 
         let num_images = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "image count")?;
-        let mut images = Vec::with_capacity(num_images);
+        let mut images = Vec::with_capacity(num_images.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_images {
             let name = read_string_le(r)?;
             let len = check_len(read_u64_le(r)?, MAX_BLOB_BYTES, "image byte length")?;
@@ -538,11 +550,43 @@ impl Scene {
         self.encode_to_writer(&mut writer)
     }
 
+    fn decode_compressed_reader_with_limit<R: Read>(
+        reader: R,
+        max_bytes: u64,
+    ) -> Result<Scene, SceneError> {
+        let mut limited = ZlibDecoder::new(reader).take(max_bytes.saturating_add(1));
+        let scene = match Self::decode_from_reader(&mut limited) {
+            Ok(scene) => scene,
+            Err(err) => {
+                if limited.limit() == 0 {
+                    return Err(SceneError::Format(format!(
+                        "compressed scene exceeds maximum decompressed size of {} bytes",
+                        max_bytes
+                    )));
+                }
+                return Err(err);
+            }
+        };
+        if limited.limit() == 0 {
+            return Err(SceneError::Format(format!(
+                "compressed scene exceeds maximum decompressed size of {} bytes",
+                max_bytes
+            )));
+        }
+        // Reject trailing uncompressed data beyond the decoded scene or limit.
+        let mut trailing = [0u8; 1];
+        if limited.read(&mut trailing)? > 0 {
+            return Err(SceneError::Format(
+                "compressed scene contains unexpected trailing data".to_string(),
+            ));
+        }
+        Ok(scene)
+    }
+
     pub fn from_compressed_binary_file(filename: String) -> Result<Scene, SceneError> {
         let file = File::open(filename)?;
         let reader = BufReader::new(file);
-        let mut decoder = ZlibDecoder::new(reader);
-        Self::decode_from_reader(&mut decoder)
+        Self::decode_compressed_reader_with_limit(reader, MAX_DECOMPRESSED_BYTES)
     }
 
     pub fn to_compressed_binary_file(&self, filename: String) -> Result<(), SceneError> {
@@ -816,5 +860,45 @@ mod tests {
         let mtls = collect_referenced_mtl_paths(&guard.0);
         assert_eq!(mtls.len(), 1);
         assert!(mtls[0].ends_with("custom.mtl"));
+    }
+
+    #[test]
+    fn test_compressed_scene_decompression_limit_and_trailing_data() {
+        let mut scene = sample_indexed_scene();
+        // Legacy compressed binary format omits mesh indices.
+        scene.meshes[0].indices.clear();
+        let mut raw = Vec::new();
+        scene.encode_to_writer(&mut raw).expect("encode scene");
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).expect("compress scene");
+        let gz = enc.finish().expect("finish zlib");
+
+        // Exact limit succeeds.
+        let decoded = Scene::decode_compressed_reader_with_limit(Cursor::new(&gz), raw.len() as u64)
+            .expect("exact limit should succeed");
+        assert_eq!(decoded, scene);
+
+        // One byte under limit fails with SceneError::Format (not silent truncation).
+        let under = Scene::decode_compressed_reader_with_limit(
+            Cursor::new(&gz),
+            (raw.len() - 1) as u64,
+        );
+        assert!(matches!(under, Err(SceneError::Format(ref m)) if m.contains("maximum decompressed size")));
+
+        // Trailing uncompressed data after the scene is rejected.
+        let mut raw_trailing = raw.clone();
+        raw_trailing.extend_from_slice(&[1, 2, 3, 4]);
+        let mut enc_t = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc_t.write_all(&raw_trailing).expect("compress trailing");
+        let gz_t = enc_t.finish().expect("finish trailing zlib");
+        let trailing_err =
+            Scene::decode_compressed_reader_with_limit(Cursor::new(&gz_t), MAX_DECOMPRESSED_BYTES);
+        assert!(matches!(trailing_err, Err(SceneError::Format(ref m)) if m.contains("trailing")));
+
+        // Oversized header count in Q3D2 fails cleanly without pre-allocating MAX_SCENE_ITEMS.
+        let mut bogus_q3d = Vec::new();
+        bogus_q3d.extend_from_slice(&1_000_000u32.to_le_bytes()); // materials cap boundary, immediate EOF
+        assert!(Scene::read_q3d2_body(&mut Cursor::new(&bogus_q3d)).is_err());
     }
 }

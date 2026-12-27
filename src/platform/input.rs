@@ -736,9 +736,7 @@ pub extern "C" fn create_console_reader() -> u64 {
                     if buffer.len() == 1 {
                         break;
                     }
-                    let mut writer = buffer_arc
-                        .lock()
-                        .expect("Unable to acquire console buffer write lock");
+                    let mut writer = buffer_arc.lock().unwrap_or_else(|e| e.into_inner());
                     writer.push_str(&buffer);
                     std::thread::yield_now();
                 }
@@ -749,9 +747,7 @@ pub extern "C" fn create_console_reader() -> u64 {
             }
         }
         println!("Console closed");
-        let mut finished_lock = finished_arc
-            .lock()
-            .expect("Unable to acquire console buffer lock");
+        let mut finished_lock = finished_arc.lock().unwrap_or_else(|e| e.into_inner());
         *finished_lock = true;
         0
     });
@@ -772,12 +768,7 @@ pub extern "C" fn console_is_closed(handle: u64) -> bool {
     crate::ffi_handles::with::<ConsoleInput, _>(
         handle,
         crate::ffi_handles::CONSOLE_INPUT,
-        |console| {
-            *console
-                .finished
-                .lock()
-                .expect("Unable to acquire console input lock")
-        },
+        |console| *console.finished.lock().unwrap_or_else(|e| e.into_inner()),
     )
     .unwrap_or(true)
 }
@@ -788,10 +779,7 @@ pub extern "C" fn read_console_buffer(handle: u64) -> *mut libc::c_char {
         handle,
         crate::ffi_handles::CONSOLE_INPUT,
         |console| {
-            let mut mutex = console
-                .buffer
-                .lock()
-                .expect("Unable to acquire console input lock");
+            let mut mutex = console.buffer.lock().unwrap_or_else(|e| e.into_inner());
             let retval = std::mem::take(&mut *mutex);
             match CString::new(retval) {
                 Ok(s) => s.into_raw(),

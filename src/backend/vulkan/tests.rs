@@ -243,7 +243,7 @@ fn test_pbr_uniforms_and_camera_pos_extraction() {
 fn test_light_table_bookkeeping_and_uniform_layout() {
     let mut table = LightTable::with_capacity(MAX_LIGHTS);
     assert!(table.is_empty());
-    assert!(table.remove(0) == false);
+    assert!(!table.remove(0));
 
     let a = table
         .add(Light::point(
@@ -270,7 +270,7 @@ fn test_light_table_bookkeeping_and_uniform_layout() {
     // Removing a light frees its slot for reuse; ids remain stable.
     assert!(table.remove(a));
     assert_eq!(table.len(), 1);
-    assert!(table.remove(a) == false);
+    assert!(!table.remove(a));
     let c = table
         .add(Light::point(Vec3::new(-1.0, 0.0, 0.0), [1.0; 3], 1.0, 5.0))
         .unwrap();
@@ -331,8 +331,8 @@ fn test_shadow_cascade_splits_and_matrices() {
             }
         }
         assert!((splits[count - 1][1] - 120.0).abs() < 1e-3);
-        for i in count..MAX_SHADOW_CASCADES {
-            assert_eq!(splits[i], [0.0, 0.0]);
+        for split in &splits[count..MAX_SHADOW_CASCADES] {
+            assert_eq!(*split, [0.0, 0.0]);
         }
     }
     let camera =
