@@ -1,0 +1,50 @@
+#version 450
+
+// Bloom threshold + 4-tap bilinear downsample pass (B-092).
+// Level 0 reads the HDR scene target and applies the soft-knee luminance
+// threshold; deeper levels downsample the previous mip without re-thresholding.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dstTex;
+
+layout(push_constant) uniform BloomDownsampleParams {
+    // x = threshold, y = knee, z = applyThreshold (1.0 on level 0), w = unused
+    vec4 params;
+} pc;
+
+vec3 applySoftThreshold(vec3 color, float threshold, float knee) {
+    float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    float k = max(knee, 1e-4);
+    float soft = clamp(lum - threshold + k, 0.0, 2.0 * k);
+    soft = (soft * soft) / (4.0 * k);
+    float contrib = max(soft, lum - threshold) / max(lum, 1e-4);
+    return color * max(contrib, 0.0);
+}
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec2 invDst = 1.0 / vec2(dstSize);
+    vec2 uv = (vec2(gid) + 0.5) * invDst;
+    vec2 off = 0.25 * invDst;
+
+    // 4-tap bilinear tent covering a 2x2 source footprint smoothly.
+    vec3 c = 0.25 * (
+        texture(srcTex, uv + vec2(-off.x, -off.y)).rgb +
+        texture(srcTex, uv + vec2( off.x, -off.y)).rgb +
+        texture(srcTex, uv + vec2(-off.x,  off.y)).rgb +
+        texture(srcTex, uv + vec2( off.x,  off.y)).rgb
+    );
+    // Guard against NaN/Inf in HDR inputs.
+    c = max(c, vec3(0.0));
+    if (pc.params.z > 0.5) {
+        c = applySoftThreshold(c, pc.params.x, pc.params.y);
+    }
+    imageStore(dstTex, gid, vec4(c, 1.0));
+}

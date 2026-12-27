@@ -85,6 +85,15 @@ pub(crate) trait RendererBackend {
     fn is_tonemapping_enabled(&self) -> bool {
         true
     }
+    /// Weighted blended order-independent transparency (B-097).
+    fn set_oit_enabled(&mut self, _enabled: bool) {}
+    fn is_oit_enabled(&self) -> bool {
+        false
+    }
+    /// Returns `(cached_entries, hits, misses)` for the shader permutation cache (B-098).
+    fn shader_permutation_cache_stats(&self) -> (usize, u64, u64) {
+        (0, 0, 0)
+    }
     /// Ordered compositor pass chain (B-091).
     fn set_post_chain(&mut self, _chain: &[crate::renderer::PassNode]) {}
     fn post_chain(&self) -> Vec<crate::renderer::PassNode> {
@@ -178,6 +187,30 @@ pub(crate) trait RendererBackend {
         transforms: &[Mat4],
     ) -> Result<(), RendererError>;
     fn mesh_instance_count(&self, slot_idx: usize) -> usize;
+
+    /// Upload or replace per-mesh 4-bone skeletal skinning influences
+    /// (optional parity hook for Vulkan and Metal; `B-064` / `B-096`).
+    fn set_mesh_skin_influences(
+        &mut self,
+        _slot_idx: usize,
+        _influences: &[crate::common::VertexSkinInfluence],
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+
+    /// Upload the per-skin joint matrix palette
+    /// (`inverse(mesh_world) * joint_world * inverse_bind_matrix`) for the
+    /// current frame (optional parity hook for Vulkan and Metal; `B-064` / `B-096`).
+    fn set_skin_palette(
+        &mut self,
+        _skin_index: usize,
+        _matrices: &[Mat4],
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+
+    /// Associate a mesh slot with a skin palette index (defaults to `0`; `B-096`).
+    fn set_mesh_skin_index(&mut self, _slot_idx: usize, _skin_index: usize) {}
 
     #[allow(clippy::too_many_arguments)]
     fn render_frame(

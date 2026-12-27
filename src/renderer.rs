@@ -29,9 +29,18 @@ use crate::scene::Scene;
 use crate::scenegraph::{pick_scene_ray, CullBvh, CullScratch, Ray, RayHit, SceneGraph};
 use crate::shader::{Shader, ShaderError};
 
-const OVERLAY_VERT_SPV: &[u8] = include_bytes!("../shaders/overlay.vert.spv");
-const LIGHT_CULL_SPV: &[u8] = include_bytes!("../shaders/vulkan_light_cull.comp.spv");
-const OVERLAY_FRAG_SPV: &[u8] = include_bytes!("../shaders/overlay.frag.spv");
+const OVERLAY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/overlay.vert.spv"));
+const LIGHT_CULL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_light_cull.comp.spv"));
+const OVERLAY_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/overlay.frag.spv"));
+const BLOOM_DOWNSAMPLE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/bloom_downsample.comp.spv"));
+const BLOOM_BLUR_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/bloom_blur.comp.spv"));
+const SSAO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/ssao.comp.spv"));
+const POST_COMPOSITE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_composite.comp.spv"));
+const VULKAN_OIT_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_oit.frag.spv"));
 const INITIAL_OVERLAY_VERTEX_CAP: usize = 4096;
 
 /// Vertex format for unlit editor overlays (world grid, selection wireframes, gizmos).
@@ -455,6 +464,8 @@ struct MaterialUniforms {
     uv_transform: [f32; 4],
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     map_flags: [f32; 4],
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    parallax_params: [f32; 4],
 }
 
 impl Default for MaterialUniforms {
@@ -463,6 +474,7 @@ impl Default for MaterialUniforms {
             pbr_params: [0.0, 0.85, 1.0, -1.0],
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             map_flags: [0.0, 0.0, 0.0, 0.0],
+            parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
         }
     }
 }
@@ -683,6 +695,10 @@ pub struct MaterialDesc {
     pub roughness_texture: Option<TextureId>,
     /// Metallic map (`TextureColorSpace::Linear`, blue channel).
     pub metallic_texture: Option<TextureId>,
+    /// Optional height/displacement map (`TextureColorSpace::Linear`, red channel).
+    pub height_texture: Option<TextureId>,
+    /// Enable tangent-space parallax occlusion mapping when `height_texture` is bound.
+    pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub opacity: f32,
@@ -700,6 +716,8 @@ impl Default for MaterialDesc {
             normal_texture: None,
             roughness_texture: None,
             metallic_texture: None,
+            height_texture: None,
+            parallax_enabled: false,
             metallic_factor: 0.0,
             roughness_factor: 0.85,
             opacity: 1.0,
@@ -718,6 +736,8 @@ pub(crate) struct ResolvedMaterial {
     pub normal_slot: Option<usize>,
     pub roughness_slot: Option<usize>,
     pub metallic_slot: Option<usize>,
+    pub height_slot: Option<usize>,
+    pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub opacity: f32,
@@ -732,6 +752,7 @@ impl ResolvedMaterial {
             AlphaMode::Mask(c) => c,
             AlphaMode::Opaque | AlphaMode::Blend => -1.0,
         };
+        let has_height = self.height_slot.is_some();
         MaterialUniforms {
             pbr_params: [
                 self.metallic_factor.clamp(0.0, 1.0),
@@ -758,6 +779,16 @@ impl ResolvedMaterial {
                 } else {
                     0.0
                 },
+            ],
+            parallax_params: [
+                if self.parallax_enabled && has_height {
+                    1.0
+                } else {
+                    0.0
+                },
+                crate::common::DEFAULT_PARALLAX_SCALE,
+                if has_height { 1.0 } else { 0.0 },
+                0.0,
             ],
         }
     }
@@ -875,6 +906,10 @@ impl MaterialTable {
                 mat.metallic_texture = None;
                 changed = true;
             }
+            if mat.height_texture == Some(removed_tid) {
+                mat.height_texture = None;
+                changed = true;
+            }
             if changed {
                 modified.push((i, cleared_albedo));
             }
@@ -962,6 +997,106 @@ impl InstanceData {
     }
 }
 
+/// std430-aligned 4-bone skinning influence entry uploaded to the Vulkan SSBO (`B-096`).
+///
+/// Widens [`crate::common::VertexSkinInfluence::joints`] from `u16` to `u32` so
+/// plain GLSL 450 works without `VK_KHR_16bit_storage` / `VK_KHR_shader_float16_int8`.
+/// Size is 32 bytes (16-byte aligned, zero padding).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuSkinInfluence {
+    pub joints: [u32; crate::common::SKIN_INFLUENCES_PER_VERTEX],
+    pub weights: [f32; crate::common::SKIN_INFLUENCES_PER_VERTEX],
+}
+
+impl Default for GpuSkinInfluence {
+    fn default() -> Self {
+        Self {
+            joints: [0; crate::common::SKIN_INFLUENCES_PER_VERTEX],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl From<crate::common::VertexSkinInfluence> for GpuSkinInfluence {
+    #[inline]
+    fn from(v: crate::common::VertexSkinInfluence) -> Self {
+        Self {
+            joints: [
+                v.joints[0] as u32,
+                v.joints[1] as u32,
+                v.joints[2] as u32,
+                v.joints[3] as u32,
+            ],
+            weights: v.weights,
+        }
+    }
+}
+
+/// Pack portable [`crate::common::VertexSkinInfluence`] entries into std430 GPU records.
+pub fn pack_skin_influences(
+    influences: &[crate::common::VertexSkinInfluence],
+) -> Vec<GpuSkinInfluence> {
+    influences.iter().copied().map(GpuSkinInfluence::from).collect()
+}
+
+/// Pack per-skin joint palettes into a contiguous `mat4` array padded with
+/// `Mat4::IDENTITY` to `MAX_SKIN_JOINTS` entries per skin slot.
+///
+/// Returns `(packed_matrices, palette_joint_counts)`.
+pub fn pack_skin_palettes(
+    palettes: &[Vec<Mat4>],
+) -> (Vec<[[f32; 4]; 4]>, Vec<u32>) {
+    let max_joints = crate::common::MAX_SKIN_JOINTS;
+    if palettes.is_empty() {
+        return (
+            vec![Mat4::IDENTITY.to_cols_array_2d(); max_joints],
+            Vec::new(),
+        );
+    }
+    let mut packed = Vec::with_capacity(palettes.len() * max_joints);
+    let mut counts = Vec::with_capacity(palettes.len());
+    for palette in palettes {
+        let len = palette.len().min(max_joints);
+        counts.push(len as u32);
+        for &m in &palette[..len] {
+            packed.push(m.to_cols_array_2d());
+        }
+        for _ in len..max_joints {
+            packed.push(Mat4::IDENTITY.to_cols_array_2d());
+        }
+    }
+    (packed, counts)
+}
+
+/// Encode skeletal skinning metadata into the unused `.w` components of
+/// `PushConstants::normal_cols` so `PushConstants` stays exactly 128 bytes.
+///
+/// - When `skin` is `None`: clears `.w` to `0.0` (unskinned fast path).
+/// - When `skin` is `Some((palette_base, influence_offset, base_vertex, joint_count))`:
+///   - `cols[0][3] = (palette_base + 1) as f32`
+///   - `cols[1][3] = (influence_offset as i64 - base_vertex as i64) as f32`
+///   - `cols[2][3] = joint_count as f32`
+#[inline]
+pub fn encode_skin_push_cols(
+    mut base_normal_cols: [[f32; 4]; 3],
+    skin: Option<(u32, u32, u32, u32)>,
+) -> [[f32; 4]; 3] {
+    match skin {
+        None => {
+            base_normal_cols[0][3] = 0.0;
+            base_normal_cols[1][3] = 0.0;
+            base_normal_cols[2][3] = 0.0;
+        }
+        Some((palette_base, influence_offset, base_vertex, joint_count)) => {
+            base_normal_cols[0][3] = (palette_base + 1) as f32;
+            base_normal_cols[1][3] = (influence_offset as i64 - base_vertex as i64) as f32;
+            base_normal_cols[2][3] = joint_count as f32;
+        }
+    }
+    base_normal_cols
+}
+
 struct RetiredBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -1003,6 +1138,7 @@ fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> HashMap<&'a st
         mark(&mat.normal_texname, TextureColorSpace::Linear);
         mark(&mat.roughness_texname, TextureColorSpace::Linear);
         mark(&mat.metallic_texname, TextureColorSpace::Linear);
+        mark(&mat.height_texname, TextureColorSpace::Linear);
     }
     usage
 }
@@ -1107,6 +1243,8 @@ fn build_initial_material_records(
                 normal_texture: lookup_id(&mat.normal_texname, TextureColorSpace::Linear),
                 roughness_texture: lookup_id(&mat.roughness_texname, TextureColorSpace::Linear),
                 metallic_texture: lookup_id(&mat.metallic_texname, TextureColorSpace::Linear),
+                height_texture: lookup_id(&mat.height_texname, TextureColorSpace::Linear),
+                parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
@@ -1257,18 +1395,24 @@ impl PassNode {
     }
 }
 
-/// Kind of compositor pass in the post chain (B-091).
+/// Kind of compositor pass in the post chain (B-091, B-092).
 ///
-/// Ordered cheapest-to-most-expensive in [`default_post_chain`] order:
-/// `Lit` (opaque + skybox + transparent), `Ssr` (screen-space reflections),
-/// `Bloom`, `Tonemap` (ACES + HDR→swapchain resolve), then `Ui` (editor overlays).
+/// Ordered in [`default_post_chain`] order: `Lit` (opaque + skybox +
+/// transparent), `Ssao` (half-res depth-based ambient occlusion), `Ssr`
+/// (screen-space reflections), `Bloom` (threshold + downsample + separable
+/// Gaussian), `Tonemap` (ACES + HDR→swapchain resolve), then `Ui` (editor
+/// overlays).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PostPass {
     /// Opaque geometry, skybox, and transparent meshes into the scene target.
     Lit,
+    /// Half-resolution depth-based screen-space ambient occlusion (B-092).
+    Ssao,
     /// Screen-space reflection resolve.
     Ssr,
-    /// Threshold + separable Gaussian bloom.
+    /// Weighted blended order-independent transparency (B-097).
+    Oit,
+    /// Threshold + downsample chain + separable Gaussian bloom (B-092).
     Bloom,
     /// ACES tonemap and HDR-to-swapchain resolve.
     Tonemap,
@@ -1282,7 +1426,9 @@ impl PostPass {
     pub fn as_str(self) -> &'static str {
         match self {
             PostPass::Lit => "lit",
+            PostPass::Ssao => "ssao",
             PostPass::Ssr => "ssr",
+            PostPass::Oit => "oit",
             PostPass::Bloom => "bloom",
             PostPass::Tonemap => "tonemap",
             PostPass::Ui => "ui",
@@ -1294,7 +1440,9 @@ impl PostPass {
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "lit" | "lighting" | "gbuffer" => Some(PostPass::Lit),
+            "ssao" | "ao" | "ambient_occlusion" => Some(PostPass::Ssao),
             "ssr" | "reflections" => Some(PostPass::Ssr),
+            "oit" | "transparency" => Some(PostPass::Oit),
             "bloom" => Some(PostPass::Bloom),
             "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
             "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
@@ -1303,11 +1451,12 @@ impl PostPass {
     }
 }
 
-/// The default compositor chain: lit → SSR → bloom → tonemap → UI (B-091).
+/// The default compositor chain: lit → SSAO → SSR → bloom → tonemap → UI (B-091, B-092).
 #[must_use]
 pub fn default_post_chain() -> Vec<PassNode> {
     vec![
         PassNode::new(PostPass::Lit),
+        PassNode::new(PostPass::Ssao),
         PassNode::new(PostPass::Ssr),
         PassNode::new(PostPass::Bloom),
         PassNode::new(PostPass::Tonemap),
@@ -1336,10 +1485,11 @@ pub fn normalize_post_chain(chain: &[PassNode]) -> Vec<PassNode> {
     out
 }
 
-/// Passes that would execute for `chain`, in order (B-091).
+/// Passes that would execute for `chain`, in order (B-091, B-092).
 ///
 /// `Tonemap` only runs when the device rendered into an HDR target and
-/// tonemapping is enabled; `Ssr` only runs when reflections are enabled.
+/// tonemapping is enabled; `Bloom` and `Ssao` require an HDR target on the
+/// Vulkan compute compositor; `Ssr` only runs when reflections are enabled.
 #[must_use]
 pub fn plan_post_passes(
     chain: &[PassNode],
@@ -1352,6 +1502,7 @@ pub fn plan_post_passes(
         .filter(|node| node.enabled)
         .filter(|node| match node.pass {
             PostPass::Tonemap => hdr_target && tonemapping_enabled,
+            PostPass::Bloom | PostPass::Ssao | PostPass::Oit => hdr_target,
             PostPass::Ssr => reflections_enabled,
             _ => true,
         })
@@ -1359,14 +1510,211 @@ pub fn plan_post_passes(
         .collect()
 }
 
-/// Whether a compositor pass currently has GPU work on this backend (B-091).
-///
-/// `Bloom` joins the framework as a chainable node now but gains its threshold
-/// and separable Gaussian implementation in B-092, so it is accepted by
-/// [`normalize_post_chain`] yet never reported as executed.
+/// Whether a compositor pass currently has GPU work on this backend (B-091, B-092, B-097).
 #[must_use]
 pub fn is_post_pass_implemented(pass: PostPass) -> bool {
-    !matches!(pass, PostPass::Bloom)
+    matches!(
+        pass,
+        PostPass::Lit
+            | PostPass::Ssao
+            | PostPass::Ssr
+            | PostPass::Oit
+            | PostPass::Bloom
+            | PostPass::Tonemap
+            | PostPass::Ui
+    )
+}
+
+/// McGuire & Bavoil (2013) weighted blended OIT weight function.
+/// Mirrors `oitWeight` in `shaders/vulkan_oit.frag`.
+#[must_use]
+pub fn oit_weight(view_depth: f32, alpha: f32) -> f32 {
+    let z = view_depth.abs().max(0.0);
+    let z2 = z / 5.0;
+    let z6 = z / 200.0;
+    let denom = 1e-5 + z2 * z2 + z6.powi(6);
+    let w = (10.0 / denom).clamp(1e-2, 3e3);
+    alpha.clamp(0.0, 1.0) * w
+}
+
+/// Accumulate transparent fragments `(linear_rgb, alpha, view_depth)` into
+/// `(accum_rgba, revealage)`. Order-independent (commutative and associative up
+/// to floating-point rounding).
+#[must_use]
+pub fn oit_accumulate_fragments(fragments: &[([f32; 3], f32, f32)]) -> ([f32; 4], f32) {
+    let mut accum = [0.0f32; 4];
+    let mut reveal = 1.0f32;
+    for &(color, alpha, depth) in fragments {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 1e-5 {
+            continue;
+        }
+        let w = oit_weight(depth, a);
+        accum[0] += color[0].max(0.0) * a * w;
+        accum[1] += color[1].max(0.0) * a * w;
+        accum[2] += color[2].max(0.0) * a * w;
+        accum[3] += a * w;
+        reveal *= 1.0 - a;
+    }
+    (accum, reveal)
+}
+
+/// Resolve accumulated weighted-blended OIT buffers over an opaque HDR pixel.
+/// Mirrors the OIT branch in `shaders/post_composite.comp`.
+#[must_use]
+pub fn oit_resolve_pixel(background: [f32; 3], accum: [f32; 4], reveal: f32) -> [f32; 3] {
+    let r = reveal.clamp(0.0, 1.0);
+    if r >= 0.9999 {
+        return background;
+    }
+    let denom = accum[3].max(1e-5);
+    [
+        (accum[0].max(0.0) / denom) * (1.0 - r) + background[0] * r,
+        (accum[1].max(0.0) / denom) * (1.0 - r) + background[1] * r,
+        (accum[2].max(0.0) / denom) * (1.0 - r) + background[2] * r,
+    ]
+}
+
+/// Maximum number of downsample/blur levels in the bloom mip chain (B-092).
+pub const BLOOM_MIP_LEVELS: usize = 5;
+
+/// Number of hemisphere samples evaluated by the SSAO compute pass (B-092).
+pub const SSAO_KERNEL_SIZE: usize = 16;
+
+/// Runtime parameters for the threshold + separable Gaussian bloom pass (B-092).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BloomConfig {
+    /// Linear luminance threshold above which pixels contribute to bloom.
+    pub threshold: f32,
+    /// Soft-knee transition width around `threshold`.
+    pub knee: f32,
+    /// Composite multiplier added back onto the HDR scene target.
+    pub intensity: f32,
+    /// Requested mip chain depth, clamped to `1..=BLOOM_MIP_LEVELS`.
+    pub mip_levels: usize,
+    /// Gaussian blur standard deviation in texels (9-tap separable kernel).
+    pub blur_sigma: f32,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            knee: 0.5,
+            intensity: 0.25,
+            mip_levels: BLOOM_MIP_LEVELS,
+            blur_sigma: 2.0,
+        }
+    }
+}
+
+/// Runtime parameters for the half-res depth-based SSAO pass (B-092).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SsaoConfig {
+    /// View-space sampling hemisphere radius.
+    pub radius: f32,
+    /// Depth bias preventing self-occlusion on flat surfaces.
+    pub bias: f32,
+    /// Occlusion strength multiplier.
+    pub intensity: f32,
+    /// Contrast exponent applied to `1.0 - occlusion`.
+    pub power: f32,
+}
+
+impl Default for SsaoConfig {
+    fn default() -> Self {
+        Self {
+            radius: 0.5,
+            bias: 0.025,
+            intensity: 0.85,
+            power: 1.4,
+        }
+    }
+}
+
+/// Extent of bloom mip `level` (`level = 0` is half-resolution of the scene).
+#[must_use]
+pub fn bloom_mip_extent(base_w: u32, base_h: u32, level: usize) -> (u32, u32) {
+    let mut w = base_w.max(1);
+    let mut h = base_h.max(1);
+    for _ in 0..=level {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    (w, h)
+}
+
+/// Ordered bloom downsample mip chain extents (`1..=BLOOM_MIP_LEVELS` levels).
+#[must_use]
+pub fn bloom_mip_chain(base_w: u32, base_h: u32, requested_levels: usize) -> Vec<(u32, u32)> {
+    let levels = requested_levels.clamp(1, BLOOM_MIP_LEVELS);
+    (0..levels)
+        .map(|lvl| bloom_mip_extent(base_w, base_h, lvl))
+        .collect()
+}
+
+/// Soft-knee luminance weight matching `shaders/bloom_downsample.comp`.
+#[must_use]
+pub fn bloom_threshold_weight(luminance: f32, threshold: f32, knee: f32) -> f32 {
+    if !luminance.is_finite() || luminance <= 0.0 {
+        return 0.0;
+    }
+    let k = knee.max(1e-4);
+    let soft = (luminance - threshold + k).clamp(0.0, 2.0 * k);
+    let soft = (soft * soft) / (4.0 * k);
+    let contrib = soft.max(luminance - threshold) / luminance.max(1e-4);
+    contrib.max(0.0)
+}
+
+/// Half-kernel weights `[w0, w1, w2, w3, w4]` for a normalized symmetric
+/// 9-tap separable Gaussian blur (`w0 + 2*(w1+w2+w3+w4) == 1.0`).
+#[must_use]
+pub fn gaussian_kernel_5_weights(sigma: f32) -> [f32; 5] {
+    let s = sigma.max(0.1);
+    let mut w = [0.0f32; 5];
+    for (i, slot) in w.iter_mut().enumerate() {
+        let x = i as f32 / s;
+        *slot = (-0.5 * x * x).exp();
+    }
+    let sum = w[0] + 2.0 * (w[1] + w[2] + w[3] + w[4]);
+    let inv = 1.0 / sum.max(1e-6);
+    for slot in &mut w {
+        *slot *= inv;
+    }
+    w
+}
+
+/// Half-resolution extent used by the SSAO pass (B-092).
+#[must_use]
+pub fn ssao_extent(base_w: u32, base_h: u32) -> (u32, u32) {
+    (base_w.max(1).div_ceil(2), base_h.max(1).div_ceil(2))
+}
+
+/// Deterministic tangent-space hemisphere kernel (`z >= 0`, length in `(0, 1]`)
+/// with samples quadratically biased closer to the origin.
+#[must_use]
+pub fn ssao_hemisphere_kernel(count: usize) -> Vec<[f32; 3]> {
+    let n = count.max(1);
+    let mut out = Vec::with_capacity(n);
+    // Golden-angle Fibonacci hemisphere distribution (zero RNG dependency).
+    const GOLDEN_ANGLE: f32 = 2.399_963_2;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let z = 1.0 - t;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let theta = i as f32 * GOLDEN_ANGLE;
+        let raw = Vec3::new(r * theta.cos(), r * theta.sin(), z).normalize_or_zero();
+        let dir = if raw.length_squared() > 0.0 {
+            raw
+        } else {
+            Vec3::Z
+        };
+        let frac = i as f32 / n as f32;
+        let scale = 0.1 + 0.9 * (frac * frac);
+        let s = dir * scale;
+        out.push([s.x, s.y, s.z]);
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -1438,6 +1786,9 @@ struct VulkanState {
     swapchain_extent: vk::Extent2D,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
+    /// Per-image tracked layout for `swapchain_images` (B-101): initialized to
+    /// `UNDEFINED` and advanced to `PRESENT_SRC_KHR` after the HDR blit/present.
+    swapchain_image_layouts: Vec<vk::ImageLayout>,
     /// HDR scene color target (B-088). `hdr_target` is false when the device
     /// cannot render to a 16-bit float attachment, in which case the swapchain
     /// is still the direct render target.
@@ -1447,8 +1798,11 @@ struct VulkanState {
     hdr_color_memory: vk::DeviceMemory,
     hdr_color_view: vk::ImageView,
     tonemapping_enabled: bool,
-    /// Ordered compositor pass chain (B-091).
+    oit_enabled: bool,
+    /// Ordered compositor pass chain (B-091, B-092).
     post_chain: Vec<PassNode>,
+    /// GPU resources for bloom and SSAO compute passes (B-092).
+    post_resources: Option<PostProcessResources>,
     // Baked reflection probes (B-087)
     reflection_probes: Vec<ReflectionProbe>,
     probe_uniform_dirty: bool,
@@ -1489,6 +1843,11 @@ struct VulkanState {
     pipeline_layout: vk::PipelineLayout,
     graphics_pipeline: vk::Pipeline,
     blend_pipeline: vk::Pipeline,
+    /// Cached `(vertex, fragment)` Vulkan shader modules keyed by runtime permutation (B-098).
+    shader_permutation_cache: crate::shader::ShaderPermutationCache<CachedShaderModules>,
+    last_permutation_key: Option<crate::shader::ShaderPermutationKey>,
+    active_shader_vert_spv: Vec<u32>,
+    active_shader_frag_spv: Vec<u32>,
 
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
@@ -1605,6 +1964,22 @@ struct VulkanState {
     forward_plus_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
     forward_plus_capacity: usize,
     forward_plus_tiles: (u32, u32),
+
+    // 4-bone GPU skeletal skinning resources (B-096)
+    skin_descriptor_set_layout: vk::DescriptorSetLayout,
+    skin_descriptor_pool: vk::DescriptorPool,
+    skin_descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    skin_palette_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    skin_palette_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    skin_influence_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    skin_influence_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    mesh_skin_influences: Vec<Option<Vec<GpuSkinInfluence>>>,
+    mesh_skin_indices: Vec<usize>,
+    mesh_base_vertices: Vec<u32>,
+    skin_palettes: Vec<Vec<Mat4>>,
+    skin_slot_ranges: Vec<Option<(u32, u32)>>,
+    skin_influences_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
+    skin_palettes_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
 
     // Editor overlay resources (grid, selection wireframes, always-on-top gizmos)
     overlay_pipeline_layout: vk::PipelineLayout,
@@ -1754,9 +2129,11 @@ impl VulkanState {
         let max_anisotropy = dev_props.limits.max_sampler_anisotropy.clamp(1.0, 8.0);
         let msaa_samples = choose_msaa_samples(&dev_props);
         let cube_array_supported = dev_features.image_cube_array == vk::TRUE;
+        let independent_blend_supported = dev_features.independent_blend == vk::TRUE;
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(anisotropy_enabled)
-            .image_cube_array(cube_array_supported);
+            .image_cube_array(cube_array_supported)
+            .independent_blend(independent_blend_supported);
         let ray_tracing_supported =
             crate::raytracing::query_ray_tracing_support(&instance, physical_device);
 
@@ -1818,6 +2195,7 @@ impl VulkanState {
             vk::SampleCountFlags::TYPE_1,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::COLOR,
         )?;
@@ -1874,9 +2252,9 @@ impl VulkanState {
             };
 
         let render_pass =
-            create_main_render_pass(&device, color_format, depth_format, msaa_samples)?;
+            create_main_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
         let overlay_render_pass =
-            create_overlay_render_pass(&device, color_format, depth_format, msaa_samples)?;
+            create_overlay_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
         // With an HDR target the scene resolves into one offscreen image that is
         // blitted to the swapchain; otherwise each swapchain image is a target.
         let color_views: Vec<vk::ImageView> = if hdr_target {
@@ -1909,12 +2287,22 @@ impl VulkanState {
             create_forward_plus_descriptor_sets(&device)?;
         let (forward_plus_pipeline_layout, forward_plus_pipeline) =
             create_forward_plus_pipeline(&device, forward_plus_set_layout)?;
+        let (
+            skin_descriptor_set_layout,
+            skin_descriptor_pool,
+            skin_descriptor_sets,
+            skin_palette_buffers,
+            skin_palette_caps,
+            skin_influence_buffers,
+            skin_influence_caps,
+        ) = create_skin_descriptor_resources(&instance, physical_device, &device)?;
         let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
             &device,
             render_pass,
             descriptor_set_layout,
             reflection_descriptor_set_layout,
             forward_plus_set_layout,
+            skin_descriptor_set_layout,
             msaa_samples,
             shader,
         )?;
@@ -1973,7 +2361,7 @@ impl VulkanState {
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((pool_texture_cap * 6 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 7 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
@@ -2068,6 +2456,7 @@ impl VulkanState {
             &device,
             shadow_render_pass,
             descriptor_pool,
+            skin_descriptor_set_layout,
             &frame_ubo_buffers,
             shader,
         )?;
@@ -2224,7 +2613,7 @@ impl VulkanState {
                 physical_device,
                 &device,
                 swapchain_extent,
-                swapchain_format,
+                color_format,
                 vk::SampleCountFlags::TYPE_1,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
@@ -2316,9 +2705,11 @@ impl VulkanState {
         let mut all_vertices: Vec<VertexPbr> = Vec::with_capacity(total_verts.max(1));
         let mut all_indices: Vec<u32> = Vec::with_capacity(total_indices.max(1));
         let mut mesh_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.meshes.len());
+        let mut mesh_base_vertices: Vec<u32> = Vec::with_capacity(scene.meshes.len());
         let mut mesh_lod_ranges: Vec<Vec<(u32, u32)>> = Vec::with_capacity(scene.meshes.len());
         for mesh in &scene.meshes {
             let base_vertex = all_vertices.len() as u32;
+            mesh_base_vertices.push(base_vertex);
             let pbr_verts = generate_pbr_vertices(&mesh.vertices, &mesh.indices);
             all_vertices.extend_from_slice(&pbr_verts);
             let first_index = all_indices.len() as u32;
@@ -2450,6 +2841,8 @@ impl VulkanState {
                 normal_slot: lookup(&mat.normal_texname, TextureColorSpace::Linear),
                 roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
                 metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
+                height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
+                parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
@@ -2491,6 +2884,12 @@ impl VulkanState {
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(white_view);
+            let height_view = resolved
+                .height_slot
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
 
             let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
             let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -2508,6 +2907,7 @@ impl VulkanState {
                 normal_view,
                 rough_view,
                 metal_view,
+                height_view,
                 &frame_ubo_buffers,
                 ubo_buffer,
                 local_shadow_cube_view,
@@ -2573,6 +2973,41 @@ impl VulkanState {
             .collect();
         let visible_meshes = Vec::with_capacity(scene.meshes.len());
 
+        let post_resources = if hdr_target {
+            let depth_src_view = ssr_depth_resolve_view.unwrap_or(depth_view);
+            PostProcessResources::create(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+                color_format,
+                depth_format,
+                hdr_color_view,
+                depth_src_view,
+                pipeline_layout,
+                &shader.vertex_spv,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let initial_perm_key = crate::shader::ShaderPermutationKey::new(0, 1, false, true);
+        let mut shader_permutation_cache =
+            crate::shader::ShaderPermutationCache::<CachedShaderModules>::with_default_capacity();
+        if let (Ok(vm), Ok(fm)) = (
+            create_shader_module(&device, &shader.vertex_spv),
+            create_shader_module(&device, &shader.fragment_spv),
+        ) {
+            shader_permutation_cache.insert(
+                initial_perm_key,
+                CachedShaderModules {
+                    vert_module: vm,
+                    frag_module: fm,
+                },
+            );
+        }
+
         Ok((
             Self {
                 _entry: entry,
@@ -2587,6 +3022,7 @@ impl VulkanState {
                 swapchain,
                 swapchain_format,
                 swapchain_extent,
+                swapchain_image_layouts: vec![vk::ImageLayout::UNDEFINED; swapchain_images.len()],
                 swapchain_images,
                 swapchain_image_views,
                 hdr_target,
@@ -2595,7 +3031,9 @@ impl VulkanState {
                 hdr_color_memory,
                 hdr_color_view,
                 tonemapping_enabled: true,
+                oit_enabled: false,
                 post_chain: default_post_chain(),
+                post_resources,
                 reflection_probes: Vec::new(),
                 probe_uniform_dirty: true,
                 probe_render_pass: vk::RenderPass::null(),
@@ -2640,6 +3078,10 @@ impl VulkanState {
                 pipeline_layout,
                 graphics_pipeline,
                 blend_pipeline,
+                shader_permutation_cache,
+                last_permutation_key: Some(initial_perm_key),
+                active_shader_vert_spv: shader.vertex_spv.clone(),
+                active_shader_frag_spv: shader.fragment_spv.clone(),
                 command_pool,
                 command_buffers,
                 image_available_semaphores,
@@ -2740,6 +3182,20 @@ impl VulkanState {
                 forward_plus_mapped: [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT],
                 forward_plus_capacity: 0,
                 forward_plus_tiles: (1, 1),
+                skin_descriptor_set_layout,
+                skin_descriptor_pool,
+                skin_descriptor_sets,
+                skin_palette_buffers,
+                skin_palette_caps,
+                skin_influence_buffers,
+                skin_influence_caps,
+                mesh_skin_influences: vec![None; scene.meshes.len()],
+                mesh_skin_indices: vec![0; scene.meshes.len()],
+                mesh_base_vertices,
+                skin_palettes: Vec::new(),
+                skin_slot_ranges: vec![None; scene.meshes.len()],
+                skin_influences_dirty: [false; MAX_FRAMES_IN_FLIGHT],
+                skin_palettes_dirty: [false; MAX_FRAMES_IN_FLIGHT],
                 overlay_pipeline_layout,
                 overlay_depth_line_pipeline,
                 overlay_xray_line_pipeline,
@@ -2851,6 +3307,7 @@ impl VulkanState {
         self.swapchain = swapchain;
         self.swapchain_format = format;
         self.swapchain_extent = extent;
+        self.swapchain_image_layouts = vec![vk::ImageLayout::UNDEFINED; images.len()];
         self.swapchain_images = images;
         self.swapchain_transfer_src = transfer_src;
         // HDR targeting is decided once at surface creation; surface usage flags
@@ -2962,6 +3419,18 @@ impl VulkanState {
         )?;
         self.write_reflection_descriptors();
         self.write_probe_descriptor();
+        if let Some(post) = self.post_resources.as_mut() {
+            let depth_src_view = self.ssr_depth_resolve_view.unwrap_or(self.depth_view);
+            post.rebuild(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.swapchain_extent,
+                self.hdr_format,
+                self.hdr_color_view,
+                depth_src_view,
+            )?;
+        }
 
         Ok(true)
     }
@@ -3058,6 +3527,50 @@ impl VulkanState {
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
+    fn current_permutation_key(&self) -> crate::shader::ShaderPermutationKey {
+        crate::shader::ShaderPermutationKey::new(
+            if self.local_lights_enabled {
+                self.light_table.len()
+            } else {
+                0
+            },
+            self.shadow_cascades,
+            self.ray_tracing.active() && self.active_shader_name == "default",
+            self.tonemapping_enabled,
+        )
+    }
+
+    fn ensure_permutation_cached(&mut self, key: crate::shader::ShaderPermutationKey) {
+        if self.shader_permutation_cache.get(&key).is_some() {
+            return;
+        }
+        if self.active_shader_vert_spv.is_empty() || self.active_shader_frag_spv.is_empty() {
+            return;
+        }
+        let Ok(vm) = create_shader_module(&self.device, &self.active_shader_vert_spv) else {
+            return;
+        };
+        let fm = match create_shader_module(&self.device, &self.active_shader_frag_spv) {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { self.device.destroy_shader_module(vm, None) };
+                return;
+            }
+        };
+        if let Some((_, evicted)) = self.shader_permutation_cache.insert(
+            key,
+            CachedShaderModules {
+                vert_module: vm,
+                frag_module: fm,
+            },
+        ) {
+            unsafe {
+                self.device.destroy_shader_module(evicted.frag_module, None);
+                self.device.destroy_shader_module(evicted.vert_module, None);
+            }
+        }
+    }
+
     fn ensure_shader(&mut self, shader: &Shader) -> Result<(), RendererError> {
         let vert_hash = hash_spirv_words(&shader.vertex_spv);
         let frag_hash = hash_spirv_words(&shader.fragment_spv);
@@ -3083,16 +3596,56 @@ impl VulkanState {
                 self.device.destroy_pipeline(self.graphics_pipeline, None);
                 self.device
                     .destroy_pipeline_layout(self.pipeline_layout, None);
+                for entry in self.shader_permutation_cache.drain_values() {
+                    self.device.destroy_shader_module(entry.frag_module, None);
+                    self.device.destroy_shader_module(entry.vert_module, None);
+                }
             }
-            let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
-                &self.device,
-                self.render_pass,
-                self.descriptor_set_layout,
-                self.reflection_descriptor_set_layout,
-                self.forward_plus_set_layout,
-                self.msaa_samples,
-                shader,
-            )?;
+            let vert_mod = create_shader_module(&self.device, &shader.vertex_spv)?;
+            let frag_mod = match create_shader_module(&self.device, &shader.fragment_spv) {
+                Ok(m) => m,
+                Err(err) => {
+                    unsafe { self.device.destroy_shader_module(vert_mod, None) };
+                    return Err(err);
+                }
+            };
+            let (pipeline_layout, graphics_pipeline, blend_pipeline) =
+                match create_main_pipeline_with_modules(
+                    &self.device,
+                    self.render_pass,
+                    self.descriptor_set_layout,
+                    self.reflection_descriptor_set_layout,
+                    self.forward_plus_set_layout,
+                    self.skin_descriptor_set_layout,
+                    self.msaa_samples,
+                    vert_mod,
+                    frag_mod,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        unsafe {
+                            self.device.destroy_shader_module(frag_mod, None);
+                            self.device.destroy_shader_module(vert_mod, None);
+                        }
+                        return Err(err);
+                    }
+                };
+            let perm_key = self.current_permutation_key();
+            if let Some((_, evicted)) = self.shader_permutation_cache.insert(
+                perm_key,
+                CachedShaderModules {
+                    vert_module: vert_mod,
+                    frag_module: frag_mod,
+                },
+            ) {
+                unsafe {
+                    self.device.destroy_shader_module(evicted.frag_module, None);
+                    self.device.destroy_shader_module(evicted.vert_module, None);
+                }
+            }
+            self.last_permutation_key = Some(perm_key);
+            self.active_shader_vert_spv = shader.vertex_spv.clone();
+            self.active_shader_frag_spv = shader.fragment_spv.clone();
             self.pipeline_layout = pipeline_layout;
             self.graphics_pipeline = graphics_pipeline;
             self.blend_pipeline = blend_pipeline;
@@ -3110,6 +3663,7 @@ impl VulkanState {
                 &self.device,
                 self.shadow_render_pass,
                 self.shadow_descriptor_set_layout,
+                self.skin_descriptor_set_layout,
                 shader,
             )?;
             self.shadow_pipeline_layout = shadow_layout;
@@ -3390,12 +3944,17 @@ impl VulkanState {
 
     fn create_reflection_history(&mut self) -> Result<(), RendererError> {
         for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let history_color_format = if self.hdr_target {
+                self.hdr_format
+            } else {
+                self.swapchain_format
+            };
             let (color, color_mem, color_view) = create_image_and_view(
                 &self.instance,
                 self.physical_device,
                 &self.device,
                 self.swapchain_extent,
-                self.swapchain_format,
+                history_color_format,
                 vk::SampleCountFlags::TYPE_1,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
@@ -3744,7 +4303,9 @@ impl VulkanState {
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -3822,6 +4383,12 @@ impl VulkanState {
             .and_then(|t| t.as_ref())
             .map(|t| t.view)
             .unwrap_or(white_view);
+        let height_view = mat
+            .height_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
 
         let ds_layouts = [self.descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -3848,6 +4415,7 @@ impl VulkanState {
             normal_view,
             rough_view,
             metal_view,
+            height_view,
             &self.frame_ubo_buffers,
             ubo_buffer,
             self.local_shadow_cube_view,
@@ -4082,6 +4650,14 @@ fn spot_up_for_direction(dir: Vec3) -> Vec3 {
                 &[self.shadow_descriptor_sets[frame_idx]],
                 &[],
             );
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.shadow_pipeline_layout,
+                1,
+                &[self.skin_descriptor_sets[frame_idx]],
+                &[],
+            );
             self.device.cmd_set_viewport(
                 cmd,
                 0,
@@ -4170,14 +4746,14 @@ fn spot_up_for_direction(dir: Vec3) -> Vec3 {
                             );
                             using_shared_buffers = true;
                         }
-                        let model = self.last_mesh_matrices[idx].to_cols_array_2d();
-                        let pc = PushConstants {
-                            model,
-                            normal_cols: [[0.0; 4]; 3],
+                        let pc = self.push_constants_for_mesh(
+                            idx,
+                            self.last_mesh_matrices[idx],
+                            [[0.0; 4]; 3],
                             // x >= 1000 selects the local-shadow path:
                             // face = x - 1000, light slot = y.
-                            material_diffuse: [1000.0 + face as f32, slot as f32, 0.0, 0.0],
-                        };
+                            [1000.0 + face as f32, slot as f32, 0.0, 0.0],
+                        );
                         self.device.cmd_push_constants(
                             cmd,
                             self.shadow_pipeline_layout,
@@ -4232,6 +4808,14 @@ impl VulkanState {
                 self.shadow_pipeline_layout,
                 0,
                 &[self.shadow_descriptor_sets[frame_idx]],
+                &[],
+            );
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.shadow_pipeline_layout,
+                1,
+                &[self.skin_descriptor_sets[frame_idx]],
                 &[],
             );
             self.device.cmd_set_viewport(
@@ -4313,13 +4897,13 @@ impl VulkanState {
                         );
                         using_shared_buffers = true;
                     }
-                    let model = self.last_mesh_matrices[idx].to_cols_array_2d();
-                    let pc = PushConstants {
-                        model,
-                        normal_cols: [[0.0; 4]; 3],
+                    let pc = self.push_constants_for_mesh(
+                        idx,
+                        self.last_mesh_matrices[idx],
+                        [[0.0; 4]; 3],
                         // x selects the cascade whose light-space matrix transforms this draw.
-                        material_diffuse: [cascade as f32, 0.0, 0.0, 0.0],
-                    };
+                        [cascade as f32, 0.0, 0.0, 0.0],
+                    );
                     self.device.cmd_push_constants(
                         cmd,
                         self.shadow_pipeline_layout,
@@ -4610,8 +5194,28 @@ impl VulkanState {
         };
         let ssr_pass_enabled = node_enabled(PostPass::Ssr);
         let tonemap_pass_enabled = node_enabled(PostPass::Tonemap);
+        let bloom_pass_enabled = node_enabled(PostPass::Bloom);
+        let ssao_pass_enabled = node_enabled(PostPass::Ssao);
         let sr_enabled = self.reflections_enabled && ssr_pass_enabled;
         let tonemap_active = self.tonemapping_enabled && tonemap_pass_enabled;
+        let bloom_active = self.hdr_target && self.post_resources.is_some() && bloom_pass_enabled;
+        let ssao_active = self.hdr_target && self.post_resources.is_some() && ssao_pass_enabled;
+        let oit_enabled = self.oit_enabled && self.hdr_target && self.post_resources.is_some();
+        let oit_active;
+        let perm_key = crate::shader::ShaderPermutationKey::new(
+            if self.local_lights_enabled {
+                self.light_table.len()
+            } else {
+                0
+            },
+            self.shadow_cascades,
+            self.ray_tracing.active() && self.active_shader_name == "default",
+            tonemap_active,
+        );
+        if self.last_permutation_key != Some(perm_key) {
+            self.ensure_permutation_cached(perm_key);
+            self.last_permutation_key = Some(perm_key);
+        }
 
         let uniforms = FrameUniforms {
             projection: camera.projection_matrix,
@@ -4797,6 +5401,9 @@ impl VulkanState {
             self.blend_pipeline
         };
 
+        // Upload per-frame skeletal skinning matrices and influences before shadow/main passes (B-096).
+        self.sync_skin_buffers(frame)?;
+
         let lod_selections = self.select_mesh_lods(camera);
         let auto_batches_drawn;
         unsafe {
@@ -4901,6 +5508,14 @@ impl VulkanState {
                     &[],
                 );
             }
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                lit_layout,
+                3,
+                &[self.skin_descriptor_sets[frame]],
+                &[],
+            );
             let mut using_shared_buffers = true;
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
@@ -4933,6 +5548,7 @@ impl VulkanState {
                     (info.alive
                         && info.index_count > 0
                         && !info.has_custom_buffers
+                        && !self.is_mesh_skinned(mesh_idx)
                         && info.alpha_mode != AlphaMode::Blend
                         && info.material_index.is_some())
                     .then_some((mesh_idx, info.material_index, lod))
@@ -5046,11 +5662,12 @@ impl VulkanState {
                     }
                 }
 
-                let pc = PushConstants {
-                    model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
-                    normal_cols: self.last_mesh_normal_cols[mesh_idx],
-                    material_diffuse: info.material_diffuse,
-                };
+                let pc = self.push_constants_for_mesh(
+                    mesh_idx,
+                    self.last_mesh_matrices[mesh_idx],
+                    self.last_mesh_normal_cols[mesh_idx],
+                    info.material_diffuse,
+                );
                 self.device.cmd_push_constants(
                     cmd,
                     lit_layout,
@@ -5252,8 +5869,9 @@ impl VulkanState {
                     .cmd_draw_indexed(cmd, SKYBOX_CUBE_INDICES.len() as u32, 1, 0, 0, 0);
             }
 
-            // Draw alpha-blended transparent meshes back-to-front after skybox.
-            if !self.transparent_scratch.is_empty() {
+            // Draw alpha-blended transparent meshes back-to-front after skybox when OIT is off.
+            oit_active = oit_enabled && !self.transparent_scratch.is_empty();
+            if !self.transparent_scratch.is_empty() && !oit_active {
                 self.transparent_scratch
                     .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 self.device.cmd_bind_pipeline(
@@ -5279,6 +5897,14 @@ impl VulkanState {
                         &[],
                     );
                 }
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    lit_layout,
+                    3,
+                    &[self.skin_descriptor_sets[frame]],
+                    &[],
+                );
                 let mut using_shared_t = false;
                 let mut last_bound_ds_t: Option<vk::DescriptorSet> = None;
                 for &(_, mesh_idx) in &self.transparent_scratch {
@@ -5362,11 +5988,12 @@ impl VulkanState {
                             last_bound_ds_t = Some(ds);
                         }
                     }
-                    let pc = PushConstants {
-                        model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
-                        normal_cols: self.last_mesh_normal_cols[mesh_idx],
-                        material_diffuse: info.material_diffuse,
-                    };
+                    let pc = self.push_constants_for_mesh(
+                        mesh_idx,
+                        self.last_mesh_matrices[mesh_idx],
+                        self.last_mesh_normal_cols[mesh_idx],
+                        info.material_diffuse,
+                    );
                     self.device.cmd_push_constants(
                         cmd,
                         lit_layout,
@@ -5395,6 +6022,178 @@ impl VulkanState {
 
             self.device.cmd_end_render_pass(cmd);
             self.capture_reflection_history(cmd, frame, image_index);
+
+            // Weighted blended OIT accumulation pass (B-097): draws transparent
+            // meshes unsorted into accum (RGBA16F) + revealage (R16F) against the
+            // read-only scene depth buffer.
+            if oit_active {
+                if let Some(post) = self.post_resources.as_ref() {
+                    let oit_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(post.oit_render_pass)
+                        .framebuffer(post.oit_framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: self.swapchain_extent,
+                        })
+                        .clear_values(&[
+                            vk::ClearValue {
+                                color: vk::ClearColorValue {
+                                    float32: [0.0, 0.0, 0.0, 0.0],
+                                },
+                            },
+                            vk::ClearValue {
+                                color: vk::ClearColorValue {
+                                    float32: [1.0, 0.0, 0.0, 0.0],
+                                },
+                            },
+                        ]);
+                    self.device
+                        .cmd_begin_render_pass(cmd, &oit_begin, vk::SubpassContents::INLINE);
+                    self.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                    self.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        post.oit_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline_layout,
+                        1,
+                        &[self.reflection_descriptor_sets[frame]],
+                        &[],
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline_layout,
+                        3,
+                        &[self.skin_descriptor_sets[frame]],
+                        &[],
+                    );
+                    let mut using_shared_oit = false;
+                    let mut last_bound_ds_oit: Option<vk::DescriptorSet> = None;
+                    for &(_, mesh_idx) in &self.transparent_scratch {
+                        let info = &mesh_infos[mesh_idx];
+                        if info.has_custom_buffers {
+                            if let Some(Some(custom)) = self.custom_mesh_buffers.get(mesh_idx) {
+                                self.device.cmd_bind_vertex_buffers(
+                                    cmd,
+                                    0,
+                                    &[custom.vertex_buffer],
+                                    &[0],
+                                );
+                                self.device.cmd_bind_index_buffer(
+                                    cmd,
+                                    custom.index_buffer,
+                                    0,
+                                    vk::IndexType::UINT32,
+                                );
+                                using_shared_oit = false;
+                            } else {
+                                continue;
+                            }
+                        } else if !using_shared_oit {
+                            self.device
+                                .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
+                            self.device.cmd_bind_index_buffer(
+                                cmd,
+                                self.index_buffer,
+                                0,
+                                vk::IndexType::UINT32,
+                            );
+                            using_shared_oit = true;
+                        }
+                        draw_calls += 1;
+                        visible_indices += info.index_count as usize;
+                        let ds = info
+                            .material_index
+                            .and_then(|mi| self.materials.get(mi))
+                            .and_then(|m| m.as_ref())
+                            .map(|m| m.descriptor_sets[frame])
+                            .or_else(|| {
+                                let mut tex_idx = info.texture_index.min(tex_len.saturating_sub(1));
+                                if self
+                                    .textures
+                                    .get(tex_idx)
+                                    .and_then(|t| t.as_ref())
+                                    .is_none()
+                                {
+                                    tex_idx = 0;
+                                }
+                                self.textures
+                                    .get(tex_idx)
+                                    .and_then(|t| t.as_ref())
+                                    .map(|t| t.descriptor_sets[frame])
+                            });
+                        if let Some(ds) = ds {
+                            if last_bound_ds_oit != Some(ds) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.pipeline_layout,
+                                    0,
+                                    &[ds, self.reflection_descriptor_sets[frame]],
+                                    &[],
+                                );
+                                last_bound_ds_oit = Some(ds);
+                            }
+                        }
+                        let pc = self.push_constants_for_mesh(
+                            mesh_idx,
+                            self.last_mesh_matrices[mesh_idx],
+                            self.last_mesh_normal_cols[mesh_idx],
+                            info.material_diffuse,
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.pipeline_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&pc),
+                        );
+                        let (inst_buf, inst_count) = self
+                            .instance_buffers
+                            .get(mesh_idx)
+                            .and_then(|o| o.as_ref())
+                            .map(|b| (b.buffer, b.count))
+                            .unwrap_or((self.default_instance_buffer, 1));
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
+                        self.device.cmd_draw_indexed(
+                            cmd,
+                            info.index_count,
+                            inst_count,
+                            info.first_index,
+                            0,
+                            0,
+                        );
+                    }
+                    self.device.cmd_end_render_pass(cmd);
+                }
+            }
+
+            // Compositor: bloom + half-res SSAO + OIT resolve compute passes (B-092, B-097).
+            if bloom_active || ssao_active || oit_active {
+                let hdr_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                let depth_src_image = self.ssr_depth_resolve_image.unwrap_or(self.depth_image);
+                if let Some(post) = self.post_resources.as_mut() {
+                    post.record(
+                        &self.device,
+                        cmd,
+                        frame,
+                        self.hdr_color_image,
+                        hdr_layout,
+                        depth_src_image,
+                        self.swapchain_extent,
+                        camera,
+                        bloom_active,
+                        ssao_active,
+                        oit_active,
+                    );
+                }
+            }
             // Compositor: the UI node controls whether editor overlays draw (B-091).
             let ui_pass_enabled = self
                 .post_chain
@@ -5428,7 +6227,11 @@ impl VulkanState {
         }
 
         let wait_semaphores = [self.image_available_semaphores[frame]];
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        // Wait at BOTH COLOR_ATTACHMENT_OUTPUT (direct swapchain render pass)
+        // and TRANSFER (HDR->swapchain blit and reflection history copy) (B-101).
+        let wait_stages = [
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
+        ];
         let render_finished = self.render_finished_semaphores[image_index as usize];
         let signal_semaphores = [render_finished];
         let command_buffers = [self.command_buffers[frame]];
@@ -5469,8 +6272,8 @@ impl VulkanState {
 
         self.current_frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
         let total_objects = mesh_infos.iter().filter(|m| m.alive).count();
-        // Compositor chain: report the implemented passes that actually ran (B-091).
-        let post_passes = plan_post_passes(
+        // Compositor chain: report the implemented passes that actually ran (B-091, B-092, B-097).
+        let mut post_passes: Vec<PostPass> = plan_post_passes(
             &self.post_chain,
             self.hdr_target,
             self.tonemapping_enabled,
@@ -5478,7 +6281,20 @@ impl VulkanState {
         )
         .into_iter()
         .filter(|p| is_post_pass_implemented(*p))
+        .filter(|p| match p {
+            PostPass::Bloom => bloom_active,
+            PostPass::Ssao => ssao_active,
+            PostPass::Oit => oit_active,
+            _ => true,
+        })
         .collect();
+        if oit_active && !post_passes.contains(&PostPass::Oit) {
+            let insert_at = post_passes
+                .iter()
+                .position(|&p| p == PostPass::Bloom || p == PostPass::Tonemap || p == PostPass::Ui)
+                .unwrap_or(post_passes.len());
+            post_passes.insert(insert_at, PostPass::Oit);
+        }
         Ok(RenderStats {
             visible_objects: draw_calls,
             total_objects,
@@ -5663,6 +6479,9 @@ impl Drop for VulkanState {
             if let Some(mem) = self.ssr_depth_resolve_memory.take() {
                 self.device.free_memory(mem, None);
             }
+            if let Some(mut post) = self.post_resources.take() {
+                post.destroy(&self.device);
+            }
             self.destroy_hdr_target();
             for (frame_idx, (buf, mem)) in self.forward_plus_buffers.iter().enumerate() {
                 if *buf != vk::Buffer::null() {
@@ -5681,6 +6500,28 @@ impl Drop for VulkanState {
                 .destroy_pipeline(self.forward_plus_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.forward_plus_pipeline_layout, None);
+            for (buf, mem, ptr) in self.skin_palette_buffers {
+                if buf != vk::Buffer::null() {
+                    if !ptr.is_null() {
+                        self.device.unmap_memory(mem);
+                    }
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
+            for (buf, mem, ptr) in self.skin_influence_buffers {
+                if buf != vk::Buffer::null() {
+                    if !ptr.is_null() {
+                        self.device.unmap_memory(mem);
+                    }
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
+            self.device
+                .destroy_descriptor_pool(self.skin_descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.skin_descriptor_set_layout, None);
             for (buf, mem, ptr) in self.auto_instance_buffers {
                 if buf != vk::Buffer::null() {
                     if !ptr.is_null() {
@@ -5722,6 +6563,10 @@ impl Drop for VulkanState {
 
             self.device.destroy_pipeline(self.blend_pipeline, None);
             self.device.destroy_pipeline(self.graphics_pipeline, None);
+            for entry in self.shader_permutation_cache.drain_values() {
+                self.device.destroy_shader_module(entry.frag_module, None);
+                self.device.destroy_shader_module(entry.vert_module, None);
+            }
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
@@ -6089,6 +6934,7 @@ impl VulkanState {
             self.descriptor_set_layout,
             self.reflection_descriptor_set_layout,
             self.ray_tracing.descriptor_set_layout,
+            self.skin_descriptor_set_layout,
             self.msaa_samples,
         )?;
         self.ray_tracing.pipeline_layout = layout;
@@ -6223,6 +7069,22 @@ impl RendererBackend for VulkanState {
 
     fn is_tonemapping_enabled(&self) -> bool {
         self.tonemapping_enabled
+    }
+
+    fn set_oit_enabled(&mut self, enabled: bool) {
+        self.oit_enabled = enabled;
+    }
+
+    fn is_oit_enabled(&self) -> bool {
+        self.oit_enabled
+    }
+
+    fn shader_permutation_cache_stats(&self) -> (usize, u64, u64) {
+        (
+            self.shader_permutation_cache.len(),
+            self.shader_permutation_cache.hits(),
+            self.shader_permutation_cache.misses(),
+        )
     }
 
     fn set_post_chain(&mut self, chain: &[PassNode]) {
@@ -6405,11 +7267,18 @@ impl RendererBackend for VulkanState {
             self.custom_mesh_buffers.push(Some(gpu_buf));
             self.instance_buffers.push(None);
             self.mesh_instance_cpu.push(None);
+            self.mesh_skin_influences.push(None);
+            self.mesh_skin_indices.push(0);
+            self.mesh_base_vertices.push(0);
+            self.skin_slot_ranges.push(None);
             self.last_mesh_matrices.push(transform);
             self.last_mesh_normal_cols.push(normal_cols);
         } else {
             self.retire_mesh_buffer(slot_idx);
             self.custom_mesh_buffers[slot_idx] = Some(gpu_buf);
+            if slot_idx < self.mesh_base_vertices.len() {
+                self.mesh_base_vertices[slot_idx] = 0;
+            }
             self.last_mesh_matrices[slot_idx] = transform;
             self.last_mesh_normal_cols[slot_idx] = normal_cols;
         }
@@ -6434,7 +7303,70 @@ impl RendererBackend for VulkanState {
         if let Some(slot) = self.mesh_instance_cpu.get_mut(slot_idx) {
             *slot = None;
         }
+        if let Some(slot) = self.mesh_skin_influences.get_mut(slot_idx) {
+            if slot.take().is_some() {
+                self.skin_influences_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+            }
+        }
+        if let Some(slot) = self.skin_slot_ranges.get_mut(slot_idx) {
+            *slot = None;
+        }
         self.ray_tracing.dirty = true;
+    }
+
+    fn set_mesh_skin_influences(
+        &mut self,
+        slot_idx: usize,
+        influences: &[crate::common::VertexSkinInfluence],
+    ) -> Result<(), RendererError> {
+        if self.mesh_skin_influences.len() <= slot_idx {
+            self.mesh_skin_influences.resize_with(slot_idx + 1, || None);
+        }
+        if self.mesh_skin_indices.len() <= slot_idx {
+            self.mesh_skin_indices.resize(slot_idx + 1, 0);
+        }
+        if self.skin_slot_ranges.len() <= slot_idx {
+            self.skin_slot_ranges.resize(slot_idx + 1, None);
+        }
+        if influences.is_empty() {
+            self.mesh_skin_influences[slot_idx] = None;
+            self.skin_slot_ranges[slot_idx] = None;
+        } else {
+            self.mesh_skin_influences[slot_idx] = Some(pack_skin_influences(influences));
+        }
+        self.skin_influences_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.shadow_dirty = true;
+        Ok(())
+    }
+
+    fn set_skin_palette(
+        &mut self,
+        skin_index: usize,
+        matrices: &[Mat4],
+    ) -> Result<(), RendererError> {
+        if matrices.len() > crate::common::MAX_SKIN_JOINTS {
+            return Err(RendererError::VulkanError(format!(
+                "Vulkan skin palette {} exceeds MAX_SKIN_JOINTS ({} > {})",
+                skin_index,
+                matrices.len(),
+                crate::common::MAX_SKIN_JOINTS
+            )));
+        }
+        if self.skin_palettes.len() <= skin_index {
+            self.skin_palettes.resize_with(skin_index + 1, Vec::new);
+        }
+        self.skin_palettes[skin_index] = matrices.to_vec();
+        self.skin_palettes_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.shadow_dirty = true;
+        Ok(())
+    }
+
+    fn set_mesh_skin_index(&mut self, slot_idx: usize, skin_index: usize) {
+        if self.mesh_skin_indices.len() <= slot_idx {
+            self.mesh_skin_indices.resize(slot_idx + 1, 0);
+        }
+        self.mesh_skin_indices[slot_idx] = skin_index;
+        self.shadow_dirty = true;
     }
 
     fn set_mesh_instances(
@@ -6565,6 +7497,8 @@ impl Renderer {
                 normal_slot: lookup(&mat.normal_texname, TextureColorSpace::Linear),
                 roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
                 metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
+                height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
+                parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
@@ -7011,6 +7945,42 @@ impl Renderer {
         .contains(&pass)
     }
 
+    /// Enables or disables the bloom compositor pass without reordering the chain (B-092).
+    pub fn set_bloom_enabled(&self, enabled: bool) -> bool {
+        self.set_post_pass_enabled(PostPass::Bloom, enabled)
+    }
+
+    /// Returns whether the bloom compositor pass is active for the current device state (B-092).
+    pub fn is_bloom_enabled(&self) -> bool {
+        self.is_post_pass_enabled(PostPass::Bloom)
+    }
+
+    /// Enables or disables the half-res SSAO compositor pass without reordering the chain (B-092).
+    pub fn set_ssao_enabled(&self, enabled: bool) -> bool {
+        self.set_post_pass_enabled(PostPass::Ssao, enabled)
+    }
+
+    /// Returns whether the half-res SSAO compositor pass is active for the current device state (B-092).
+    pub fn is_ssao_enabled(&self) -> bool {
+        self.is_post_pass_enabled(PostPass::Ssao)
+    }
+
+    /// Enable or disable weighted blended order-independent transparency (B-097).
+    /// When disabled (default), transparent meshes render back-to-front in the main pass.
+    pub fn set_oit_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_oit_enabled(enabled);
+    }
+
+    /// Returns whether weighted blended OIT is currently enabled (B-097).
+    pub fn is_oit_enabled(&self) -> bool {
+        self.backend.borrow().is_oit_enabled()
+    }
+
+    /// Returns `(cached_entries, hits, misses)` for the shader permutation cache (B-098).
+    pub fn shader_permutation_cache_stats(&self) -> (usize, u64, u64) {
+        self.backend.borrow().shader_permutation_cache_stats()
+    }
+
     /// Enable or disable Forward+ tile light culling (16x16 tile light lists).
     /// Default is enabled. Has no effect when no local lights are active.
     pub fn set_forward_plus_enabled(&self, enabled: bool) {
@@ -7336,6 +8306,8 @@ impl Renderer {
             normal_slot: self.resolve_optional_texture_slot(desc.normal_texture)?,
             roughness_slot: self.resolve_optional_texture_slot(desc.roughness_texture)?,
             metallic_slot: self.resolve_optional_texture_slot(desc.metallic_texture)?,
+            height_slot: self.resolve_optional_texture_slot(desc.height_texture)?,
+            parallax_enabled: desc.parallax_enabled,
             metallic_factor: desc.metallic_factor,
             roughness_factor: desc.roughness_factor,
             opacity: desc.opacity,
@@ -7710,6 +8682,89 @@ impl Renderer {
     pub fn mesh_instance_count(&self, id: MeshId) -> Option<usize> {
         let slot_idx = self.mesh_slots.validate(id.index, id.generation)?;
         Some(self.backend.borrow().mesh_instance_count(slot_idx))
+    }
+
+    /// Upload or replace per-vertex 4-bone skeletal skinning influences for a live mesh (`B-096`).
+    /// Passing an empty slice clears skinning and reverts the mesh to the unskinned fast path.
+    pub fn set_mesh_skin_influences(
+        &mut self,
+        id: MeshId,
+        influences: &[crate::common::VertexSkinInfluence],
+    ) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        self.backend
+            .borrow_mut()
+            .set_mesh_skin_influences(slot_idx, influences)
+    }
+
+    /// Clear skeletal skinning influences from a live mesh.
+    pub fn clear_mesh_skin_influences(&mut self, id: MeshId) -> Result<(), RendererError> {
+        self.set_mesh_skin_influences(id, &[])
+    }
+
+    /// Select which skin palette index (`0`, `1`, ...) a live skinned mesh reads from (`B-096`).
+    pub fn set_mesh_skin_index(&mut self, id: MeshId, skin_index: usize) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        self.backend
+            .borrow_mut()
+            .set_mesh_skin_index(slot_idx, skin_index);
+        Ok(())
+    }
+
+    /// Upload the joint matrix palette (`inverse(mesh_world) * joint_world * inverse_bind_matrix`)
+    /// for `skin_index`. Fails if `matrices.len() > quick3d::common::MAX_SKIN_JOINTS`.
+    pub fn set_skin_palette(
+        &mut self,
+        skin_index: usize,
+        matrices: &[Mat4],
+    ) -> Result<(), RendererError> {
+        self.backend
+            .borrow_mut()
+            .set_skin_palette(skin_index, matrices)
+    }
+
+    /// Clear a skin palette slot (reverts meshes referencing it to unskinned fallback).
+    pub fn clear_skin_palette(&mut self, skin_index: usize) -> Result<(), RendererError> {
+        self.set_skin_palette(skin_index, &[])
+    }
+
+    /// Upload both the per-vertex skin influences and current animated palette for a glTF mesh
+    /// from a [`crate::formats::GltfModel`] and evaluated [`SceneGraph`] (`B-064` / `B-096`).
+    #[cfg(feature = "format-gltf")]
+    pub fn upload_gltf_mesh_skin(
+        &mut self,
+        id: MeshId,
+        model: &crate::formats::GltfModel,
+        gltf_mesh_index: usize,
+        graph: &SceneGraph,
+    ) -> Result<(), RendererError> {
+        let mesh_skin = model
+            .mesh_skins
+            .get(gltf_mesh_index)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| {
+                RendererError::VulkanError(format!(
+                    "glTF mesh {gltf_mesh_index} has no skeletal skin data"
+                ))
+            })?;
+        let palette = model
+            .mesh_skin_palette(gltf_mesh_index, graph)
+            .ok_or_else(|| {
+                RendererError::VulkanError(format!(
+                    "failed to evaluate skin palette for glTF mesh {gltf_mesh_index}"
+                ))
+            })?;
+        let influences = mesh_skin.influences();
+        self.set_mesh_skin_index(id, mesh_skin.skin_index)?;
+        self.set_mesh_skin_influences(id, &influences)?;
+        self.set_skin_palette(mesh_skin.skin_index, &palette)?;
+        Ok(())
     }
 
     /// Render the scene using the provided `Shader`, `Camera`, and `Display`.
@@ -8294,14 +9349,17 @@ impl VulkanState {
         }
     }
 
-    /// Copies the resolved HDR scene into the swapchain image. The lit shader
-    /// has already tonemapped, so a plain scaled copy is sufficient; it also
-    /// transitions the swapchain image to PRESENT_SRC_KHR.
-    fn blit_hdr_to_swapchain(&self, cmd: vk::CommandBuffer, image_index: u32) {
+    /// Copies the resolved HDR scene into the swapchain image and transitions
+    /// the swapchain image from its tracked layout (`UNDEFINED` on first use,
+    /// `PRESENT_SRC_KHR` after present) to `TRANSFER_DST_OPTIMAL` and back to
+    /// `PRESENT_SRC_KHR` (B-101).
+    fn blit_hdr_to_swapchain(&mut self, cmd: vk::CommandBuffer, image_index: u32) {
         if !self.hdr_target {
             return;
         }
-        let dst = self.swapchain_images[image_index as usize];
+        let idx = image_index as usize;
+        let dst = self.swapchain_images[idx];
+        let dst_old_layout = self.swapchain_image_layouts[idx];
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
@@ -8320,7 +9378,7 @@ impl VulkanState {
                 .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
             vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .old_layout(dst_old_layout)
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -8332,7 +9390,7 @@ impl VulkanState {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -8395,7 +9453,7 @@ impl VulkanState {
                     .image(dst)
                     .subresource_range(range)
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ),
+                    .dst_access_mask(vk::AccessFlags::empty()),
             ];
             self.device.cmd_pipeline_barrier(
                 cmd,
@@ -8407,6 +9465,7 @@ impl VulkanState {
                 &restore,
             );
         }
+        self.swapchain_image_layouts[idx] = vk::ImageLayout::PRESENT_SRC_KHR;
     }
 }
 
@@ -8726,6 +9785,14 @@ impl VulkanState {
                 &[self.reflection_descriptor_sets[frame]],
                 &[],
             );
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.probe_pipeline_layout,
+                3,
+                &[self.skin_descriptor_sets[frame]],
+                &[],
+            );
             for (idx, info) in mesh_infos.iter().enumerate() {
                 if !info.alive || info.index_count == 0 {
                     continue;
@@ -8788,11 +9855,12 @@ impl VulkanState {
                         last_ds = Some(ds);
                     }
                 }
-                let pc = PushConstants {
-                    model: self.last_mesh_matrices[idx].to_cols_array_2d(),
-                    normal_cols: self.last_mesh_normal_cols[idx],
-                    material_diffuse: info.material_diffuse,
-                };
+                let pc = self.push_constants_for_mesh(
+                    idx,
+                    self.last_mesh_matrices[idx],
+                    self.last_mesh_normal_cols[idx],
+                    info.material_diffuse,
+                );
                 self.device.cmd_push_constants(
                     cmd,
                     self.probe_pipeline_layout,
@@ -8835,6 +9903,7 @@ impl VulkanState {
             self.hdr_format,
             self.depth_format,
             vk::SampleCountFlags::TYPE_1,
+            true,
         )?;
         let (face_image, face_memory, face_view) = create_image_and_view(
             &self.instance,
@@ -8861,6 +9930,7 @@ impl VulkanState {
             self.descriptor_set_layout,
             self.reflection_descriptor_set_layout,
             self.forward_plus_set_layout,
+            self.skin_descriptor_set_layout,
             vk::SampleCountFlags::TYPE_1,
             shader,
         )?;
@@ -9158,6 +10228,313 @@ fn create_reflection_descriptor_set_layout(
 /// Bindings for the tile light-cull compute set, matching
 /// `shaders/vulkan_light_cull.comp`: binding 0 = FrameUniforms UBO,
 /// binding 1 = tile light-list storage buffer.
+fn create_skin_descriptor_set_layout(
+    device: &ash::Device,
+) -> Result<vk::DescriptorSetLayout, RendererError> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::VERTEX),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::VERTEX),
+    ];
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    Ok(unsafe { device.create_descriptor_set_layout(&info, None)? })
+}
+
+#[allow(clippy::type_complexity)]
+fn create_skin_descriptor_resources(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+) -> Result<
+    (
+        vk::DescriptorSetLayout,
+        vk::DescriptorPool,
+        [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+        [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+        [usize; MAX_FRAMES_IN_FLIGHT],
+        [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+        [usize; MAX_FRAMES_IN_FLIGHT],
+    ),
+    RendererError,
+> {
+    let layout = create_skin_descriptor_set_layout(device)?;
+    let pool_sizes = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count((MAX_FRAMES_IN_FLIGHT * 2) as u32)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
+        .pool_sizes(&pool_sizes);
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
+    let layouts = [layout; MAX_FRAMES_IN_FLIGHT];
+    let alloc = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
+    let sets_vec = unsafe { device.allocate_descriptor_sets(&alloc)? };
+    let sets = [sets_vec[0], sets_vec[1]];
+
+    let init_pal_cap = crate::common::MAX_SKIN_JOINTS;
+    let init_pal_bytes = (init_pal_cap * std::mem::size_of::<[[f32; 4]; 4]>()) as vk::DeviceSize;
+    let identity_palette = vec![Mat4::IDENTITY.to_cols_array_2d(); init_pal_cap];
+
+    let init_inf_cap = 1usize;
+    let init_inf_bytes = (init_inf_cap * std::mem::size_of::<GpuSkinInfluence>()) as vk::DeviceSize;
+    let default_inf = [GpuSkinInfluence::default()];
+
+    let mut palette_buffers = [(vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()); MAX_FRAMES_IN_FLIGHT];
+    let mut influence_buffers = [(vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()); MAX_FRAMES_IN_FLIGHT];
+    for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let (pbuf, pmem) = create_buffer(
+            instance,
+            physical_device,
+            device,
+            init_pal_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let pptr = unsafe { device.map_memory(pmem, 0, init_pal_bytes, vk::MemoryMapFlags::empty())? }
+            as *mut u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::cast_slice::<_, u8>(&identity_palette).as_ptr(),
+                pptr,
+                init_pal_bytes as usize,
+            );
+        }
+        palette_buffers[i] = (pbuf, pmem, pptr);
+
+        let (ibuf, imem) = create_buffer(
+            instance,
+            physical_device,
+            device,
+            init_inf_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let iptr = unsafe { device.map_memory(imem, 0, init_inf_bytes, vk::MemoryMapFlags::empty())? }
+            as *mut u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::cast_slice::<_, u8>(&default_inf).as_ptr(),
+                iptr,
+                init_inf_bytes as usize,
+            );
+        }
+        influence_buffers[i] = (ibuf, imem, iptr);
+
+        update_skin_descriptor_set(device, sets[i], pbuf, ibuf);
+    }
+
+    Ok((
+        layout,
+        pool,
+        sets,
+        palette_buffers,
+        [init_pal_cap; MAX_FRAMES_IN_FLIGHT],
+        influence_buffers,
+        [init_inf_cap; MAX_FRAMES_IN_FLIGHT],
+    ))
+}
+
+fn update_skin_descriptor_set(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    palette_buffer: vk::Buffer,
+    influence_buffer: vk::Buffer,
+) {
+    let pal_info = [vk::DescriptorBufferInfo::default()
+        .buffer(palette_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let inf_info = [vk::DescriptorBufferInfo::default()
+        .buffer(influence_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&pal_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&inf_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+impl VulkanState {
+    #[inline]
+    fn is_mesh_skinned(&self, mesh_idx: usize) -> bool {
+        self.mesh_skin_influences
+            .get(mesh_idx)
+            .and_then(|o| o.as_ref())
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    #[inline]
+    fn push_constants_for_mesh(
+        &self,
+        mesh_idx: usize,
+        model: Mat4,
+        base_normal_cols: [[f32; 4]; 3],
+        material_diffuse: [f32; 4],
+    ) -> PushConstants {
+        let skin = self
+            .skin_slot_ranges
+            .get(mesh_idx)
+            .and_then(|o| *o)
+            .and_then(|(inf_offset, _inf_count)| {
+                let skin_idx = self.mesh_skin_indices.get(mesh_idx).copied().unwrap_or(0);
+                let palette = self.skin_palettes.get(skin_idx)?;
+                if palette.is_empty() {
+                    return None;
+                }
+                let palette_base = (skin_idx * crate::common::MAX_SKIN_JOINTS) as u32;
+                let base_vertex = self.mesh_base_vertices.get(mesh_idx).copied().unwrap_or(0);
+                let joint_count = palette.len().min(crate::common::MAX_SKIN_JOINTS) as u32;
+                Some((palette_base, inf_offset, base_vertex, joint_count))
+            });
+        PushConstants {
+            model: model.to_cols_array_2d(),
+            normal_cols: encode_skin_push_cols(base_normal_cols, skin),
+            material_diffuse,
+        }
+    }
+
+    /// Upload the current frame's skeletal skinning palette SSBO and (when dirty)
+    /// repacked per-vertex influence SSBO for `frame`. Old buffers are retired
+    /// via `retired_buffers[frame]` so in-flight GPU work is never overwritten.
+    fn sync_skin_buffers(&mut self, frame: usize) -> Result<(), RendererError> {
+        let mut need_desc_update = false;
+
+        if self.skin_influences_dirty[frame] {
+            let mut packed_inf: Vec<GpuSkinInfluence> = Vec::new();
+            let max_slots = self.mesh_skin_influences.len();
+            if self.skin_slot_ranges.len() < max_slots {
+                self.skin_slot_ranges.resize(max_slots, None);
+            }
+            for (slot_idx, slot) in self.mesh_skin_influences.iter().enumerate() {
+                if let Some(infs) = slot.as_ref().filter(|v| !v.is_empty()) {
+                    let offset = packed_inf.len() as u32;
+                    let count = infs.len() as u32;
+                    packed_inf.extend_from_slice(infs);
+                    self.skin_slot_ranges[slot_idx] = Some((offset, count));
+                } else {
+                    self.skin_slot_ranges[slot_idx] = None;
+                }
+            }
+            if packed_inf.is_empty() {
+                packed_inf.push(GpuSkinInfluence::default());
+            }
+            if packed_inf.len() > self.skin_influence_caps[frame] {
+                let new_cap = packed_inf.len().next_power_of_two().max(64);
+                let new_bytes =
+                    (new_cap * std::mem::size_of::<GpuSkinInfluence>()) as vk::DeviceSize;
+                let (new_buf, new_mem) = create_buffer(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    new_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?;
+                let new_ptr = unsafe {
+                    self.device
+                        .map_memory(new_mem, 0, new_bytes, vk::MemoryMapFlags::empty())?
+                } as *mut u8;
+                let (old_buf, old_mem, old_ptr) = self.skin_influence_buffers[frame];
+                if old_buf != vk::Buffer::null() {
+                    if !old_ptr.is_null() {
+                        unsafe { self.device.unmap_memory(old_mem) };
+                    }
+                    self.retired_buffers[frame].push(RetiredBuffer {
+                        buffer: old_buf,
+                        memory: old_mem,
+                    });
+                }
+                self.skin_influence_buffers[frame] = (new_buf, new_mem, new_ptr);
+                self.skin_influence_caps[frame] = new_cap;
+                need_desc_update = true;
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(&packed_inf);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.skin_influence_buffers[frame].2,
+                    bytes.len(),
+                );
+            }
+            self.skin_influences_dirty[frame] = false;
+        }
+
+        // Upload active skin palettes every frame so animated joint updates are always fresh.
+        if !self.skin_palettes.is_empty() || self.skin_palettes_dirty[frame] {
+            let (packed_pal, _counts) = pack_skin_palettes(&self.skin_palettes);
+            if packed_pal.len() > self.skin_palette_caps[frame] {
+                let new_cap = packed_pal
+                    .len()
+                    .next_power_of_two()
+                    .max(crate::common::MAX_SKIN_JOINTS);
+                let new_bytes =
+                    (new_cap * std::mem::size_of::<[[f32; 4]; 4]>()) as vk::DeviceSize;
+                let (new_buf, new_mem) = create_buffer(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    new_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?;
+                let new_ptr = unsafe {
+                    self.device
+                        .map_memory(new_mem, 0, new_bytes, vk::MemoryMapFlags::empty())?
+                } as *mut u8;
+                let (old_buf, old_mem, old_ptr) = self.skin_palette_buffers[frame];
+                if old_buf != vk::Buffer::null() {
+                    if !old_ptr.is_null() {
+                        unsafe { self.device.unmap_memory(old_mem) };
+                    }
+                    self.retired_buffers[frame].push(RetiredBuffer {
+                        buffer: old_buf,
+                        memory: old_mem,
+                    });
+                }
+                self.skin_palette_buffers[frame] = (new_buf, new_mem, new_ptr);
+                self.skin_palette_caps[frame] = new_cap;
+                need_desc_update = true;
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(&packed_pal);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.skin_palette_buffers[frame].2,
+                    bytes.len(),
+                );
+            }
+            self.skin_palettes_dirty[frame] = false;
+        }
+
+        if need_desc_update {
+            update_skin_descriptor_set(
+                &self.device,
+                self.skin_descriptor_sets[frame],
+                self.skin_palette_buffers[frame].0,
+                self.skin_influence_buffers[frame].0,
+            );
+        }
+        Ok(())
+    }
+}
+
 fn create_forward_plus_descriptor_layout(
     device: &ash::Device,
 ) -> Result<vk::DescriptorSetLayout, RendererError> {
@@ -9238,6 +10615,1588 @@ fn create_forward_plus_pipeline(
     Ok((layout, pipeline))
 }
 
+// ---------------------------------------------------------------------------
+// Bloom (threshold + downsample + separable Gaussian) and half-res SSAO (B-092)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct BloomDownsamplePushConstants {
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct BloomBlurPushConstants {
+    step_and_unused: [f32; 4],
+    weights0: [f32; 4],
+    weights1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct PostCompositePushConstants {
+    params: [f32; 4],
+    oit_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct SsaoUniforms {
+    proj: [[f32; 4]; 4],
+    inv_proj: [[f32; 4]; 4],
+    params: [f32; 4],
+    kernel: [[f32; 4]; SSAO_KERNEL_SIZE],
+}
+
+struct PostImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+}
+
+struct PostProcessResources {
+    bloom_config: BloomConfig,
+    ssao_config: SsaoConfig,
+    format: vk::Format,
+    sampler: vk::Sampler,
+    descriptor_pool: vk::DescriptorPool,
+
+    bloom_down_set_layout: vk::DescriptorSetLayout,
+    bloom_down_pipeline_layout: vk::PipelineLayout,
+    bloom_down_pipeline: vk::Pipeline,
+    bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+
+    bloom_blur_pipeline_layout: vk::PipelineLayout,
+    bloom_blur_pipeline: vk::Pipeline,
+    bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+    bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+
+    ssao_set_layout: vk::DescriptorSetLayout,
+    ssao_pipeline_layout: vk::PipelineLayout,
+    ssao_pipeline: vk::Pipeline,
+    ssao_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    ssao_uniform_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    ssao_kernel: [[f32; 4]; SSAO_KERNEL_SIZE],
+
+    composite_set_layout: vk::DescriptorSetLayout,
+    composite_pipeline_layout: vk::PipelineLayout,
+    composite_pipeline: vk::Pipeline,
+    composite_set: vk::DescriptorSet,
+
+    bloom_mips: Vec<PostImage>,
+    bloom_blur_temp: Vec<PostImage>,
+    ssao_image: PostImage,
+    scratch_image: PostImage,
+    oit_accum: PostImage,
+    oit_reveal: PostImage,
+    oit_render_pass: vk::RenderPass,
+    oit_framebuffer: vk::Framebuffer,
+    oit_pipeline: vk::Pipeline,
+    layouts_initialized: bool,
+}
+
+fn create_compute_pipeline_with_push(
+    device: &ash::Device,
+    spv_bytes: &[u8],
+    set_layout: vk::DescriptorSetLayout,
+    push_bytes: u32,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let module = create_shader_module(device, &words)?;
+    let entry = CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let set_layouts = [set_layout];
+    let push_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(push_bytes)];
+    let mut layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    if push_bytes > 0 {
+        layout_info = layout_info.push_constant_ranges(&push_ranges);
+    }
+    let layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
+    let info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    let pipeline = unsafe {
+        device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+            .map_err(|(_, e)| e)?[0]
+    };
+    unsafe { device.destroy_shader_module(module, None) };
+    Ok((layout, pipeline))
+}
+
+fn create_post_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent2D,
+    format: vk::Format,
+) -> Result<PostImage, RendererError> {
+    let safe_extent = vk::Extent2D {
+        width: extent.width.max(1),
+        height: extent.height.max(1),
+    };
+    let (image, memory, view) = create_image_and_view(
+        instance,
+        physical_device,
+        device,
+        safe_extent,
+        format,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    Ok(PostImage {
+        image,
+        memory,
+        view,
+        extent: safe_extent,
+    })
+}
+
+fn destroy_post_image(device: &ash::Device, img: &PostImage) {
+    unsafe {
+        device.destroy_image_view(img.view, None);
+        device.destroy_image(img.image, None);
+        device.free_memory(img.memory, None);
+    }
+}
+
+fn image_barrier(
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
+) -> vk::ImageMemoryBarrier<'static> {
+    vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+}
+
+impl PostProcessResources {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        depth_format: vk::Format,
+        hdr_color_view: vk::ImageView,
+        depth_src_view: vk::ImageView,
+        lit_pipeline_layout: vk::PipelineLayout,
+        vert_spv_words: &[u32],
+    ) -> Result<Self, RendererError> {
+        let props =
+            unsafe { instance.get_physical_device_format_properties(physical_device, format) };
+        let storage_ok = props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE);
+        if !storage_ok {
+            return Err(RendererError::VulkanError(format!(
+                "HDR format {format:?} lacks STORAGE_IMAGE support for post-processing"
+            )));
+        }
+
+        let bloom_config = BloomConfig::default();
+        let ssao_config = SsaoConfig::default();
+
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .max_lod(0.0);
+        let sampler = unsafe { device.create_sampler(&sampler_info, None)? };
+
+        let bloom_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let bloom_down_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bloom_bindings),
+                None,
+            )?
+        };
+        let (bloom_down_pipeline_layout, bloom_down_pipeline) = create_compute_pipeline_with_push(
+            device,
+            BLOOM_DOWNSAMPLE_SPV,
+            bloom_down_set_layout,
+            std::mem::size_of::<BloomDownsamplePushConstants>() as u32,
+        )?;
+        let (bloom_blur_pipeline_layout, bloom_blur_pipeline) = create_compute_pipeline_with_push(
+            device,
+            BLOOM_BLUR_SPV,
+            bloom_down_set_layout,
+            std::mem::size_of::<BloomBlurPushConstants>() as u32,
+        )?;
+
+        let ssao_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let ssao_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&ssao_bindings),
+                None,
+            )?
+        };
+        let (ssao_pipeline_layout, ssao_pipeline) =
+            create_compute_pipeline_with_push(device, SSAO_SPV, ssao_set_layout, 0)?;
+
+        let composite_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_count(BLOOM_MIP_LEVELS as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let composite_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&composite_bindings),
+                None,
+            )?
+        };
+        let (composite_pipeline_layout, composite_pipeline) = create_compute_pipeline_with_push(
+            device,
+            POST_COMPOSITE_SPV,
+            composite_set_layout,
+            std::mem::size_of::<PostCompositePushConstants>() as u32,
+        )?;
+
+        let total_sets = (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT + 1) as u32;
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(
+                    (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT + BLOOM_MIP_LEVELS + 4) as u32,
+                ),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(total_sets),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(MAX_FRAMES_IN_FLIGHT as u32),
+        ];
+        let descriptor_pool = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(total_sets)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?
+        };
+
+        let mut set_layouts = Vec::with_capacity(total_sets as usize);
+        set_layouts.extend(std::iter::repeat_n(bloom_down_set_layout, BLOOM_MIP_LEVELS * 3));
+        set_layouts.extend(std::iter::repeat_n(ssao_set_layout, MAX_FRAMES_IN_FLIGHT));
+        set_layouts.push(composite_set_layout);
+        let allocated = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(&set_layouts),
+            )?
+        };
+        let bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
+            allocated[0..BLOOM_MIP_LEVELS].try_into().unwrap();
+        let bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
+            allocated[BLOOM_MIP_LEVELS..BLOOM_MIP_LEVELS * 2]
+                .try_into()
+                .unwrap();
+        let bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
+            allocated[BLOOM_MIP_LEVELS * 2..BLOOM_MIP_LEVELS * 3]
+                .try_into()
+                .unwrap();
+        let ssao_base = BLOOM_MIP_LEVELS * 3;
+        let ssao_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[ssao_base..ssao_base + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .unwrap();
+        let composite_set = allocated[ssao_base + MAX_FRAMES_IN_FLIGHT];
+
+        let mut ssao_uniform_buffers = [
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+        ];
+        let ubo_size = std::mem::size_of::<SsaoUniforms>() as vk::DeviceSize;
+        for slot in &mut ssao_uniform_buffers {
+            let buffer = unsafe {
+                device.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(ubo_size)
+                        .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )?
+            };
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let mem_type = find_memory_type(
+                instance,
+                physical_device,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let memory = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )?
+            };
+            let ptr = unsafe {
+                device.bind_buffer_memory(buffer, memory, 0)?;
+                device.map_memory(memory, 0, ubo_size, vk::MemoryMapFlags::empty())? as *mut u8
+            };
+            *slot = (buffer, memory, ptr);
+        }
+
+        let kernel_vec = ssao_hemisphere_kernel(SSAO_KERNEL_SIZE);
+        let mut ssao_kernel = [[0.0f32; 4]; SSAO_KERNEL_SIZE];
+        for (dst, src) in ssao_kernel.iter_mut().zip(kernel_vec.iter()) {
+            *dst = [src[0], src[1], src[2], 0.0];
+        }
+
+        let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
+            Self::alloc_targets(instance, physical_device, device, extent, format)?;
+        let (oit_accum, oit_reveal) =
+            Self::alloc_oit_targets(instance, physical_device, device, extent)?;
+        let oit_render_pass = create_oit_render_pass(device, depth_format)?;
+        let oit_framebuffer = create_oit_framebuffer(
+            device,
+            oit_render_pass,
+            oit_accum.view,
+            oit_reveal.view,
+            depth_src_view,
+            extent,
+        )?;
+        let oit_pipeline =
+            create_oit_pipeline(device, oit_render_pass, lit_pipeline_layout, vert_spv_words)?;
+
+        let res = Self {
+            bloom_config,
+            ssao_config,
+            format,
+            sampler,
+            descriptor_pool,
+            bloom_down_set_layout,
+            bloom_down_pipeline_layout,
+            bloom_down_pipeline,
+            bloom_down_sets,
+            bloom_blur_pipeline_layout,
+            bloom_blur_pipeline,
+            bloom_blur_h_sets,
+            bloom_blur_v_sets,
+            ssao_set_layout,
+            ssao_pipeline_layout,
+            ssao_pipeline,
+            ssao_sets,
+            ssao_uniform_buffers,
+            ssao_kernel,
+            composite_set_layout,
+            composite_pipeline_layout,
+            composite_pipeline,
+            composite_set,
+            bloom_mips,
+            bloom_blur_temp,
+            ssao_image,
+            scratch_image,
+            oit_accum,
+            oit_reveal,
+            oit_render_pass,
+            oit_framebuffer,
+            oit_pipeline,
+            layouts_initialized: false,
+        };
+        res.write_descriptors(device, hdr_color_view, depth_src_view);
+        Ok(res)
+    }
+
+    fn alloc_oit_targets(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        extent: vk::Extent2D,
+    ) -> Result<(PostImage, PostImage), RendererError> {
+        let safe_extent = vk::Extent2D {
+            width: extent.width.max(1),
+            height: extent.height.max(1),
+        };
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+        let (acc_img, acc_mem, acc_view) = create_image_and_view(
+            instance,
+            physical_device,
+            device,
+            safe_extent,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::SampleCountFlags::TYPE_1,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let (rev_img, rev_mem, rev_view) = create_image_and_view(
+            instance,
+            physical_device,
+            device,
+            safe_extent,
+            vk::Format::R16_SFLOAT,
+            vk::SampleCountFlags::TYPE_1,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        Ok((
+            PostImage {
+                image: acc_img,
+                memory: acc_mem,
+                view: acc_view,
+                extent: safe_extent,
+            },
+            PostImage {
+                image: rev_img,
+                memory: rev_mem,
+                view: rev_view,
+                extent: safe_extent,
+            },
+        ))
+    }
+
+    fn alloc_targets(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<(Vec<PostImage>, Vec<PostImage>, PostImage, PostImage), RendererError> {
+        let chain = bloom_mip_chain(extent.width, extent.height, BLOOM_MIP_LEVELS);
+        let mut bloom_mips = Vec::with_capacity(chain.len());
+        let mut bloom_blur_temp = Vec::with_capacity(chain.len());
+        for (w, h) in chain {
+            let e = vk::Extent2D {
+                width: w,
+                height: h,
+            };
+            bloom_mips.push(create_post_image(instance, physical_device, device, e, format)?);
+            bloom_blur_temp.push(create_post_image(
+                instance,
+                physical_device,
+                device,
+                e,
+                format,
+            )?);
+        }
+        let (sw, sh) = ssao_extent(extent.width, extent.height);
+        let ssao_image = create_post_image(
+            instance,
+            physical_device,
+            device,
+            vk::Extent2D {
+                width: sw,
+                height: sh,
+            },
+            format,
+        )?;
+        let scratch_image = create_post_image(instance, physical_device, device, extent, format)?;
+        Ok((bloom_mips, bloom_blur_temp, ssao_image, scratch_image))
+    }
+
+    fn write_descriptors(
+        &self,
+        device: &ash::Device,
+        hdr_color_view: vk::ImageView,
+        depth_src_view: vk::ImageView,
+    ) {
+        for i in 0..BLOOM_MIP_LEVELS {
+            let down_src_view = if i == 0 {
+                hdr_color_view
+            } else {
+                self.bloom_mips[i - 1].view
+            };
+            let down_src_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(down_src_view)
+                .sampler(self.sampler)];
+            let down_dst_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::GENERAL)
+                .image_view(self.bloom_mips[i].view)];
+            let h_src_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(self.bloom_mips[i].view)
+                .sampler(self.sampler)];
+            let h_dst_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::GENERAL)
+                .image_view(self.bloom_blur_temp[i].view)];
+            let v_src_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(self.bloom_blur_temp[i].view)
+                .sampler(self.sampler)];
+            let v_dst_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::GENERAL)
+                .image_view(self.bloom_mips[i].view)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_down_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&down_src_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_down_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&down_dst_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_blur_h_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&h_src_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_blur_h_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&h_dst_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_blur_v_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&v_src_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.bloom_blur_v_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&v_dst_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+
+        let depth_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(depth_src_view)
+            .sampler(self.sampler)];
+        let ssao_dst_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::GENERAL)
+            .image_view(self.ssao_image.view)];
+        for frame in 0..MAX_FRAMES_IN_FLIGHT {
+            let ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.ssao_uniform_buffers[frame].0)
+                .offset(0)
+                .range(std::mem::size_of::<SsaoUniforms>() as vk::DeviceSize)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.ssao_sets[frame])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.ssao_sets[frame])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&ssao_dst_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.ssao_sets[frame])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&ubo_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+
+        let hdr_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(hdr_color_view)
+            .sampler(self.sampler)];
+        let bloom_infos: Vec<vk::DescriptorImageInfo> = self
+            .bloom_mips
+            .iter()
+            .map(|mip| {
+                vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image_view(mip.view)
+                    .sampler(self.sampler)
+            })
+            .collect();
+        let ssao_read_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(self.ssao_image.view)
+            .sampler(self.sampler)];
+        let scratch_dst_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::GENERAL)
+            .image_view(self.scratch_image.view)];
+        let oit_accum_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(self.oit_accum.view)
+            .sampler(self.sampler)];
+        let oit_reveal_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(self.oit_reveal.view)
+            .sampler(self.sampler)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&hdr_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&bloom_infos),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&ssao_read_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&scratch_dst_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&oit_accum_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&oit_reveal_info),
+        ];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        hdr_color_view: vk::ImageView,
+        depth_src_view: vk::ImageView,
+    ) -> Result<(), RendererError> {
+        for img in self.bloom_mips.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        for img in self.bloom_blur_temp.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        destroy_post_image(device, &self.ssao_image);
+        destroy_post_image(device, &self.scratch_image);
+        unsafe { device.destroy_framebuffer(self.oit_framebuffer, None) };
+        destroy_post_image(device, &self.oit_accum);
+        destroy_post_image(device, &self.oit_reveal);
+        let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
+            Self::alloc_targets(instance, physical_device, device, extent, format)?;
+        let (oit_accum, oit_reveal) =
+            Self::alloc_oit_targets(instance, physical_device, device, extent)?;
+        let oit_framebuffer = create_oit_framebuffer(
+            device,
+            self.oit_render_pass,
+            oit_accum.view,
+            oit_reveal.view,
+            depth_src_view,
+            extent,
+        )?;
+        self.format = format;
+        self.bloom_mips = bloom_mips;
+        self.bloom_blur_temp = bloom_blur_temp;
+        self.ssao_image = ssao_image;
+        self.scratch_image = scratch_image;
+        self.oit_accum = oit_accum;
+        self.oit_reveal = oit_reveal;
+        self.oit_framebuffer = oit_framebuffer;
+        self.layouts_initialized = false;
+        self.write_descriptors(device, hdr_color_view, depth_src_view);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        hdr_color_image: vk::Image,
+        hdr_layout: vk::ImageLayout,
+        depth_src_image: vk::Image,
+        extent: vk::Extent2D,
+        camera: &Camera,
+        bloom_active: bool,
+        ssao_active: bool,
+        oit_active: bool,
+    ) {
+        let active_mips = self.bloom_config.mip_levels.clamp(1, BLOOM_MIP_LEVELS);
+        let init_needed = !self.layouts_initialized;
+
+        // Transition HDR color target into shader-read for bloom/composite.
+        let hdr_to_read = [image_barrier(
+            hdr_color_image,
+            vk::ImageAspectFlags::COLOR,
+            hdr_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        )];
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &hdr_to_read,
+            );
+        }
+
+        // First-use initialization so every descriptor bound by composite sits in a valid layout.
+        if init_needed {
+            let mut init_barriers = Vec::with_capacity(self.bloom_mips.len() * 2 + 1);
+            for mip in &self.bloom_mips {
+                init_barriers.push(image_barrier(
+                    mip.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ));
+            }
+            for tmp in &self.bloom_blur_temp {
+                init_barriers.push(image_barrier(
+                    tmp.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ));
+            }
+            init_barriers.push(image_barrier(
+                self.ssao_image.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::SHADER_READ,
+            ));
+            if !oit_active {
+                init_barriers.push(image_barrier(
+                    self.oit_accum.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ));
+                init_barriers.push(image_barrier(
+                    self.oit_reveal.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ));
+            }
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &init_barriers,
+                );
+            }
+            self.layouts_initialized = true;
+        }
+
+        // Half-resolution depth-based SSAO pass.
+        if ssao_active {
+            let proj = vulkan_clip_matrix() * Mat4::from_cols_array_2d(&camera.projection_matrix);
+            let inv_proj = proj.inverse();
+            let ubo = SsaoUniforms {
+                proj: proj.to_cols_array_2d(),
+                inv_proj: inv_proj.to_cols_array_2d(),
+                params: [
+                    self.ssao_config.radius,
+                    self.ssao_config.bias,
+                    self.ssao_config.intensity,
+                    self.ssao_config.power,
+                ],
+                kernel: self.ssao_kernel,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&ubo as *const SsaoUniforms).cast::<u8>(),
+                    self.ssao_uniform_buffers[frame].2,
+                    std::mem::size_of::<SsaoUniforms>(),
+                );
+            }
+            let begin_barriers = [
+                image_barrier(
+                    depth_src_image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                ),
+                image_barrier(
+                    self.ssao_image.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_WRITE,
+                ),
+            ];
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &begin_barriers,
+                );
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.ssao_pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.ssao_pipeline_layout,
+                    0,
+                    &[self.ssao_sets[frame]],
+                    &[],
+                );
+                device.cmd_dispatch(
+                    cmd,
+                    self.ssao_image.extent.width.div_ceil(8),
+                    self.ssao_image.extent.height.div_ceil(8),
+                    1,
+                );
+                let end_barriers = [
+                    image_barrier(
+                        self.ssao_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                    image_barrier(
+                        depth_src_image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &end_barriers,
+                );
+            }
+        }
+
+        // Bloom threshold + downsample chain + separable 9-tap Gaussian blur.
+        if bloom_active {
+            let w = gaussian_kernel_5_weights(self.bloom_config.blur_sigma);
+            for i in 0..active_mips {
+                let mip_ext = self.bloom_mips[i].extent;
+                let gx = mip_ext.width.div_ceil(8);
+                let gy = mip_ext.height.div_ceil(8);
+                let down_pc = BloomDownsamplePushConstants {
+                    params: [
+                        self.bloom_config.threshold,
+                        self.bloom_config.knee,
+                        if i == 0 { 1.0 } else { 0.0 },
+                        0.0,
+                    ],
+                };
+                unsafe {
+                    let to_general = [image_barrier(
+                        self.bloom_mips[i].image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::SHADER_WRITE,
+                    )];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_general,
+                    );
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.bloom_down_pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.bloom_down_pipeline_layout,
+                        0,
+                        &[self.bloom_down_sets[i]],
+                        &[],
+                    );
+                    device.cmd_push_constants(
+                        cmd,
+                        self.bloom_down_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&down_pc),
+                    );
+                    device.cmd_dispatch(cmd, gx, gy, 1);
+
+                    // Downsample output is read by both the next mip and the horizontal blur.
+                    let to_read = [image_barrier(
+                        self.bloom_mips[i].image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    )];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_read,
+                    );
+                }
+            }
+
+            for i in 0..active_mips {
+                let mip_ext = self.bloom_mips[i].extent;
+                let gx = mip_ext.width.div_ceil(8);
+                let gy = mip_ext.height.div_ceil(8);
+                let h_pc = BloomBlurPushConstants {
+                    step_and_unused: [1.0 / mip_ext.width.max(1) as f32, 0.0, 0.0, 0.0],
+                    weights0: [w[0], w[1], w[2], w[3]],
+                    weights1: [w[4], 0.0, 0.0, 0.0],
+                };
+                let v_pc = BloomBlurPushConstants {
+                    step_and_unused: [0.0, 1.0 / mip_ext.height.max(1) as f32, 0.0, 0.0],
+                    weights0: [w[0], w[1], w[2], w[3]],
+                    weights1: [w[4], 0.0, 0.0, 0.0],
+                };
+                unsafe {
+                    let h_begin = [image_barrier(
+                        self.bloom_blur_temp[i].image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::SHADER_WRITE,
+                    )];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &h_begin,
+                    );
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.bloom_blur_pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.bloom_blur_pipeline_layout,
+                        0,
+                        &[self.bloom_blur_h_sets[i]],
+                        &[],
+                    );
+                    device.cmd_push_constants(
+                        cmd,
+                        self.bloom_blur_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&h_pc),
+                    );
+                    device.cmd_dispatch(cmd, gx, gy, 1);
+
+                    let v_begin = [
+                        image_barrier(
+                            self.bloom_blur_temp[i].image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        ),
+                        image_barrier(
+                            self.bloom_mips[i].image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::ImageLayout::GENERAL,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::AccessFlags::SHADER_WRITE,
+                        ),
+                    ];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &v_begin,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.bloom_blur_pipeline_layout,
+                        0,
+                        &[self.bloom_blur_v_sets[i]],
+                        &[],
+                    );
+                    device.cmd_push_constants(
+                        cmd,
+                        self.bloom_blur_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&v_pc),
+                    );
+                    device.cmd_dispatch(cmd, gx, gy, 1);
+
+                    let v_end = [image_barrier(
+                        self.bloom_mips[i].image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    )];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &v_end,
+                    );
+                }
+            }
+        }
+
+        // Composite onto scratch, copy back to HDR color target, and restore layout.
+        let comp_pc = PostCompositePushConstants {
+            params: [
+                self.bloom_config.intensity,
+                active_mips as f32,
+                if bloom_active { 1.0 } else { 0.0 },
+                if ssao_active { 1.0 } else { 0.0 },
+            ],
+            oit_params: [if oit_active { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        unsafe {
+            let scratch_begin = [image_barrier(
+                self.scratch_image.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::SHADER_WRITE,
+            )];
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &scratch_begin,
+            );
+            device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.composite_pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.composite_pipeline_layout,
+                0,
+                &[self.composite_set],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.composite_pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&comp_pc),
+            );
+            device.cmd_dispatch(
+                cmd,
+                extent.width.div_ceil(8),
+                extent.height.div_ceil(8),
+                1,
+            );
+
+            let copy_begin = [
+                image_barrier(
+                    self.scratch_image.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::SHADER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                ),
+                image_barrier(
+                    hdr_color_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ),
+            ];
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &copy_begin,
+            );
+            let copy = [vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })];
+            device.cmd_copy_image(
+                cmd,
+                self.scratch_image.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                hdr_color_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            let restore = [image_barrier(
+                hdr_color_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                hdr_layout,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            )];
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &restore,
+            );
+        }
+    }
+
+    fn destroy(&mut self, device: &ash::Device) {
+        for img in self.bloom_mips.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        for img in self.bloom_blur_temp.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        destroy_post_image(device, &self.ssao_image);
+        destroy_post_image(device, &self.scratch_image);
+        unsafe {
+            device.destroy_pipeline(self.oit_pipeline, None);
+            device.destroy_framebuffer(self.oit_framebuffer, None);
+            device.destroy_render_pass(self.oit_render_pass, None);
+        }
+        destroy_post_image(device, &self.oit_accum);
+        destroy_post_image(device, &self.oit_reveal);
+        for (buf, mem, ptr) in self.ssao_uniform_buffers {
+            if buf != vk::Buffer::null() {
+                unsafe {
+                    if !ptr.is_null() {
+                        device.unmap_memory(mem);
+                    }
+                    device.destroy_buffer(buf, None);
+                    device.free_memory(mem, None);
+                }
+            }
+        }
+        unsafe {
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_pipeline(self.composite_pipeline, None);
+            device.destroy_pipeline_layout(self.composite_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.composite_set_layout, None);
+            device.destroy_pipeline(self.ssao_pipeline, None);
+            device.destroy_pipeline_layout(self.ssao_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.ssao_set_layout, None);
+            device.destroy_pipeline(self.bloom_blur_pipeline, None);
+            device.destroy_pipeline_layout(self.bloom_blur_pipeline_layout, None);
+            device.destroy_pipeline(self.bloom_down_pipeline, None);
+            device.destroy_pipeline_layout(self.bloom_down_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.bloom_down_set_layout, None);
+            device.destroy_sampler(self.sampler, None);
+        }
+    }
+}
+
+fn create_oit_render_pass(
+    device: &ash::Device,
+    depth_format: vk::Format,
+) -> Result<vk::RenderPass, RendererError> {
+    let attachments = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R16G16B16A16_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R16_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ];
+    let color_refs = [
+        vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        },
+        vk::AttachmentReference {
+            attachment: 1,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    let depth_ref = vk::AttachmentReference {
+        attachment: 2,
+        layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_refs)
+        .depth_stencil_attachment(&depth_ref)];
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            )
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+            ),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpass)
+        .dependencies(&deps);
+    Ok(unsafe { device.create_render_pass(&info, None)? })
+}
+
+fn create_oit_framebuffer(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    accum_view: vk::ImageView,
+    reveal_view: vk::ImageView,
+    depth_view: vk::ImageView,
+    extent: vk::Extent2D,
+) -> Result<vk::Framebuffer, RendererError> {
+    let attachments = [accum_view, reveal_view, depth_view];
+    let info = vk::FramebufferCreateInfo::default()
+        .render_pass(render_pass)
+        .attachments(&attachments)
+        .width(extent.width.max(1))
+        .height(extent.height.max(1))
+        .layers(1);
+    Ok(unsafe { device.create_framebuffer(&info, None)? })
+}
+
+fn create_oit_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    pipeline_layout: vk::PipelineLayout,
+    vert_spv_words: &[u32],
+) -> Result<vk::Pipeline, RendererError> {
+    let frag_words: Vec<u32> = VULKAN_OIT_FRAG_SPV
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let vert_mod = create_shader_module(device, vert_spv_words)?;
+    let frag_mod = create_shader_module(device, &frag_words)?;
+    let entry_name = CString::new("main").unwrap();
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(&entry_name),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(&entry_name),
+    ];
+
+    let binding_desc = [
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<VertexPbr>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default()
+            .binding(1)
+            .stride(std::mem::size_of::<InstanceData>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attr_descs = [
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(1)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(12),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(2)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(24),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(3)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(4)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(5)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(16),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(6)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(1)
+            .location(7)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(48),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&binding_desc)
+        .vertex_attribute_descriptions(&attr_descs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let blend_attachments = [
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ZERO)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_COLOR)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::R),
+    ];
+    let color_blending =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_state)
+        .layout(pipeline_layout)
+        .render_pass(render_pass)
+        .subpass(0);
+    let res = unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            .map_err(|(_, e)| RendererError::from(e))
+    };
+    unsafe {
+        device.destroy_shader_module(vert_mod, None);
+        device.destroy_shader_module(frag_mod, None);
+    }
+    Ok(res?[0])
+}
+
 fn write_probe_binding(
     device: &ash::Device,
     descriptor_sets: &[vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
@@ -9313,7 +12272,13 @@ fn create_main_render_pass(
     color_format: vk::Format,
     depth_format: vk::Format,
     msaa_samples: vk::SampleCountFlags,
+    hdr_target: bool,
 ) -> Result<vk::RenderPass, RendererError> {
+    let color_final_layout = if hdr_target {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    } else {
+        vk::ImageLayout::PRESENT_SRC_KHR
+    };
     let use_msaa = msaa_samples != vk::SampleCountFlags::TYPE_1;
     let color_ref = [vk::AttachmentReference::default()
         .attachment(0)
@@ -9369,7 +12334,7 @@ fn create_main_render_pass(
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+                .final_layout(color_final_layout),
             vk::AttachmentDescription2::default()
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -9435,7 +12400,7 @@ fn create_main_render_pass(
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+                .final_layout(color_final_layout),
             vk::AttachmentDescription::default()
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -9463,7 +12428,13 @@ fn create_overlay_render_pass(
     color_format: vk::Format,
     depth_format: vk::Format,
     msaa_samples: vk::SampleCountFlags,
+    hdr_target: bool,
 ) -> Result<vk::RenderPass, RendererError> {
+    let color_layout = if hdr_target {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    } else {
+        vk::ImageLayout::PRESENT_SRC_KHR
+    };
     let use_msaa = msaa_samples != vk::SampleCountFlags::TYPE_1;
     let color_ref = [vk::AttachmentReference::default()
         .attachment(0)
@@ -9518,8 +12489,8 @@ fn create_overlay_render_pass(
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+                .initial_layout(color_layout)
+                .final_layout(color_layout),
             vk::AttachmentDescription2::default()
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -9590,8 +12561,8 @@ fn create_overlay_render_pass(
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+                .initial_layout(color_layout)
+                .final_layout(color_layout),
             vk::AttachmentDescription::default()
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -9698,9 +12669,19 @@ fn create_main_descriptor_set_layout(
             .descriptor_count(1)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(HEIGHT_TEXTURE_BINDING)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
     ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     Ok(unsafe { device.create_descriptor_set_layout(&info, None)? })
+}
+
+struct CachedShaderModules {
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
 }
 
 fn create_shader_module(
@@ -9711,17 +12692,55 @@ fn create_shader_module(
     Ok(unsafe { device.create_shader_module(&info, None)? })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_main_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
     descriptor_set_layout: vk::DescriptorSetLayout,
     reflection_set_layout: vk::DescriptorSetLayout,
     forward_plus_set_layout: vk::DescriptorSetLayout,
+    skin_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
     shader: &Shader,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
-    let frag_mod = create_shader_module(device, &shader.fragment_spv)?;
+    let frag_mod = match create_shader_module(device, &shader.fragment_spv) {
+        Ok(m) => m,
+        Err(err) => {
+            unsafe { device.destroy_shader_module(vert_mod, None) };
+            return Err(err);
+        }
+    };
+    let result = create_main_pipeline_with_modules(
+        device,
+        render_pass,
+        descriptor_set_layout,
+        reflection_set_layout,
+        forward_plus_set_layout,
+        skin_set_layout,
+        msaa_samples,
+        vert_mod,
+        frag_mod,
+    );
+    unsafe {
+        device.destroy_shader_module(frag_mod, None);
+        device.destroy_shader_module(vert_mod, None);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_main_pipeline_with_modules(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    reflection_set_layout: vk::DescriptorSetLayout,
+    forward_plus_set_layout: vk::DescriptorSetLayout,
+    skin_set_layout: vk::DescriptorSetLayout,
+    msaa_samples: vk::SampleCountFlags,
+    vert_mod: vk::ShaderModule,
+    frag_mod: vk::ShaderModule,
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
     let entry_name = CString::new("main").unwrap();
 
     let stages = [
@@ -9841,6 +12860,7 @@ fn create_main_pipeline(
         descriptor_set_layout,
         reflection_set_layout,
         forward_plus_set_layout,
+        skin_set_layout,
     ];
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -9886,11 +12906,6 @@ fn create_main_pipeline(
             .map_err(|(_, e)| RendererError::from(e))?
     };
 
-    unsafe {
-        device.destroy_shader_module(frag_mod, None);
-        device.destroy_shader_module(vert_mod, None);
-    }
-
     Ok((pipeline_layout, pipelines[0], pipelines[1]))
 }
 
@@ -9900,6 +12915,7 @@ fn create_rt_pipelines(
     descriptor_set_layout: vk::DescriptorSetLayout,
     reflection_set_layout: vk::DescriptorSetLayout,
     rt_set_layout: vk::DescriptorSetLayout,
+    skin_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
     let shader = Shader::default_vulkan().map_err(RendererError::ShaderError)?;
@@ -10015,7 +13031,12 @@ fn create_rt_pipelines(
         .depth_write_enable(false)
         .depth_compare_op(vk::CompareOp::LESS);
 
-    let set_layouts = [descriptor_set_layout, reflection_set_layout, rt_set_layout];
+    let set_layouts = [
+        descriptor_set_layout,
+        reflection_set_layout,
+        rt_set_layout,
+        skin_set_layout,
+    ];
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
@@ -10115,6 +13136,7 @@ fn create_shadow_graphics_pipeline(
     device: &ash::Device,
     shadow_render_pass: vk::RenderPass,
     shadow_ds_layout: vk::DescriptorSetLayout,
+    skin_set_layout: vk::DescriptorSetLayout,
     shader: &Shader,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.shadow_vertex_spv)?;
@@ -10214,7 +13236,7 @@ fn create_shadow_graphics_pipeline(
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
         .size(std::mem::size_of::<PushConstants>() as u32)];
-    let pipeline_set_layouts = [shadow_ds_layout];
+    let pipeline_set_layouts = [shadow_ds_layout, skin_set_layout];
     let layout_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&pipeline_set_layouts)
         .push_constant_ranges(&push_ranges);
@@ -10248,6 +13270,7 @@ fn create_shadow_pipeline(
     device: &ash::Device,
     shadow_render_pass: vk::RenderPass,
     descriptor_pool: vk::DescriptorPool,
+    skin_set_layout: vk::DescriptorSetLayout,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     shader: &Shader,
 ) -> Result<
@@ -10287,8 +13310,13 @@ fn create_shadow_pipeline(
         unsafe { device.update_descriptor_sets(&write, &[]) };
     }
 
-    let (shadow_pipeline_layout, shadow_pipeline) =
-        create_shadow_graphics_pipeline(device, shadow_render_pass, shadow_ds_layout, shader)?;
+    let (shadow_pipeline_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
+        device,
+        shadow_render_pass,
+        shadow_ds_layout,
+        skin_set_layout,
+        shader,
+    )?;
 
     Ok((
         shadow_ds_layout,
@@ -11220,6 +14248,7 @@ fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Opti
 /// Binding of the local shadow cube-array sampler in the lit descriptor set
 /// (set 0). Bindings 0..6 are already allocated; this is the next free slot.
 pub(crate) const LOCAL_SHADOW_BINDING: u32 = 7;
+pub(crate) const HEIGHT_TEXTURE_BINDING: u32 = 8;
 
 #[allow(clippy::too_many_arguments)]
 fn write_pbr_descriptor_sets(
@@ -11232,6 +14261,7 @@ fn write_pbr_descriptor_sets(
     normal_view: vk::ImageView,
     roughness_view: vk::ImageView,
     metallic_view: vk::ImageView,
+    height_view: vk::ImageView,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     material_ubo: vk::Buffer,
     local_shadow_view: vk::ImageView,
@@ -11256,6 +14286,10 @@ fn write_pbr_descriptor_sets(
     let metal_info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(metallic_view)
+        .sampler(shared_sampler)];
+    let height_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(height_view)
         .sampler(shared_sampler)];
     let mat_ubo_info = [vk::DescriptorBufferInfo::default()
         .buffer(material_ubo)
@@ -11312,6 +14346,11 @@ fn write_pbr_descriptor_sets(
                 .dst_binding(LOCAL_SHADOW_BINDING)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&local_shadow_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(HEIGHT_TEXTURE_BINDING)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&height_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
     }
@@ -11569,6 +14608,7 @@ fn upload_rgba_textures_batch(
             shadow_sampler,
             view,
             default_normal_view,
+            view,
             view,
             view,
             frame_ubo_buffers,
@@ -12367,6 +15407,8 @@ unsafe fn build_material_desc_from_ffi(
         normal_texture: opt_texture_id(normal_idx, normal_gen),
         roughness_texture: opt_texture_id(rough_idx, rough_gen),
         metallic_texture: opt_texture_id(metal_idx, metal_gen),
+        height_texture: None,
+        parallax_enabled: false,
         metallic_factor,
         roughness_factor,
         opacity,
@@ -12906,6 +15948,92 @@ mod tests {
     }
 
     #[test]
+    fn test_gpu_skin_influence_layout_and_packing() {
+        use crate::common::{skin_vertex, VertexSkinInfluence, MAX_SKIN_JOINTS};
+
+        assert_eq!(std::mem::size_of::<GpuSkinInfluence>(), 32);
+        assert_eq!(std::mem::align_of::<GpuSkinInfluence>(), 4);
+
+        let src = [
+            VertexSkinInfluence {
+                joints: [0, 2, 1, 3],
+                weights: [0.5, 0.25, 0.25, 0.0],
+            },
+            VertexSkinInfluence::default(),
+        ];
+        let packed = pack_skin_influences(&src);
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].joints, [0, 2, 1, 3]);
+        assert_eq!(packed[0].weights, [0.5, 0.25, 0.25, 0.0]);
+        assert_eq!(packed[1].joints, [0, 0, 0, 0]);
+        assert_eq!(packed[1].weights, [1.0, 0.0, 0.0, 0.0]);
+
+        // Empty palette produces one identity-padded MAX_SKIN_JOINTS block.
+        let (empty_pal, empty_counts) = pack_skin_palettes(&[]);
+        assert_eq!(empty_pal.len(), MAX_SKIN_JOINTS);
+        assert!(empty_counts.is_empty());
+        assert_eq!(empty_pal[0], Mat4::IDENTITY.to_cols_array_2d());
+        assert_eq!(empty_pal[MAX_SKIN_JOINTS - 1], Mat4::IDENTITY.to_cols_array_2d());
+
+        // Non-empty palette packs matrices and pads trailing entries with identity.
+        let j0 = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let j1 = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let (pal, counts) = pack_skin_palettes(&[vec![j0, j1]]);
+        assert_eq!(counts, vec![2]);
+        assert_eq!(pal.len(), MAX_SKIN_JOINTS);
+        assert_eq!(pal[0], j0.to_cols_array_2d());
+        assert_eq!(pal[1], j1.to_cols_array_2d());
+        assert_eq!(pal[2], Mat4::IDENTITY.to_cols_array_2d());
+
+        // Packed layout agrees identically with CPU reference skinning math.
+        let palette = [j0, j1];
+        let (ref_pos, ref_norm) = skin_vertex(
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            src[0].joints,
+            src[0].weights,
+            &palette,
+        );
+        let mut blended = Mat4::ZERO;
+        let mut wsum = 0.0f32;
+        for i in 0..4 {
+            let w = packed[0].weights[i];
+            let j = packed[0].joints[i] as usize;
+            if w > 0.0 && j < counts[0] as usize {
+                blended += Mat4::from_cols_array_2d(&pal[j]) * w;
+                wsum += w;
+            }
+        }
+        let skin_mat = blended * (1.0 / wsum);
+        let gpu_pos = (skin_mat * glam::Vec4::new(0.0, 1.0, 0.0, 1.0)).truncate();
+        let gpu_norm = (Mat3::from_mat4(skin_mat) * Vec3::new(1.0, 0.0, 0.0)).normalize();
+        assert!((gpu_pos - Vec3::from(ref_pos)).length() < 1e-5);
+        assert!((gpu_norm - Vec3::from(ref_norm)).length() < 1e-5);
+    }
+
+    #[test]
+    fn test_encode_skin_push_cols_fallback_and_offsets() {
+        let base = compute_normal_matrix_cols(Mat4::IDENTITY);
+        let unskinned = encode_skin_push_cols(base, None);
+        assert_eq!(unskinned[0][3], 0.0);
+        assert_eq!(unskinned[1][3], 0.0);
+        assert_eq!(unskinned[2][3], 0.0);
+
+        // Shared buffer mesh starting at vertex 1234 with influences at offset 500.
+        let shared = encode_skin_push_cols(base, Some((128, 500, 1234, 24)));
+        assert_eq!(shared[0][3], 129.0);
+        assert_eq!(shared[1][3], -734.0);
+        assert_eq!(shared[2][3], 24.0);
+        // Simulate shader index math for local vertex 7:
+        let gl_vertex_index = 1234i32 + 7;
+        assert_eq!(shared[1][3] as i32 + gl_vertex_index, 507);
+        // Normal xyz columns remain untouched.
+        assert_eq!(shared[0][0], 1.0);
+        assert_eq!(shared[1][1], 1.0);
+        assert_eq!(shared[2][2], 1.0);
+    }
+
+    #[test]
     fn test_classify_swapchain_extent() {
         let ext = vk::Extent2D {
             width: 1280,
@@ -13013,7 +16141,7 @@ mod tests {
 
     #[test]
     fn test_pbr_uniforms_and_camera_pos_extraction() {
-        assert_eq!(std::mem::size_of::<MaterialUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<MaterialUniforms>(), 64);
         assert_eq!(std::mem::size_of::<LightUniforms>(), 64);
         assert_eq!(
             std::mem::size_of::<LocalShadowUniforms>(),
@@ -13386,6 +16514,8 @@ mod tests {
             normal_texture: Some(tid_normal),
             roughness_texture: Some(tid_rough),
             metallic_texture: Some(tid_metal),
+            height_texture: None,
+            parallax_enabled: false,
             metallic_factor: 1.0,
             roughness_factor: 0.4,
             opacity: 0.8,
@@ -13444,6 +16574,8 @@ mod tests {
             normal_slot: Some(2),
             roughness_slot: Some(3),
             metallic_slot: Some(4),
+            height_slot: Some(5),
+            parallax_enabled: true,
             metallic_factor: 1.0,
             roughness_factor: 0.35,
             opacity: 0.9,
@@ -13455,17 +16587,22 @@ mod tests {
         assert_eq!(u.pbr_params, [1.0, 0.35, 0.9, 0.45]);
         assert_eq!(u.uv_transform, [2.0, 4.0, 0.25, -0.5]);
         assert_eq!(u.map_flags, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            u.parallax_params,
+            [1.0, crate::common::DEFAULT_PARALLAX_SCALE, 1.0, 0.0]
+        );
         assert_eq!(resolved.to_material_diffuse(), [0.5, 0.6, 0.7, 0.0]);
     }
 
     #[test]
     fn test_compositor_chain_normalization_and_planning() {
-        // Default chain runs lit → ssr → bloom → tonemap → ui in order.
+        // Default chain runs lit → ssao → ssr → bloom → tonemap → ui in order.
         let chain = default_post_chain();
         assert_eq!(
             chain.iter().map(|n| n.pass).collect::<Vec<_>>(),
             vec![
                 PostPass::Lit,
+                PostPass::Ssao,
                 PostPass::Ssr,
                 PostPass::Bloom,
                 PostPass::Tonemap,
@@ -13502,24 +16639,28 @@ mod tests {
             plan,
             vec![
                 PostPass::Lit,
+                PostPass::Ssao,
                 PostPass::Ssr,
                 PostPass::Bloom,
                 PostPass::Tonemap,
                 PostPass::Ui
             ]
         );
-        // Tonemap requires an HDR target plus tonemapping; SSR requires reflections.
+        // Tonemap, Bloom, and SSAO require an HDR target; SSR requires reflections.
         let plan_no_hdr = plan_post_passes(&chain, false, true, true);
         assert!(!plan_no_hdr.contains(&PostPass::Tonemap));
+        assert!(!plan_no_hdr.contains(&PostPass::Bloom));
+        assert!(!plan_no_hdr.contains(&PostPass::Ssao));
         let plan_no_refl = plan_post_passes(&chain, true, true, false);
         assert!(!plan_no_refl.contains(&PostPass::Ssr));
         // Disabling a node keeps its position but removes it from the plan.
-        chain[1] = chain[1].with_enabled(false);
+        chain[2] = chain[2].with_enabled(false); // Ssr
         let plan_disabled = plan_post_passes(&chain, true, true, true);
         assert_eq!(
             plan_disabled,
             vec![
                 PostPass::Lit,
+                PostPass::Ssao,
                 PostPass::Bloom,
                 PostPass::Tonemap,
                 PostPass::Ui
@@ -13529,17 +16670,143 @@ mod tests {
         // Name round-trip and unknown names.
         for pass in [
             PostPass::Lit,
+            PostPass::Ssao,
             PostPass::Ssr,
             PostPass::Bloom,
             PostPass::Tonemap,
             PostPass::Ui,
         ] {
             assert_eq!(PostPass::from_name(pass.as_str()), Some(pass));
+            assert!(
+                is_post_pass_implemented(pass),
+                "{pass:?} must be implemented after B-092"
+            );
         }
+        assert_eq!(PostPass::from_name("ao"), Some(PostPass::Ssao));
         assert_eq!(PostPass::from_name("nope"), None);
-        // Bloom is chainable but not yet implemented (B-092).
-        assert!(!is_post_pass_implemented(PostPass::Bloom));
-        assert!(is_post_pass_implemented(PostPass::Lit));
+    }
+
+    #[test]
+    fn test_bloom_config_mip_chain_and_threshold_math() {
+        let cfg = BloomConfig::default();
+        assert!(cfg.threshold > 0.0);
+        assert!(cfg.intensity >= 0.0);
+        assert_eq!(cfg.mip_levels, BLOOM_MIP_LEVELS);
+
+        // Half-res level 0, halving per level, clamped to 1x1.
+        assert_eq!(
+            bloom_mip_chain(1280, 720, 5),
+            vec![(640, 360), (320, 180), (160, 90), (80, 45), (40, 22)]
+        );
+        assert_eq!(bloom_mip_chain(0, 0, 0), vec![(1, 1)]);
+        assert_eq!(bloom_mip_chain(4, 4, 99).len(), BLOOM_MIP_LEVELS);
+        assert!(bloom_mip_chain(4, 4, 99).iter().all(|&(w, h)| w >= 1 && h >= 1));
+
+        // Soft-knee luminance threshold: zero well below knee, monotonic above.
+        assert_eq!(bloom_threshold_weight(0.0, 1.0, 0.5), 0.0);
+        assert_eq!(bloom_threshold_weight(0.4, 1.0, 0.5), 0.0);
+        assert_eq!(bloom_threshold_weight(f32::NAN, 1.0, 0.5), 0.0);
+        let w_knee = bloom_threshold_weight(1.0, 1.0, 0.5);
+        let w_mid = bloom_threshold_weight(1.5, 1.0, 0.5);
+        let w_hi = bloom_threshold_weight(4.0, 1.0, 0.5);
+        assert!(w_knee > 0.0 && w_knee < w_mid && w_mid < w_hi && w_hi <= 1.0);
+    }
+
+    #[test]
+    fn test_gaussian_kernel_weights_normalized_and_symmetric() {
+        let w = gaussian_kernel_5_weights(2.0);
+        let total = w[0] + 2.0 * (w[1] + w[2] + w[3] + w[4]);
+        assert!((total - 1.0).abs() < 1e-5, "kernel sum was {total}");
+        assert!(w[0] > w[1] && w[1] > w[2] && w[2] > w[3] && w[3] > w[4] && w[4] > 0.0);
+
+        // Smaller sigma concentrates more energy at the center tap.
+        let sharp = gaussian_kernel_5_weights(0.5);
+        assert!(sharp[0] > w[0]);
+        let sharp_total = sharp[0] + 2.0 * (sharp[1] + sharp[2] + sharp[3] + sharp[4]);
+        assert!((sharp_total - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_ssao_extent_and_hemisphere_kernel() {
+        assert_eq!(ssao_extent(1280, 720), (640, 360));
+        assert_eq!(ssao_extent(1281, 721), (641, 361));
+        assert_eq!(ssao_extent(0, 0), (1, 1));
+
+        let k = ssao_hemisphere_kernel(SSAO_KERNEL_SIZE);
+        assert_eq!(k.len(), SSAO_KERNEL_SIZE);
+        for s in &k {
+            let v = Vec3::from_array(*s);
+            assert!(v.z >= 0.0, "sample must lie in +Z hemisphere: {s:?}");
+            let len = v.length();
+            assert!(len > 0.0 && len <= 1.0001, "sample len out of range: {len}");
+        }
+        // Determinism + quadratic bias toward origin.
+        assert_eq!(k, ssao_hemisphere_kernel(SSAO_KERNEL_SIZE));
+        let first_len = Vec3::from_array(k[0]).length();
+        let last_len = Vec3::from_array(k[SSAO_KERNEL_SIZE - 1]).length();
+        assert!(first_len < last_len);
+    }
+
+    #[test]
+    fn test_post_shaders_spirv_valid() {
+        for (name, bytes) in [
+            ("bloom_downsample.comp", BLOOM_DOWNSAMPLE_SPV),
+            ("bloom_blur.comp", BLOOM_BLUR_SPV),
+            ("ssao.comp", SSAO_SPV),
+            ("post_composite.comp", POST_COMPOSITE_SPV),
+            ("vulkan_oit.frag", VULKAN_OIT_FRAG_SPV),
+        ] {
+            assert!(!bytes.is_empty() && bytes.len() % 4 == 0, "{name} invalid size");
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(magic, 0x0723_0203, "{name} missing SPIR-V magic");
+        }
+    }
+
+    #[test]
+    fn test_oit_weight_order_independence_and_resolve() {
+        let bg = [0.2, 0.4, 0.6];
+        // Empty buffers preserve background exactly.
+        assert_eq!(oit_resolve_pixel(bg, [0.0; 4], 1.0), bg);
+
+        // Single fragment matches standard Porter-Duff over.
+        let (acc1, rev1) = oit_accumulate_fragments(&[([1.0, 0.0, 0.0], 0.5, 5.0)]);
+        assert!((rev1 - 0.5).abs() < 1e-6);
+        let out1 = oit_resolve_pixel(bg, acc1, rev1);
+        assert!((out1[0] - 0.6).abs() < 1e-5);
+        assert!((out1[1] - 0.2).abs() < 1e-5);
+        assert!((out1[2] - 0.3).abs() < 1e-5);
+
+        // Opaque fragment fully replaces background.
+        let (acc_op, rev_op) = oit_accumulate_fragments(&[([0.1, 0.9, 0.2], 1.0, 2.0)]);
+        assert!(rev_op.abs() < 1e-6);
+        let out_op = oit_resolve_pixel(bg, acc_op, rev_op);
+        for c in 0..3 {
+            assert!((out_op[c] - [0.1, 0.9, 0.2][c]).abs() < 1e-5);
+        }
+
+        // Order independence: reversing/permuting fragments produces the same result.
+        let fwd = [
+            ([1.0, 0.2, 0.1], 0.4, 2.0),
+            ([0.1, 0.9, 0.3], 0.6, 8.0),
+            ([0.2, 0.3, 1.0], 0.3, 25.0),
+        ];
+        let rev = [fwd[2], fwd[0], fwd[1]];
+        let (af, rf) = oit_accumulate_fragments(&fwd);
+        let (ar, rr) = oit_accumulate_fragments(&rev);
+        let of = oit_resolve_pixel(bg, af, rf);
+        let or = oit_resolve_pixel(bg, ar, rr);
+        assert!((rf - rr).abs() < 1e-6);
+        for c in 0..3 {
+            assert!((of[c] - or[c]).abs() < 1e-5, "channel {c}: {of:?} vs {or:?}");
+        }
+
+        // Nearer fragments carry higher weight than farther fragments of equal alpha.
+        let w_near = oit_weight(1.0, 0.5);
+        let w_far = oit_weight(40.0, 0.5);
+        assert!(w_near > w_far);
+        assert!(w_near.is_finite() && w_far.is_finite());
+        assert!(oit_weight(0.0, 1.0) <= 3000.0);
+        assert!(oit_weight(1e6, 1.0) >= 1e-2);
     }
 
     #[test]

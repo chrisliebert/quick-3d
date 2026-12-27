@@ -27,6 +27,14 @@ struct VertexPbr {
     packed_float4 tangent;
 };
 
+// Mirrors Rust `#[repr(C)] common::VertexSkinInfluence` (24 bytes, 4-byte aligned)
+// and `common::MAX_SKIN_JOINTS` for 4-bone linear blend skinning (B-064 / B-096).
+constant uint MAX_SKIN_JOINTS = 128u;
+struct VertexSkinInfluence {
+    ushort joints[4];
+    float weights[4];
+};
+
 struct FrameUniforms {
     float4x4 projection;
     float4x4 view;
@@ -57,7 +65,7 @@ struct DrawBlock {
     float4 diffuse;       // offset 128 (rgb = diffuse, a = hasCustomTexture)
 };
 
-// Mirrors renderer.rs `MaterialUniforms` (48 bytes).
+// Mirrors renderer.rs `MaterialUniforms` (64 bytes).
 struct MaterialUniforms {
     // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
     float4 pbrParams;
@@ -65,6 +73,8 @@ struct MaterialUniforms {
     float4 uvTransform;
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     float4 mapFlags;
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    float4 parallaxParams;
 };
 
 struct VertexOut {
@@ -410,6 +420,14 @@ struct VertexPbr {
     packed_float3 normal;
     packed_float2 texcoord;
     packed_float4 tangent;
+};
+
+// Mirrors Rust `#[repr(C)] common::VertexSkinInfluence` (24 bytes, 4-byte aligned)
+// and `common::MAX_SKIN_JOINTS` for 4-bone linear blend skinning (B-064 / B-096).
+constant uint MAX_SKIN_JOINTS = 128u;
+struct VertexSkinInfluence {
+    ushort joints[4];
+    float weights[4];
 };
 
 struct FrameUniforms {

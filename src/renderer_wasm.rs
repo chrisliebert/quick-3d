@@ -207,19 +207,23 @@ pub struct RenderStats {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PostPass {
     Lit,
+    Ssao,
     Ssr,
+    Oit,
     Bloom,
     Tonemap,
     Ui,
 }
 
 impl PostPass {
-    /// Stable pass identifier (`"lit"`, `"ssr"`, `"bloom"`, `"tonemap"`, `"ui"`).
+    /// Stable pass identifier (`"lit"`, `"ssao"`, `"ssr"`, `"oit"`, `"bloom"`, `"tonemap"`, `"ui"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             PostPass::Lit => "lit",
+            PostPass::Ssao => "ssao",
             PostPass::Ssr => "ssr",
+            PostPass::Oit => "oit",
             PostPass::Bloom => "bloom",
             PostPass::Tonemap => "tonemap",
             PostPass::Ui => "ui",
@@ -231,7 +235,9 @@ impl PostPass {
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "lit" | "lighting" | "gbuffer" => Some(PostPass::Lit),
+            "ssao" | "ao" | "ambient_occlusion" => Some(PostPass::Ssao),
             "ssr" | "reflections" => Some(PostPass::Ssr),
+            "oit" | "transparency" => Some(PostPass::Oit),
             "bloom" => Some(PostPass::Bloom),
             "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
             "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
@@ -239,9 +245,11 @@ impl PostPass {
         }
     }
 
-    const ALL: [PostPass; 5] = [
+    const ALL: [PostPass; 7] = [
         PostPass::Lit,
+        PostPass::Ssao,
         PostPass::Ssr,
+        PostPass::Oit,
         PostPass::Bloom,
         PostPass::Tonemap,
         PostPass::Ui,
@@ -254,6 +262,8 @@ impl PostPass {
             PostPass::Bloom => 4,
             PostPass::Tonemap => 8,
             PostPass::Ui => 16,
+            PostPass::Ssao => 32,
+            PostPass::Oit => 64,
         }
     }
 }
@@ -271,10 +281,10 @@ impl PostPassSet {
         Self(0)
     }
 
-    /// The default compositor chain: lit → SSR → bloom → tonemap → UI.
+    /// The default compositor chain: lit → SSAO → SSR → bloom → tonemap → UI.
     #[must_use]
     pub const fn default_chain() -> Self {
-        Self(1 | 2 | 4 | 8 | 16)
+        Self(1 | 2 | 4 | 8 | 16 | 32)
     }
 
     /// Adds `pass` to the set.
@@ -300,7 +310,7 @@ impl PostPassSet {
         self.0 == 0
     }
 
-    /// Passes in canonical `Lit → Ssr → Bloom → Tonemap → Ui` order.
+    /// Passes in canonical `Lit → Ssao → Ssr → Bloom → Tonemap → Ui` order.
     #[must_use]
     pub fn iter(self) -> impl Iterator<Item = PostPass> {
         PostPass::ALL.into_iter().filter(move |p| self.contains(*p))
@@ -423,6 +433,8 @@ pub struct ResolvedMaterial {
     pub normal_slot: Option<usize>,
     pub roughness_slot: Option<usize>,
     pub metallic_slot: Option<usize>,
+    pub height_slot: Option<usize>,
+    pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub opacity: f32,

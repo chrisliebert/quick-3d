@@ -3,6 +3,109 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+enum ShaderCompiler {
+    Glslc(PathBuf),
+    GlslangValidator(PathBuf),
+}
+
+fn find_in_path_or_sdk(name: &str) -> Option<PathBuf> {
+    if let Ok(sdk) = env::var("VULKAN_SDK") {
+        let exe = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        let candidate = Path::new(&sdk).join("Bin").join(&exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let candidate = Path::new(&sdk).join("bin").join(&exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(status) = Command::new(name).arg("--version").output() {
+        if status.status.success() {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+fn find_shader_compiler() -> ShaderCompiler {
+    if let Some(path) = find_in_path_or_sdk("glslc") {
+        return ShaderCompiler::Glslc(path);
+    }
+    if let Some(path) = find_in_path_or_sdk("glslangValidator") {
+        return ShaderCompiler::GlslangValidator(path);
+    }
+    panic!(
+        "No GLSL-to-SPIR-V compiler found. Install `glslc` (shaderc / Vulkan SDK) \
+         or `glslangValidator` (glslang-tools) and ensure it is on PATH or VULKAN_SDK is set."
+    );
+}
+
+fn compile_shaders() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let shaders_dir = manifest_dir.join("shaders");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let out_shaders_dir = out_dir.join("shaders");
+    fs::create_dir_all(&out_shaders_dir).expect("failed to create OUT_DIR/shaders");
+
+    println!("cargo:rerun-if-changed={}", shaders_dir.display());
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+
+    let mut sources: Vec<PathBuf> = fs::read_dir(&shaders_dir)
+        .expect("failed to read shaders/")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("vert" | "frag" | "comp")
+            )
+        })
+        .collect();
+    sources.sort();
+
+    let compiler = find_shader_compiler();
+    for src in sources {
+        println!("cargo:rerun-if-changed={}", src.display());
+        let file_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("non-UTF-8 shader filename");
+        let dst = out_shaders_dir.join(format!("{file_name}.spv"));
+
+        let output = match &compiler {
+            ShaderCompiler::Glslc(exe) => Command::new(exe)
+                .arg("--target-env=vulkan1.2")
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst)
+                .output(),
+            ShaderCompiler::GlslangValidator(exe) => Command::new(exe)
+                .arg("-V")
+                .arg("--target-env")
+                .arg("vulkan1.2")
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst)
+                .output(),
+        }
+        .unwrap_or_else(|err| panic!("failed to run shader compiler on {}: {err}", src.display()));
+
+        if !output.status.success() {
+            panic!(
+                "shader compilation failed for {}:\nstdout:\n{}\nstderr:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
 
 fn generate_quick3d_header() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -69,4 +172,5 @@ fn generate_quick3d_header() {
 
 fn main() {
     generate_quick3d_header();
+    compile_shaders();
 }

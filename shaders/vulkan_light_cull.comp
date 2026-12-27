@@ -68,15 +68,15 @@ void main() {
     float height = max(ubo.viewport.y, 1.0);
     float x0 = (float(tileX) * float(TILE_SIZE)) / width * 2.0 - 1.0;
     float x1 = (min(float(tileX + 1u) * float(TILE_SIZE), width)) / width * 2.0 - 1.0;
-    // Screen y grows downward while NDC y grows upward.
+    // Screen y grows downward while NDC y grows upward (so y0 > y1).
     float y0 = 1.0 - (float(tileY) * float(TILE_SIZE)) / height * 2.0;
     float y1 = 1.0 - (min(float(tileY + 1u) * float(TILE_SIZE), height)) / height * 2.0;
 
     vec4 planes[6];
     planes[0] = m[0] - m[3] * x0;       // left:   x >= x0
     planes[1] = m[3] * x1 - m[0];       // right:  x <= x1
-    planes[2] = m[1] - m[3] * y0;       // bottom: y >= y0
-    planes[3] = m[3] * y1 - m[1];       // top:    y <= y1
+    planes[2] = m[1] - m[3] * y1;       // bottom: y >= y1
+    planes[3] = m[3] * y0 - m[1];       // top:    y <= y0
     planes[4] = m[2];                   // near:   z >= 0
     planes[5] = m[3] - m[2];            // far:    z <= 1
 

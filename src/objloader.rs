@@ -386,6 +386,19 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
                 }
             })
             .unwrap_or_default();
+        let height_texname = m
+            .unknown_param
+            .get("disp")
+            .map(|s| s.as_str())
+            .or_else(|| m.unknown_param.get("map_Bump").map(|s| s.as_str()))
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
+            .unwrap_or_default();
 
         let opacity = m.dissolve.unwrap_or(1.0).clamp(0.0, 1.0);
         let alpha_mode = if opacity < 0.999 {
@@ -412,6 +425,7 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
         mat.normal_texname = normal_texname;
         mat.roughness_texname = roughness_texname;
         mat.metallic_texname = metallic_texname;
+        mat.height_texname = height_texname;
         mat.metallic_factor = metallic_factor;
         mat.roughness_factor = roughness_factor;
         mat.opacity = opacity;

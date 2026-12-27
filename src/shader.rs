@@ -1,5 +1,6 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
+use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "sqlite")]
 use std::ffi::CStr;
 use std::fs;
@@ -9,11 +10,11 @@ use std::path::Path;
 #[cfg(feature = "sqlite")]
 use crate::dbloader::{DBLoader, DBLoaderError};
 
-const DEFAULT_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan.vert.spv");
-const DEFAULT_FRAG_SPV: &[u8] = include_bytes!("../shaders/vulkan.frag.spv");
-const DEFAULT_SHADOW_VERT_SPV: &[u8] = include_bytes!("../shaders/vulkan_shadow_depth.vert.spv");
-const DEFAULT_SKYBOX_VERT_SPV: &[u8] = include_bytes!("../shaders/skybox.vert.spv");
-const DEFAULT_SKYBOX_FRAG_SPV: &[u8] = include_bytes!("../shaders/skybox.frag.spv");
+const DEFAULT_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan.vert.spv"));
+const DEFAULT_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan.frag.spv"));
+const DEFAULT_SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_shadow_depth.vert.spv"));
+const DEFAULT_SKYBOX_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/skybox.vert.spv"));
+const DEFAULT_SKYBOX_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/skybox.frag.spv"));
 
 /// Errors produced when loading or validating Vulkan shaders.
 #[derive(Debug)]
@@ -123,6 +124,166 @@ impl Shader {
         shader.vertex_source = vertex_source;
         shader.fragment_source = fragment_source;
         Ok(shader)
+    }
+}
+
+/// Default maximum number of cached shader permutations.
+pub const DEFAULT_SHADER_PERMUTATION_CACHE_CAPACITY: usize = 64;
+
+/// Cache key describing a runtime shader permutation (B-098):
+/// `(light_count, shadow_cascade_count, ray_tracing_enabled, tonemap_enabled)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShaderPermutationKey {
+    /// Active local light count, clamped to `0..=16`.
+    pub light_count: u8,
+    /// Active directional shadow cascade count, clamped to `1..=3`.
+    pub shadow_cascade_count: u8,
+    /// Whether hardware ray tracing is enabled.
+    pub ray_tracing_enabled: bool,
+    /// Whether ACES tonemapping is enabled.
+    pub tonemap_enabled: bool,
+}
+
+impl ShaderPermutationKey {
+    /// Build a normalized permutation key with bounds matching the renderer uniforms.
+    #[must_use]
+    pub fn new(
+        light_count: usize,
+        shadow_cascade_count: u32,
+        ray_tracing_enabled: bool,
+        tonemap_enabled: bool,
+    ) -> Self {
+        Self {
+            light_count: light_count.min(16) as u8,
+            shadow_cascade_count: shadow_cascade_count.clamp(1, 3) as u8,
+            ray_tracing_enabled,
+            tonemap_enabled,
+        }
+    }
+}
+
+/// Bounded LRU cache mapping [`ShaderPermutationKey`] to compiled shader entries
+/// (e.g. `vk::ShaderModule` pairs) so runtime toggles reuse compiled shaders
+/// without reloading SPIR-V.
+#[derive(Debug)]
+pub struct ShaderPermutationCache<V> {
+    max_entries: usize,
+    entries: HashMap<ShaderPermutationKey, V>,
+    /// Recency order: front = least recently used, back = most recently used.
+    order: VecDeque<ShaderPermutationKey>,
+    hits: u64,
+    misses: u64,
+}
+
+impl<V> ShaderPermutationCache<V> {
+    /// Create a cache with the given capacity (minimum 1).
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Create a cache using [`DEFAULT_SHADER_PERMUTATION_CACHE_CAPACITY`].
+    #[must_use]
+    pub fn with_default_capacity() -> Self {
+        Self::new(DEFAULT_SHADER_PERMUTATION_CACHE_CAPACITY)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    #[must_use]
+    pub fn contains(&self, key: &ShaderPermutationKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn touch(&mut self, key: ShaderPermutationKey) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    /// Look up an entry, updating LRU recency and hit/miss counters.
+    pub fn get(&mut self, key: &ShaderPermutationKey) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.hits += 1;
+            self.touch(*key);
+            self.entries.get(key)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Insert or replace an entry, returning any displaced/evicted value so GPU
+    /// callers can destroy its handles cleanly.
+    pub fn insert(
+        &mut self,
+        key: ShaderPermutationKey,
+        value: V,
+    ) -> Option<(ShaderPermutationKey, V)> {
+        if let Some(old) = self.entries.insert(key, value) {
+            self.touch(key);
+            return Some((key, old));
+        }
+        let evicted = if self.entries.len() > self.max_entries {
+            self.order
+                .pop_front()
+                .and_then(|old_key| self.entries.remove(&old_key).map(|v| (old_key, v)))
+        } else {
+            None
+        };
+        self.order.push_back(key);
+        evicted
+    }
+
+    /// Remove a specific entry from the cache.
+    pub fn remove(&mut self, key: &ShaderPermutationKey) -> Option<V> {
+        let removed = self.entries.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    /// Drain all cached values (for explicit GPU cleanup on shutdown or shader swap).
+    pub fn drain_values(&mut self) -> Vec<V> {
+        self.order.clear();
+        self.entries.drain().map(|(_, v)| v).collect()
+    }
+}
+
+impl<V> Default for ShaderPermutationCache<V> {
+    fn default() -> Self {
+        Self::with_default_capacity()
     }
 }
 
@@ -253,4 +414,54 @@ pub unsafe extern "C" fn shader_source_is_valid(
     let vertex = unsafe { std::ffi::CStr::from_ptr(vertex_cstr).to_string_lossy() };
     let fragment = unsafe { std::ffi::CStr::from_ptr(fragment_cstr).to_string_lossy() };
     Shader::from_source(&vertex, &fragment).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shader_permutation_key_clamping_and_equality() {
+        let a = ShaderPermutationKey::new(99, 0, true, false);
+        let b = ShaderPermutationKey::new(16, 1, true, false);
+        assert_eq!(a, b);
+        assert_eq!(a.light_count, 16);
+        assert_eq!(a.shadow_cascade_count, 1);
+
+        let c = ShaderPermutationKey::new(2, 9, false, true);
+        assert_eq!(c.shadow_cascade_count, 3);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_shader_permutation_cache_hits_misses_and_lru_eviction() {
+        let mut cache = ShaderPermutationCache::new(2);
+        let k1 = ShaderPermutationKey::new(0, 1, false, true);
+        let k2 = ShaderPermutationKey::new(4, 3, false, true);
+        let k3 = ShaderPermutationKey::new(4, 3, true, true);
+
+        assert!(cache.get(&k1).is_none());
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.misses(), 1);
+
+        assert!(cache.insert(k1, "m1").is_none());
+        assert!(cache.insert(k2, "m2").is_none());
+        assert_eq!(cache.len(), 2);
+
+        // Accessing k1 refreshes it, so k2 becomes the LRU entry.
+        assert_eq!(cache.get(&k1), Some(&"m1"));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+
+        let evicted = cache.insert(k3, "m3");
+        assert_eq!(evicted, Some((k2, "m2")));
+        assert!(cache.contains(&k1));
+        assert!(!cache.contains(&k2));
+        assert!(cache.contains(&k3));
+
+        // Draining empties the cache and returns all remaining entries for cleanup.
+        let drained = cache.drain_values();
+        assert_eq!(drained.len(), 2);
+        assert!(cache.is_empty());
+    }
 }

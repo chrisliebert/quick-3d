@@ -62,6 +62,7 @@ layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
 layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
 layout(set = 0, binding = 5) uniform sampler2D metallicTex;
+layout(set = 0, binding = 8) uniform sampler2D heightTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
@@ -70,6 +71,8 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 uvTransform;
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     vec4 mapFlags;
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    vec4 parallaxParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
@@ -448,8 +451,65 @@ vec3 acesTonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// Tangent-space parallax occlusion mapping with adaptive layer count and
+// linear interpolation between the final two depth layers.
+// Height map convention: 1.0 = surface top, 0.0 = deepest recess.
+vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
+    float vz = abs(viewDirTS.z);
+    if (heightScale <= 0.0 || vz < 1e-4) {
+        return texCoords;
+    }
+    const float minLayers = 8.0;
+    const float maxLayers = 32.0;
+    float numLayers = mix(maxLayers, minLayers, clamp(vz, 0.0, 1.0));
+    float layerDepth = 1.0 / numLayers;
+    float currentLayerDepth = 0.0;
+    vec2 p = viewDirTS.xy / max(vz, 0.1) * heightScale;
+    vec2 deltaTexCoords = p / numLayers;
+
+    vec2 currentTexCoords = texCoords;
+    float currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
+
+    for (int i = 0; i < 32; ++i) {
+        if (currentLayerDepth >= currentDepthMapValue || float(i) >= numLayers) {
+            break;
+        }
+        currentTexCoords -= deltaTexCoords;
+        currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
+        currentLayerDepth += layerDepth;
+    }
+
+    vec2 prevTexCoords = currentTexCoords + deltaTexCoords;
+    float afterDepth = currentDepthMapValue - currentLayerDepth;
+    float beforeDepth =
+        (1.0 - textureLod(heightTex, prevTexCoords, 0.0).r) - (currentLayerDepth - layerDepth);
+    float denom = afterDepth - beforeDepth;
+    float weight = (abs(denom) > 1e-6) ? clamp(afterDepth / denom, 0.0, 1.0) : 0.0;
+    return mix(currentTexCoords, prevTexCoords, weight);
+}
+
 void main() {
+    float nLenSq = dot(fragNormal, fragNormal);
+    vec3 geomN = (nLenSq > 1e-12) ? (fragNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+    vec3 V = normalize(ubo.cameraPos.xyz - fragWorldPos);
+
+    vec3 T = vec3(1.0, 0.0, 0.0);
+    vec3 B = vec3(0.0, 1.0, 0.0);
+    bool hasTangent = false;
+    float tLenSq = dot(fragTangent.xyz, fragTangent.xyz);
+    if (tLenSq > 1e-8) {
+        T = fragTangent.xyz * inversesqrt(tLenSq);
+        T = normalize(T - geomN * dot(geomN, T));
+        B = cross(geomN, T) * (fragTangent.w < 0.0 ? -1.0 : 1.0);
+        hasTangent = true;
+    }
+
     vec2 uv = fragTexCoord * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
+    if (hasTangent && matUbo.parallaxParams.x > 0.5 && matUbo.parallaxParams.z > 0.5) {
+        vec3 viewDirTS = vec3(dot(V, T), dot(V, B), dot(V, geomN));
+        uv = parallaxOcclusionMap(uv, viewDirTS, matUbo.parallaxParams.y);
+    }
+
     vec3 matColor = pcs.materialDiffuse.rgb;
     float hasCustomTexture = max(pcs.materialDiffuse.a, matUbo.mapFlags.x);
     vec4 texColor = (hasCustomTexture > 0.5)
@@ -467,18 +527,10 @@ void main() {
         discard;
     }
 
-    float nLenSq = dot(fragNormal, fragNormal);
-    vec3 N = (nLenSq > 1e-12) ? (fragNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
-
-    if (matUbo.mapFlags.y > 0.5) {
-        float tLenSq = dot(fragTangent.xyz, fragTangent.xyz);
-        if (tLenSq > 1e-8) {
-            vec3 T = fragTangent.xyz * inversesqrt(tLenSq);
-            T = normalize(T - N * dot(N, T));
-            vec3 B = cross(N, T) * (fragTangent.w < 0.0 ? -1.0 : 1.0);
-            vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
-            N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
-        }
+    vec3 N = geomN;
+    if (hasTangent && matUbo.mapFlags.y > 0.5) {
+        vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
+        N = normalize(T * mapN.x + B * mapN.y + geomN * mapN.z);
     }
 
     float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
@@ -495,7 +547,6 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 V = normalize(ubo.cameraPos.xyz - fragWorldPos);
     vec3 H = normalize(V + L);
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);

@@ -11,7 +11,7 @@ use crate::common::Mesh;
 use crate::renderer::RendererError;
 use crate::scene::Scene;
 
-const RT_FRAG_SPV: &[u8] = include_bytes!("../shaders/vulkan_rt.frag.spv");
+const RT_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_rt.frag.spv"));
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]

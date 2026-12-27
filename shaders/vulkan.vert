@@ -34,10 +34,82 @@ layout(push_constant) uniform PushConstants {
     vec4 materialDiffuse;
 } pcs;
 
+// 4-bone linear-blend skeletal skinning buffers (B-096).
+// Bound at set 3 for both main and RT graphics pipelines.
+// Push-constant encoding in normalCol{0,1,2}.w keeps PushConstants at 128 bytes:
+//   normalCol0.w == 0.0 -> unskinned fast path (default for all non-skinned meshes)
+//   normalCol0.w >  0.5 -> paletteBase = uint(normalCol0.w + 0.5) - 1u
+//   normalCol1.w        -> signed influence index offset relative to gl_VertexIndex
+//   normalCol2.w        -> active joint count in the selected skin palette
+struct SkinInfluence {
+    uvec4 joints;
+    vec4 weights;
+};
+
+layout(set = 3, binding = 0, std430) readonly buffer SkinPalette {
+    mat4 skinMatrices[];
+};
+
+layout(set = 3, binding = 1, std430) readonly buffer SkinInfluences {
+    SkinInfluence skinInfluences[];
+};
+
+void applySkinning(
+    vec3 inPos,
+    vec3 inNorm,
+    vec3 inTan,
+    out vec3 outPos,
+    out vec3 outNorm,
+    out vec3 outTan
+) {
+    outPos = inPos;
+    outNorm = inNorm;
+    outTan = inTan;
+    if (pcs.normalCol0.w <= 0.5) {
+        return;
+    }
+    uint paletteBase = uint(pcs.normalCol0.w + 0.5) - 1u;
+    int infIdxSigned = int(pcs.normalCol1.w) + int(gl_VertexIndex);
+    if (infIdxSigned < 0) {
+        return;
+    }
+    uint jointCount = uint(max(pcs.normalCol2.w + 0.5, 0.0));
+    if (jointCount == 0u) {
+        return;
+    }
+    SkinInfluence inf = skinInfluences[uint(infIdxSigned)];
+    mat4 blended = mat4(0.0);
+    float weightSum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float w = inf.weights[i];
+        uint j = inf.joints[i];
+        if (w > 0.0 && j < jointCount) {
+            blended += skinMatrices[paletteBase + j] * w;
+            weightSum += w;
+        }
+    }
+    if (weightSum <= 1e-6) {
+        return;
+    }
+    mat4 skinMat = blended * (1.0 / weightSum);
+    outPos = (skinMat * vec4(inPos, 1.0)).xyz;
+    vec3 nRaw = mat3(skinMat) * inNorm;
+    float nLenSq = dot(nRaw, nRaw);
+    outNorm = (nLenSq > 1e-12) ? normalize(nRaw) : inNorm;
+    vec3 tRaw = mat3(skinMat) * inTan;
+    float tLenSq = dot(tRaw, tRaw);
+    outTan = (tLenSq > 1e-12) ? normalize(tRaw) : inTan;
+}
+
 void main() {
+    vec3 localPos;
+    vec3 localNormal;
+    vec3 localTangent;
+    applySkinning(inPosition, inNormal, inTangent.xyz, localPos, localNormal, localTangent);
+
     mat4 instModel = mat4(inInstCol0, inInstCol1, inInstCol2, inInstCol3);
     mat4 worldMat = pcs.model * instModel;
-    vec4 worldPos = worldMat * vec4(inPosition, 1.0);
+    vec4 worldPos = worldMat * vec4(localPos, 1.0);
     vec4 viewPos = ubo.view * worldPos;
 
     mat4 clip = mat4(
@@ -50,8 +122,8 @@ void main() {
     gl_Position = clip * ubo.projection * viewPos;
     fragTexCoord = vec2(inTexCoord.x, 1.0 - inTexCoord.y);
     mat3 normalMat = mat3(pcs.normalCol0.xyz, pcs.normalCol1.xyz, pcs.normalCol2.xyz);
-    fragNormal = normalMat * mat3(instModel) * inNormal;
-    fragTangent = vec4(mat3(worldMat) * inTangent.xyz, inTangent.w);
+    fragNormal = normalMat * mat3(instModel) * localNormal;
+    fragTangent = vec4(mat3(worldMat) * localTangent, inTangent.w);
     fragWorldPos = worldPos.xyz;
     fragPosLightSpace = ubo.lightSpaceMatrix * worldPos;
 }

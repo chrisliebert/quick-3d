@@ -69,14 +69,14 @@ pub fn tile_frustum_planes(
     let h = height.max(1) as f32;
     let x0 = (tile_x as f32 * TILE_SIZE as f32) / w * 2.0 - 1.0;
     let x1 = ((tile_x + 1) as f32 * TILE_SIZE as f32).min(w) / w * 2.0 - 1.0;
-    // Screen y grows downward while Vulkan NDC y grows upward.
+    // Screen y grows downward while Vulkan NDC y grows upward (so y0 > y1).
     let y0 = 1.0 - (tile_y as f32 * TILE_SIZE as f32) / h * 2.0;
     let y1 = 1.0 - ((tile_y + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0;
     let raw = [
         r0 - r3 * x0,
         r3 * x1 - r0,
-        r1 - r3 * y0,
-        r3 * y1 - r1,
+        r1 - r3 * y1,
+        r3 * y0 - r1,
         r2,
         r3 - r2,
     ];
@@ -195,8 +195,9 @@ mod tests {
             table.add(Light::point(Vec3::new(4.0, 0.0, 0.0), [1.0; 3], 1.0, 2.0)),
             Some(1)
         );
+        // Camera at (0,0,10) looking toward origin (-Z), so +Z is behind it.
         assert_eq!(
-            table.add(Light::point(Vec3::new(0.0, 0.0, -100.0), [1.0; 3], 1.0, 1.0)),
+            table.add(Light::point(Vec3::new(0.0, 0.0, 100.0), [1.0; 3], 1.0, 1.0)),
             Some(2)
         );
         let mut lights = [LightUniforms::default(); MAX_LIGHTS];

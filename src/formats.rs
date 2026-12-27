@@ -144,6 +144,143 @@ pub struct GltfModel {
     pub nodes: Vec<Option<usize>>,
     /// Animation clips in asset order.
     pub animations: Vec<GltfAnimationClip>,
+    /// Skeletal skins in asset order.
+    pub skins: Vec<GltfSkin>,
+    /// Per-mesh skinning data parallel to `scene.meshes`.
+    /// `Some(...)` when the mesh primitive has `JOINTS_0`/`WEIGHTS_0` bound to a skin.
+    pub mesh_skins: Vec<Option<GltfMeshSkin>>,
+}
+
+#[cfg(feature = "format-gltf")]
+impl GltfModel {
+    /// Compute the joint matrix palette for `skins[skin_index]` from `graph`.
+    ///
+    /// Returns `None` if `skin_index` is out of range.
+    pub fn compute_skin_matrices(
+        &self,
+        skin_index: usize,
+        graph: &crate::scenegraph::SceneGraph,
+        mesh_node: Option<usize>,
+    ) -> Option<Vec<glam::Mat4>> {
+        self.skins
+            .get(skin_index)
+            .map(|skin| skin.compute_skin_matrices(graph, mesh_node))
+    }
+
+    /// Evaluate the world-space joint matrix palette for `skins[skin_index]`
+    /// (equivalent to [`Self::compute_skin_matrices`] with `mesh_node = None`).
+    pub fn evaluate_skin_palette(
+        &self,
+        skin_index: usize,
+        graph: &crate::scenegraph::SceneGraph,
+    ) -> Option<Vec<glam::Mat4>> {
+        self.compute_skin_matrices(skin_index, graph, None)
+    }
+
+    /// Compute the joint matrix palette for `mesh_skins[mesh_index]` using its
+    /// recorded `skin_index` and `mesh_node`.
+    pub fn mesh_skin_palette(
+        &self,
+        mesh_index: usize,
+        graph: &crate::scenegraph::SceneGraph,
+    ) -> Option<Vec<glam::Mat4>> {
+        let mesh_skin = self.mesh_skins.get(mesh_index)?.as_ref()?;
+        self.compute_skin_matrices(mesh_skin.skin_index, graph, mesh_skin.mesh_node)
+    }
+}
+
+/// Imported glTF 2.0 skeletal skin.
+///
+/// `joints[i]` is the [`crate::scenegraph::SceneGraph`] node id of glTF joint `i`.
+/// `inverse_bind_matrices` has the same length as `joints` (defaulting to
+/// identity matrices when the glTF asset omits `inverseBindMatrices`).
+/// `skeleton` is the optional graph node id of the skeleton root node.
+#[cfg(feature = "format-gltf")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfSkin {
+    pub name: String,
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<glam::Mat4>,
+    pub skeleton: Option<usize>,
+}
+
+#[cfg(feature = "format-gltf")]
+impl GltfSkin {
+    /// Compute the joint matrix palette from `graph`.
+    ///
+    /// Each entry is `mesh_world_inverse * joint_world * inverse_bind_matrix`,
+    /// where `mesh_world_inverse` is the inverse of `mesh_node`'s world
+    /// transform when `mesh_node` is `Some` and invertible, or
+    /// [`glam::Mat4::IDENTITY`] otherwise.
+    ///
+    /// Call [`crate::scenegraph::SceneGraph::refresh_all_transforms`] (or
+    /// `refresh_dirty_transforms`) after [`GltfAnimationPlayer::apply`] before
+    /// computing the palette so joint world transforms reflect the latest pose.
+    pub fn compute_skin_matrices(
+        &self,
+        graph: &crate::scenegraph::SceneGraph,
+        mesh_node: Option<usize>,
+    ) -> Vec<glam::Mat4> {
+        let mesh_world_inverse = mesh_node
+            .and_then(|id| graph.node(id))
+            .map(|n| n.world_transform)
+            .filter(|m| m.is_finite() && m.determinant().abs() > 1e-12)
+            .map(|m| m.inverse())
+            .unwrap_or(glam::Mat4::IDENTITY);
+        self.joints
+            .iter()
+            .zip(self.inverse_bind_matrices.iter())
+            .map(|(&joint_node, &ibm)| {
+                let joint_world = graph
+                    .node(joint_node)
+                    .map(|n| n.world_transform)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                crate::common::compute_skin_matrix(mesh_world_inverse, joint_world, ibm)
+            })
+            .collect()
+    }
+
+    /// Evaluate the joint matrix palette from `graph` using an identity mesh
+    /// reference frame (`mesh_node = None`).
+    pub fn evaluate_skin_palette(&self, graph: &crate::scenegraph::SceneGraph) -> Vec<glam::Mat4> {
+        self.compute_skin_matrices(graph, None)
+    }
+}
+
+/// Per-vertex skeletal skinning influences for one mesh in [`GltfModel::scene`].
+///
+/// `skin_index` indexes [`GltfModel::skins`]. `mesh_node` is the optional
+/// [`crate::scenegraph::SceneGraph`] node id of the skinned mesh node.
+/// `joints[v]` holds 4 joint indices into `skin.joints` and `weights[v]` holds
+/// the corresponding normalized weights summing to 1.0.
+#[cfg(feature = "format-gltf")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfMeshSkin {
+    pub skin_index: usize,
+    pub mesh_node: Option<usize>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+}
+
+#[cfg(feature = "format-gltf")]
+impl GltfMeshSkin {
+    /// Pack per-vertex joints and weights into portable [`crate::common::VertexSkinInfluence`] entries.
+    pub fn influences(&self) -> Vec<crate::common::VertexSkinInfluence> {
+        self.joints
+            .iter()
+            .zip(self.weights.iter())
+            .map(|(&joints, &weights)| crate::common::VertexSkinInfluence { joints, weights })
+            .collect()
+    }
+
+    /// CPU reference skinning for `vertices` using `palette`.
+    pub fn skin_vertices(
+        &self,
+        vertices: &[crate::common::Vertex8f32],
+        palette: &[glam::Mat4],
+    ) -> Vec<crate::common::Vertex8f32> {
+        crate::common::skin_mesh_vertices(vertices, &self.joints, &self.weights, palette)
+    }
 }
 
 /// Node property driven by a glTF animation channel.
@@ -781,18 +918,115 @@ fn decode_gltf_data_uri(uri: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "format-gltf")]
+fn read_gltf_skins(
+    doc: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    nodes: &[Option<usize>],
+) -> Result<Vec<GltfSkin>, String> {
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    let mut out = Vec::new();
+    for skin in doc.skins() {
+        let skin_idx = skin.index();
+        let name = skin
+            .name()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("gltf_skin_{}", skin_idx));
+        let mut joints = Vec::new();
+        for joint in skin.joints() {
+            let node_id = nodes
+                .get(joint.index())
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    format!(
+                        "glTF skin {} references joint node {} outside the imported scene",
+                        skin_idx,
+                        joint.index()
+                    )
+                })?;
+            joints.push(node_id);
+        }
+        let inverse_bind_matrices = if let Some(accessor) = skin.inverse_bind_matrices() {
+            if accessor.data_type() != gltf::accessor::DataType::F32
+                || accessor.dimensions() != gltf::accessor::Dimensions::Mat4
+                || accessor.sparse().is_some()
+            {
+                return Err(format!(
+                    "glTF skin {} has an unsupported inverseBindMatrices accessor",
+                    skin_idx
+                ));
+            }
+            if accessor.count() != joints.len() {
+                return Err(format!(
+                    "glTF skin {} has mismatched inverseBindMatrices count ({} vs {} joints)",
+                    skin_idx,
+                    accessor.count(),
+                    joints.len()
+                ));
+            }
+            let raw = skin
+                .reader(get_buffer_data)
+                .read_inverse_bind_matrices()
+                .ok_or_else(|| {
+                    format!(
+                        "glTF skin {} inverseBindMatrices accessor is not readable",
+                        skin_idx
+                    )
+                })?;
+            let mut matrices = Vec::with_capacity(joints.len());
+            for m in raw {
+                let mat = glam::Mat4::from_cols_array_2d(&m);
+                if !mat.is_finite() {
+                    return Err(format!(
+                        "glTF skin {} contains a non-finite inverse bind matrix",
+                        skin_idx
+                    ));
+                }
+                matrices.push(mat);
+            }
+            if matrices.len() != joints.len() {
+                return Err(format!(
+                    "glTF skin {} has mismatched inverseBindMatrices count ({} vs {} joints)",
+                    skin_idx,
+                    matrices.len(),
+                    joints.len()
+                ));
+            }
+            matrices
+        } else {
+            vec![glam::Mat4::IDENTITY; joints.len()]
+        };
+        let skeleton = skin
+            .skeleton()
+            .and_then(|s| nodes.get(s.index()).copied().flatten());
+        out.push(GltfSkin {
+            name,
+            joints,
+            inverse_bind_matrices,
+            skeleton,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "format-gltf")]
 fn read_gltf_primitive(
     primitive: &gltf::Primitive,
     buffers: &[Vec<u8>],
-) -> Option<(Vec<crate::common::Vertex8f32>, Vec<u32>)> {
+    skin_info: Option<(usize, usize)>,
+    mesh_node: Option<usize>,
+) -> Result<Option<(Vec<crate::common::Vertex8f32>, Vec<u32>, Option<GltfMeshSkin>)>, String> {
     use crate::common::Vertex8f32;
 
     if primitive.mode() != gltf::mesh::Mode::Triangles {
-        return None;
+        return Ok(None);
     }
     let owned = primitive.clone();
     let reader = owned.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-    let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
+    let Some(pos_iter) = reader.read_positions() else {
+        return Ok(None);
+    };
+    let positions: Vec<[f32; 3]> = pos_iter.collect();
     let texcoords: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
         Some(gltf::mesh::util::ReadTexCoords::F32(coords)) => coords.collect(),
         _ => vec![[0.0; 2]; positions.len()],
@@ -805,6 +1039,64 @@ fn read_gltf_primitive(
         Some(indices) => indices.into_u32().collect(),
         None => (0..positions.len() as u32).collect(),
     };
+
+    let has_joints = primitive.get(&gltf::Semantic::Joints(0)).is_some();
+    let has_weights = primitive.get(&gltf::Semantic::Weights(0)).is_some();
+    let mesh_skin = match (has_joints, has_weights) {
+        (false, false) => None,
+        (true, false) => {
+            return Err("glTF primitive has JOINTS_0 without WEIGHTS_0".to_string());
+        }
+        (false, true) => {
+            return Err("glTF primitive has WEIGHTS_0 without JOINTS_0".to_string());
+        }
+        (true, true) => {
+            let (skin_index, joint_count) = skin_info.ok_or_else(|| {
+                "glTF primitive has JOINTS_0/WEIGHTS_0 but its node has no skin".to_string()
+            })?;
+            let joints: Vec<[u16; 4]> = reader
+                .read_joints(0)
+                .ok_or_else(|| "glTF primitive JOINTS_0 accessor is not readable".to_string())?
+                .into_u16()
+                .collect();
+            let raw_weights: Vec<[f32; 4]> = reader
+                .read_weights(0)
+                .ok_or_else(|| "glTF primitive WEIGHTS_0 accessor is not readable".to_string())?
+                .into_f32()
+                .collect();
+            if joints.len() != positions.len() || raw_weights.len() != positions.len() {
+                return Err(format!(
+                    "glTF primitive skin attributes count mismatch (positions={}, joints={}, weights={})",
+                    positions.len(),
+                    joints.len(),
+                    raw_weights.len()
+                ));
+            }
+            let mut weights = Vec::with_capacity(raw_weights.len());
+            for (v_idx, (&j, &w)) in joints.iter().zip(raw_weights.iter()).enumerate() {
+                if w.iter().any(|c| !c.is_finite()) {
+                    return Err(format!(
+                        "glTF primitive vertex {} has a non-finite skin weight",
+                        v_idx
+                    ));
+                }
+                if j.iter().any(|&ji| (ji as usize) >= joint_count) {
+                    return Err(format!(
+                        "glTF primitive vertex {} references out-of-bounds joint index for skin {} ({} joints)",
+                        v_idx, skin_index, joint_count
+                    ));
+                }
+                weights.push(crate::common::normalize_skin_weights(w));
+            }
+            Some(GltfMeshSkin {
+                skin_index,
+                mesh_node,
+                joints,
+                weights,
+            })
+        }
+    };
+
     let mut vertices = Vec::with_capacity(positions.len());
     for i in 0..positions.len() {
         vertices.push(Vertex8f32 {
@@ -813,7 +1105,7 @@ fn read_gltf_primitive(
             texcoord: texcoords[i],
         });
     }
-    Some((vertices, indices))
+    Ok(Some((vertices, indices, mesh_skin)))
 }
 
 /// Material properties taken from a glTF PBR metallic-roughness material.
@@ -848,10 +1140,13 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
     let mut materials: Vec<Option<usize>> = Vec::new();
     let mut scene_materials = Vec::new();
     let mut scene_meshes = Vec::new();
+    let mut mesh_skins: Vec<Option<GltfMeshSkin>> = Vec::new();
+    let skin_joint_counts: Vec<usize> = doc.skins().map(|s| s.joints().count()).collect();
     let mut nodes = vec![None; doc.nodes().count()];
     let mut graph = SceneGraph::new();
     let root_id = graph.add_root(SceneGraphNode::new("gltf_root"));
 
+    #[allow(clippy::too_many_arguments)]
     fn import_node(
         node: gltf::Node,
         parent_id: usize,
@@ -861,13 +1156,21 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
         materials: &mut Vec<Option<usize>>,
         scene_materials: &mut Vec<crate::common::Material>,
         scene_meshes: &mut Vec<crate::common::Mesh>,
-    ) {
+        mesh_skins: &mut Vec<Option<GltfMeshSkin>>,
+        skin_joint_counts: &[usize],
+    ) -> Result<(), String> {
         let mut out = SceneGraphNode::new(gltf_node_name(&node));
         gltf_node_transform(&node, &mut out);
         let node_id = graph.add_child(parent_id, out);
         nodes[node.index()] = Some(node_id);
+        let skin_info = node.skin().and_then(|s| {
+            let idx = s.index();
+            skin_joint_counts.get(idx).map(|&count| (idx, count))
+        });
         for primitive in node.mesh().into_iter().flat_map(|mesh| mesh.primitives()) {
-            let Some((vertices, indices)) = read_gltf_primitive(&primitive, buffers) else {
+            let Some((vertices, indices, mesh_skin)) =
+                read_gltf_primitive(&primitive, buffers, skin_info, Some(node_id))?
+            else {
                 continue;
             };
             let material_slot = primitive.material().index().unwrap_or(usize::MAX);
@@ -905,6 +1208,7 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
                 center: bounds.center.to_array(),
                 matrix: RefCell::new(glam::Mat4::IDENTITY),
             });
+            mesh_skins.push(mesh_skin);
             let mut mesh_node = SceneGraphNode::new(name);
             mesh_node.mesh_index = Some(mesh_index);
             mesh_node.local_center = bounds.center;
@@ -921,8 +1225,11 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
                 materials,
                 scene_materials,
                 scene_meshes,
-            );
+                mesh_skins,
+                skin_joint_counts,
+            )?;
         }
+        Ok(())
     }
 
     let scene_roots: Vec<gltf::Node> = match doc.default_scene() {
@@ -950,13 +1257,18 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
             &mut materials,
             &mut scene_materials,
             &mut scene_meshes,
-        );
+            &mut mesh_skins,
+            &skin_joint_counts,
+        )?;
     }
     graph.refresh_all_transforms();
     let animations = read_gltf_animations(doc, buffers, &nodes)?;
+    let skins = read_gltf_skins(doc, buffers, &nodes)?;
 
     Ok(GltfModel {
         animations,
+        skins,
+        mesh_skins,
         scene: crate::scene::Scene {
             materials: scene_materials,
             meshes: scene_meshes,
@@ -971,9 +1283,10 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
 ///
 /// Builds the node tree of the default scene (or all root nodes when no scene
 /// is declared) with each node's local translation, rotation, and scale. Only
-/// triangle geometry, PBR factors, embedded buffer data, and animation clips
-/// are imported; textures and skins are not. Clips keep raw keyframes on
-/// [`GltfModel::animations`] and are not evaluated or applied to the node tree.
+/// triangle geometry, PBR factors, embedded buffer data, animation clips, and
+/// skeletal skins (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`) are imported;
+/// textures are not. Clips keep raw keyframes on [`GltfModel::animations`] and
+/// skins keep joint mappings on [`GltfModel::skins`] / [`GltfModel::mesh_skins`].
 #[cfg(feature = "format-gltf")]
 pub fn load_gltf_slice(bytes: &[u8]) -> Result<GltfModel, String> {
     let doc = gltf::Gltf::from_slice(bytes).map_err(|e| format!("glTF parse error: {}", e))?;

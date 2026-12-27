@@ -694,11 +694,6 @@ fn brute_force_tile_lights(
 
 /// Contract test for the CPU Forward+ tile culler: packed layout, clamping,
 /// range-0 slots, tile bookkeeping, and agreement with `build_tile_light_lists`.
-///
-/// The cross-check against an independent brute-force tile-frustum reference
-/// lives in `forward_plus_tile_culling_matches_brute_force` below, which is
-/// `#[ignore]`d while backlog item B-102 (swapped Y planes in
-/// `tile_frustum_planes` / `shaders/vulkan_light_cull.comp`) is open.
 #[test]
 fn forward_plus_tile_culling_contract_and_packing() {
     const W: u32 = 320;
@@ -836,16 +831,9 @@ fn forward_plus_tile_culling_contract_and_packing() {
     .is_empty());
 }
 
-/// Regression cross-check for B-100 item 7 against an independent brute-force
-/// tile-frustum reference.
-///
-/// Ignored until B-102 lands: `tile_frustum_planes` builds its bottom/top
-/// planes from the wrong tile edges (`r1 - r3*y0` / `r3*y1 - r1`, where `y0`
-/// is the tile's *top* NDC y and therefore greater than `y1`), so every tile
-/// frustum is empty on Y and a light only survives through the conservative
-/// `>= -radius` bias. The compute shader carries the same swapped signs.
+/// Regression cross-check for B-100 item 7 / B-102 against an independent
+/// brute-force tile-frustum reference.
 #[test]
-#[ignore = "blocked on B-102: tile_frustum_planes Y planes are swapped"]
 fn forward_plus_tile_culling_matches_brute_force() {
     const W: u32 = 320;
     const H: u32 = 240;
@@ -941,4 +929,101 @@ fn forward_plus_object_light_lists_match_distance_brute_force() {
             "object light list mismatch for {bounds:?}"
         );
     }
+}
+
+#[test]
+fn pom_oit_and_shader_permutation_cache_public_contracts() {
+    use quick3d::common::{parallax_layer_count, parallax_occlusion_uv, Material};
+    use quick3d::renderer::{
+        is_post_pass_implemented, oit_accumulate_fragments, oit_resolve_pixel, PostPass,
+    };
+    use quick3d::shader::{ShaderPermutationCache, ShaderPermutationKey};
+
+    // B-093: Material parallax defaults and ray-march helper.
+    let mat = Material::new("brick", [0.7, 0.3, 0.2], "brick.png");
+    assert!(mat.height_texname.is_empty());
+    assert!(!mat.parallax_enabled);
+    assert_eq!(parallax_layer_count(1.0), 8);
+    assert_eq!(parallax_layer_count(0.0), 32);
+    let unchanged = parallax_occlusion_uv([0.3, 0.4], [0.2, 0.1, 0.9], 0.04, |_, _| 1.0);
+    assert_eq!(unchanged, [0.3, 0.4]);
+
+    // B-097: OIT pass registration and permutation invariance.
+    assert!(is_post_pass_implemented(PostPass::Oit));
+    assert_eq!(PostPass::from_name("oit"), Some(PostPass::Oit));
+    let bg = [0.1, 0.2, 0.3];
+    let set_a = [([0.9, 0.1, 0.1], 0.5, 4.0), ([0.1, 0.8, 0.2], 0.4, 12.0)];
+    let set_b = [set_a[1], set_a[0]];
+    let (acc_a, rev_a) = oit_accumulate_fragments(&set_a);
+    let (acc_b, rev_b) = oit_accumulate_fragments(&set_b);
+    let out_a = oit_resolve_pixel(bg, acc_a, rev_a);
+    let out_b = oit_resolve_pixel(bg, acc_b, rev_b);
+    for c in 0..3 {
+        assert!((out_a[c] - out_b[c]).abs() < 1e-5);
+    }
+
+    // B-098: Shader permutation key normalization and LRU hit/miss tracking.
+    let mut cache = ShaderPermutationCache::new(2);
+    let k0 = ShaderPermutationKey::new(0, 1, false, true);
+    let k1 = ShaderPermutationKey::new(32, 99, true, false);
+    assert_eq!(k1.light_count, 16);
+    assert_eq!(k1.shadow_cascade_count, 3);
+    assert!(cache.get(&k0).is_none());
+    cache.insert(k0, 10u32);
+    cache.insert(k1, 20u32);
+    assert_eq!(cache.get(&k0), Some(&10u32));
+    assert_eq!((cache.len(), cache.hits(), cache.misses()), (2, 1, 1));
+    let k2 = ShaderPermutationKey::new(2, 2, false, false);
+    let evicted = cache.insert(k2, 30u32);
+    assert_eq!(evicted, Some((k1, 20u32)));
+}
+
+#[test]
+fn gpu_skinning_shader_contracts_and_packing_parity() {
+    use quick3d::common::{skin_vertex, VertexSkinInfluence, MAX_SKIN_JOINTS};
+    use quick3d::renderer::{
+        encode_skin_push_cols, pack_skin_influences, pack_skin_palettes, GpuSkinInfluence,
+    };
+
+    // Shader bindings and guarded fast path in both main and shadow vertex shaders.
+    let vert = shader_source("vulkan.vert");
+    assert!(vert.contains("layout(set = 3, binding = 0, std430) readonly buffer SkinPalette"));
+    assert!(vert.contains("layout(set = 3, binding = 1, std430) readonly buffer SkinInfluences"));
+    assert!(vert.contains("if (pcs.normalCol0.w <= 0.5)"));
+    assert!(vert.contains("applySkinning("));
+
+    let shadow_vert = shader_source("vulkan_shadow_depth.vert");
+    assert!(shadow_vert.contains("layout(set = 1, binding = 0, std430) readonly buffer SkinPalette"));
+    assert!(shadow_vert.contains("layout(set = 1, binding = 1, std430) readonly buffer SkinInfluences"));
+    assert!(shadow_vert.contains("if (pcs.normalCol0.w <= 0.5)"));
+    assert!(shadow_vert.contains("applySkinningPos("));
+
+    // std430 packing matches CPU reference math and identity-pads unused joint slots.
+    assert_eq!(std::mem::size_of::<GpuSkinInfluence>(), 32);
+    let inf = VertexSkinInfluence {
+        joints: [0, 1, 0, 0],
+        weights: [0.25, 0.75, 0.0, 0.0],
+    };
+    let packed_inf = pack_skin_influences(&[inf]);
+    assert_eq!(packed_inf[0].joints, [0, 1, 0, 0]);
+    let palette = vec![
+        Mat4::IDENTITY,
+        Mat4::from_translation(Vec3::new(4.0, -2.0, 0.0)),
+    ];
+    let (packed_pal, counts) = pack_skin_palettes(&[palette.clone()]);
+    assert_eq!(counts, vec![2]);
+    assert_eq!(packed_pal.len(), MAX_SKIN_JOINTS);
+    assert_eq!(packed_pal[2], Mat4::IDENTITY.to_cols_array_2d());
+
+    let (cpu_pos, cpu_norm) = skin_vertex([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], inf.joints, inf.weights, &palette);
+    assert!((Vec3::from(cpu_pos) - Vec3::new(4.0, 0.5, 3.0)).length() < 1e-5);
+    assert!((Vec3::from(cpu_norm) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+
+    // Push-constant encoding leaves unskinned draws at 0.0 and tracks shared base_vertex offsets.
+    let base_cols = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    assert_eq!(encode_skin_push_cols(base_cols, None), base_cols);
+    let enc = encode_skin_push_cols(base_cols, Some((0, 16, 100, 2)));
+    assert_eq!(enc[0][3], 1.0);
+    assert_eq!(enc[1][3], -84.0);
+    assert_eq!(enc[2][3], 2.0);
 }

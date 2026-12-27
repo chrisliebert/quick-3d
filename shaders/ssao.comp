@@ -1,0 +1,114 @@
+#version 450
+
+// Half-resolution depth-based screen-space ambient occlusion pass (B-092).
+// Reconstructs view-space positions and normals from the hardware depth buffer
+// and integrates a deterministic 16-sample hemisphere kernel rotated per pixel.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const int KERNEL_SIZE = 16;
+
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D aoOut;
+
+layout(set = 0, binding = 2) uniform SsaoUniforms {
+    mat4 proj;
+    mat4 invProj;
+    // x = radius, y = bias, z = intensity, w = power
+    vec4 params;
+    vec4 kernel[KERNEL_SIZE];
+} ubo;
+
+vec3 viewPosFromDepth(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 viewPos = ubo.invProj * ndc;
+    return viewPos.xyz / max(abs(viewPos.w), 1e-6);
+}
+
+// Interleaved gradient noise (Jimenez 2014): stable, low-discrepancy rotation
+// without needing a dedicated noise texture.
+float interleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 dstSize = imageSize(aoOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec2 invDst = 1.0 / vec2(dstSize);
+    vec2 uv = (vec2(gid) + 0.5) * invDst;
+    float centerDepth = texture(depthTex, uv).r;
+    if (centerDepth >= 0.9999) {
+        imageStore(aoOut, gid, vec4(1.0));
+        return;
+    }
+
+    vec3 pos = viewPosFromDepth(uv, centerDepth);
+
+    // Reconstruct a view-space normal picking the closer neighbor difference on
+    // each axis to suppress silhouette halos.
+    vec2 dx = vec2(invDst.x, 0.0);
+    vec2 dy = vec2(0.0, invDst.y);
+    float dR = texture(depthTex, clamp(uv + dx, 0.0, 1.0)).r;
+    float dL = texture(depthTex, clamp(uv - dx, 0.0, 1.0)).r;
+    float dU = texture(depthTex, clamp(uv + dy, 0.0, 1.0)).r;
+    float dD = texture(depthTex, clamp(uv - dy, 0.0, 1.0)).r;
+
+    vec3 pR = viewPosFromDepth(clamp(uv + dx, 0.0, 1.0), dR);
+    vec3 pL = viewPosFromDepth(clamp(uv - dx, 0.0, 1.0), dL);
+    vec3 pU = viewPosFromDepth(clamp(uv + dy, 0.0, 1.0), dU);
+    vec3 pD = viewPosFromDepth(clamp(uv - dy, 0.0, 1.0), dD);
+
+    vec3 dPdx = (abs(dR - centerDepth) < abs(centerDepth - dL)) ? (pR - pos) : (pos - pL);
+    vec3 dPdy = (abs(dU - centerDepth) < abs(centerDepth - dD)) ? (pU - pos) : (pos - pD);
+    vec3 normal = cross(dPdx, dPdy);
+    float nLenSq = dot(normal, normal);
+    if (nLenSq < 1e-12) {
+        imageStore(aoOut, gid, vec4(1.0));
+        return;
+    }
+    normal *= inversesqrt(nLenSq);
+    // Ensure normal faces toward the camera (origin in view space).
+    if (dot(normal, -pos) < 0.0) {
+        normal = -normal;
+    }
+
+    float angle = interleavedGradientNoise(vec2(gid)) * 6.28318530718;
+    vec3 randomVec = normalize(vec3(cos(angle), sin(angle), 0.0));
+    vec3 tangent = normalize(randomVec - normal * dot(randomVec, normal));
+    vec3 bitangent = cross(normal, tangent);
+    mat3 tbn = mat3(tangent, bitangent, normal);
+
+    float radius = max(ubo.params.x, 0.01);
+    float bias = ubo.params.y;
+    float intensity = max(ubo.params.z, 0.0);
+    float power = max(ubo.params.w, 0.01);
+
+    float occlusion = 0.0;
+    for (int i = 0; i < KERNEL_SIZE; ++i) {
+        vec3 samplePos = pos + (tbn * ubo.kernel[i].xyz) * radius;
+        vec4 offset = ubo.proj * vec4(samplePos, 1.0);
+        if (offset.w <= 1e-5) {
+            continue;
+        }
+        vec2 sampleUv = (offset.xy / offset.w) * 0.5 + 0.5;
+        if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) {
+            continue;
+        }
+        float sceneDepth = texture(depthTex, sampleUv).r;
+        if (sceneDepth >= 0.9999) {
+            continue;
+        }
+        vec3 scenePos = viewPosFromDepth(sampleUv, sceneDepth);
+        float rangeCheck = smoothstep(0.0, 1.0, radius / max(abs(pos.z - scenePos.z), 1e-4));
+        // View space looks down -Z: an occluder sits closer to the camera (greater z).
+        occlusion += (scenePos.z >= samplePos.z + bias ? 1.0 : 0.0) * rangeCheck;
+    }
+
+    float ao = 1.0 - (occlusion / float(KERNEL_SIZE)) * intensity;
+    ao = pow(clamp(ao, 0.0, 1.0), power);
+    imageStore(aoOut, gid, vec4(ao, ao, ao, 1.0));
+}

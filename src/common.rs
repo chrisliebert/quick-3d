@@ -58,6 +58,73 @@ fn default_uv_scale() -> [f32; 2] {
     [1.0, 1.0]
 }
 
+/// Default tangent-space height scale for parallax occlusion mapping.
+pub const DEFAULT_PARALLAX_SCALE: f32 = 0.04;
+
+/// Number of depth layers used by tangent-space parallax occlusion mapping.
+/// Mirrors `parallaxOcclusionMap` in `shaders/vulkan.frag` (32 at grazing, 8 head-on).
+pub fn parallax_layer_count(view_dir_ts_z: f32) -> u32 {
+    let t = view_dir_ts_z.abs().clamp(0.0, 1.0);
+    let layers = 32.0 + (8.0 - 32.0) * t;
+    layers.round() as u32
+}
+
+/// CPU mirror of the tangent-space parallax occlusion ray march in `shaders/vulkan.frag`.
+///
+/// `height_sample(u, v)` returns height in `[0.0, 1.0]` where `1.0` is the surface top
+/// and `0.0` is the deepest recess. Returns the original `uv` when `scale <= 0.0` or
+/// `view_dir_ts` is degenerate/perpendicular to the normal.
+pub fn parallax_occlusion_uv(
+    uv: [f32; 2],
+    view_dir_ts: [f32; 3],
+    scale: f32,
+    height_sample: impl Fn(f32, f32) -> f32,
+) -> [f32; 2] {
+    let vz = view_dir_ts[2].abs();
+    if scale <= 0.0 || !scale.is_finite() || vz < 1e-4 {
+        return uv;
+    }
+    let num_layers = 32.0 + (8.0 - 32.0) * vz.clamp(0.0, 1.0);
+    let layer_depth = 1.0 / num_layers;
+    let vz_clamped = vz.max(0.1);
+    let px = view_dir_ts[0] / vz_clamped * scale;
+    let py = view_dir_ts[1] / vz_clamped * scale;
+    let du = px / num_layers;
+    let dv = py / num_layers;
+
+    let mut cur_u = uv[0];
+    let mut cur_v = uv[1];
+    let mut cur_layer_depth = 0.0f32;
+    let mut cur_depth_map = 1.0 - height_sample(cur_u, cur_v).clamp(0.0, 1.0);
+
+    let max_iters = num_layers.ceil() as usize;
+    for _ in 0..max_iters.min(32) {
+        if cur_layer_depth >= cur_depth_map {
+            break;
+        }
+        cur_u -= du;
+        cur_v -= dv;
+        cur_depth_map = 1.0 - height_sample(cur_u, cur_v).clamp(0.0, 1.0);
+        cur_layer_depth += layer_depth;
+    }
+
+    let prev_u = cur_u + du;
+    let prev_v = cur_v + dv;
+    let after_depth = cur_depth_map - cur_layer_depth;
+    let before_depth =
+        (1.0 - height_sample(prev_u, prev_v).clamp(0.0, 1.0)) - (cur_layer_depth - layer_depth);
+    let denom = after_depth - before_depth;
+    let weight = if denom.abs() > 1e-6 {
+        (after_depth / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        cur_u + (prev_u - cur_u) * weight,
+        cur_v + (prev_v - cur_v) * weight,
+    ]
+}
+
 /// Material properties passed to shader programs (supports legacy diffuse and PBR + transparency).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -89,6 +156,13 @@ pub struct Material {
     pub uv_scale: [f32; 2],
     #[serde(default)]
     pub uv_offset: [f32; 2],
+    /// Optional linear height/displacement texture used for parallax occlusion mapping.
+    #[serde(default)]
+    pub height_texname: String,
+    /// Enable tangent-space parallax occlusion mapping when `height_texname` is bound.
+    /// Defaults to `false` so existing scenes remain unchanged unless opted in.
+    #[serde(default)]
+    pub parallax_enabled: bool,
 }
 
 impl Material {
@@ -111,6 +185,8 @@ impl Material {
             alpha_mode: AlphaMode::Opaque,
             uv_scale: default_uv_scale(),
             uv_offset: [0.0, 0.0],
+            height_texname: String::new(),
+            parallax_enabled: false,
         }
     }
 }
@@ -455,6 +531,140 @@ pub fn transform_bounding_sphere(transform: Mat4, center: Vec3, radius: f32) -> 
         center: world_center,
         radius: (radius * max_axis_scale).max(0.0),
     }
+}
+
+/// Maximum number of skeletal skinning joint matrices per palette upload
+/// shared across Vulkan and Metal (`B-064` / `B-096`).
+/// 128 × 64 bytes = 8 KiB, fitting within both Vulkan's minimum UBO limit (16 KiB)
+/// and Metal's constant-buffer limit (64 KiB).
+pub const MAX_SKIN_JOINTS: usize = 128;
+
+/// Number of bone influences per vertex for 4-bone linear blend skinning.
+pub const SKIN_INFLUENCES_PER_VERTEX: usize = 4;
+
+/// Portable 4-bone skinning influence data for one vertex (`B-064` / `B-096`).
+///
+/// Kept separate from `Vertex8f32` / `VertexPbr` and `Mesh` so legacy
+/// `.bin`/`.bin.gz`/`Q3D2`/`Q3D3` wire formats remain untouched.
+/// Size is 24 bytes with 4-byte alignment and no padding bytes, matching MSL
+/// `struct VertexSkinInfluence { ushort joints[4]; float weights[4]; }`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+pub struct VertexSkinInfluence {
+    pub joints: [u16; SKIN_INFLUENCES_PER_VERTEX],
+    pub weights: [f32; SKIN_INFLUENCES_PER_VERTEX],
+}
+
+impl Default for VertexSkinInfluence {
+    fn default() -> Self {
+        Self {
+            joints: [0; SKIN_INFLUENCES_PER_VERTEX],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Normalize 4 skeletal skinning weights so finite non-negative components sum to 1.0.
+///
+/// Non-finite and negative weights are clamped to `0.0`. If the resulting sum is
+/// negligible (`<= 1e-6`), returns `[1.0, 0.0, 0.0, 0.0]` so pure linear blend
+/// skinning does not collapse vertices to the origin.
+#[inline]
+pub fn normalize_skin_weights(raw: [f32; SKIN_INFLUENCES_PER_VERTEX]) -> [f32; SKIN_INFLUENCES_PER_VERTEX] {
+    let mut cleaned = [0.0f32; SKIN_INFLUENCES_PER_VERTEX];
+    let mut sum = 0.0f32;
+    for (i, &w) in raw.iter().enumerate() {
+        if w.is_finite() && w > 0.0 {
+            cleaned[i] = w;
+            sum += w;
+        }
+    }
+    if sum > 1e-6 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for w in &mut cleaned {
+            *w *= inv;
+        }
+        cleaned
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Compute one joint skinning matrix: `mesh_world_inverse * joint_world * inverse_bind_matrix`.
+#[inline]
+pub fn compute_skin_matrix(
+    mesh_world_inverse: Mat4,
+    joint_world: Mat4,
+    inverse_bind_matrix: Mat4,
+) -> Mat4 {
+    mesh_world_inverse * joint_world * inverse_bind_matrix
+}
+
+/// CPU reference 4-bone linear blend skinning for one vertex position and normal.
+///
+/// Matches the math shared by the Vulkan and Metal vertex shaders. Entries with
+/// non-positive/non-finite weights or out-of-bounds joint indices are skipped;
+/// if no valid influence remains, returns `(position, normal)` unchanged.
+pub fn skin_vertex(
+    position: [f32; 3],
+    normal: [f32; 3],
+    joints: [u16; SKIN_INFLUENCES_PER_VERTEX],
+    weights: [f32; SKIN_INFLUENCES_PER_VERTEX],
+    palette: &[Mat4],
+) -> ([f32; 3], [f32; 3]) {
+    if palette.is_empty() {
+        return (position, normal);
+    }
+    let mut blended = Mat4::ZERO;
+    let mut weight_sum = 0.0f32;
+    for i in 0..SKIN_INFLUENCES_PER_VERTEX {
+        let w = weights[i];
+        if !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        if let Some(&mat) = palette.get(joints[i] as usize) {
+            blended += mat * w;
+            weight_sum += w;
+        }
+    }
+    if weight_sum <= 1e-6 || !weight_sum.is_finite() {
+        return (position, normal);
+    }
+    let inv_sum = 1.0 / weight_sum;
+    let skin_mat = blended * inv_sum;
+    let p_in = Vec4::new(position[0], position[1], position[2], 1.0);
+    let p_out = (skin_mat * p_in).truncate();
+    let n_in = Vec4::new(normal[0], normal[1], normal[2], 0.0);
+    let n_raw = (skin_mat * n_in).truncate();
+    let n_out = if n_raw.length_squared() > 1e-12 && n_raw.is_finite() {
+        n_raw.normalize()
+    } else {
+        Vec3::from(normal)
+    };
+    (p_out.to_array(), n_out.to_array())
+}
+
+/// CPU reference skinning for a slice of `Vertex8f32` vertices using a joint matrix palette.
+pub fn skin_mesh_vertices(
+    vertices: &[Vertex8f32],
+    joints: &[[u16; SKIN_INFLUENCES_PER_VERTEX]],
+    weights: &[[f32; SKIN_INFLUENCES_PER_VERTEX]],
+    palette: &[Mat4],
+) -> Vec<Vertex8f32> {
+    let mut out = Vec::with_capacity(vertices.len());
+    for (i, v) in vertices.iter().enumerate() {
+        if let (Some(&j), Some(&w)) = (joints.get(i), weights.get(i)) {
+            let (position, normal) = skin_vertex(v.position, v.normal, j, w, palette);
+            out.push(Vertex8f32 {
+                position,
+                normal,
+                texcoord: v.texcoord,
+            });
+        } else {
+            out.push(*v);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1056,5 +1266,47 @@ mod tests {
         let scaled =
             transform_bounding_sphere(Mat4::from_scale(Vec3::splat(0.25)), Vec3::ZERO, 4.0);
         assert!((scaled.radius - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_material_parallax_serde_defaults_backward_compat() {
+        let mut mat = Material::new("stone", [0.6, 0.6, 0.6], "stone.png");
+        mat.height_texname = "stone_height.png".to_string();
+        mat.parallax_enabled = true;
+
+        let Value::Map(mut entries) = to_value(&mat).unwrap() else {
+            panic!("expected struct map value");
+        };
+        entries.retain(|(k, _)| k != "height_texname" && k != "parallax_enabled");
+        let decoded: Material = from_value(Value::Map(entries)).unwrap();
+        assert!(decoded.height_texname.is_empty());
+        assert!(!decoded.parallax_enabled);
+
+        let roundtripped: Material = from_value(to_value(&mat).unwrap()).unwrap();
+        assert_eq!(roundtripped.height_texname, "stone_height.png");
+        assert!(roundtripped.parallax_enabled);
+    }
+
+    #[test]
+    fn test_parallax_occlusion_uv_and_layers() {
+        assert_eq!(parallax_layer_count(1.0), 8);
+        assert_eq!(parallax_layer_count(0.0), 32);
+        assert_eq!(parallax_layer_count(-1.0), 8);
+
+        // Flat top surface (height = 1.0, depth = 0.0) produces zero UV offset.
+        let flat_uv = parallax_occlusion_uv([0.5, 0.5], [0.5, -0.3, 0.8], 0.04, |_, _| 1.0);
+        assert!((flat_uv[0] - 0.5).abs() < 1e-6);
+        assert!((flat_uv[1] - 0.5).abs() < 1e-6);
+
+        // Disabled scale or degenerate view returns original UV.
+        let disabled = parallax_occlusion_uv([0.25, 0.75], [0.5, 0.5, 0.5], 0.0, |_, _| 0.0);
+        assert_eq!(disabled, [0.25, 0.75]);
+        let degenerate = parallax_occlusion_uv([0.25, 0.75], [1.0, 0.0, 0.0], 0.04, |_, _| 0.0);
+        assert_eq!(degenerate, [0.25, 0.75]);
+
+        // Recessed surface (height = 0.5, depth = 0.5) shifts UV opposite V.xy / V.z.
+        let recessed = parallax_occlusion_uv([0.5, 0.5], [0.5, 0.0, 1.0], 0.04, |_, _| 0.5);
+        assert!((recessed[0] - 0.49).abs() < 2e-3, "got {:?}", recessed);
+        assert!((recessed[1] - 0.5).abs() < 1e-6, "got {:?}", recessed);
     }
 }

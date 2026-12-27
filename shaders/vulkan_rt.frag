@@ -34,6 +34,7 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 pbrParams;
     vec4 uvTransform;
     vec4 mapFlags;
+    vec4 parallaxParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;

@@ -103,7 +103,7 @@ const METAL_DRAW_BLOCK_STRIDE: usize =
     (std::mem::size_of::<MetalDrawBlock>() + METAL_CONSTANT_BUFFER_ALIGN - 1)
         & !(METAL_CONSTANT_BUFFER_ALIGN - 1);
 
-/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` and `src/renderer.rs` (48 bytes).
+/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` and `src/renderer.rs` (64 bytes).
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -114,6 +114,8 @@ struct MetalMaterialUniforms {
     uv_transform: [f32; 4],
     /// x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     map_flags: [f32; 4],
+    /// x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    parallax_params: [f32; 4],
 }
 
 #[cfg(target_os = "macos")]
@@ -123,6 +125,7 @@ impl Default for MetalMaterialUniforms {
             pbr_params: [0.0, 0.85, 1.0, -1.0],
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             map_flags: [0.0, 0.0, 0.0, 0.0],
+            parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
         }
     }
 }
@@ -359,6 +362,7 @@ impl MetalFrameDraw {
                     0.0
                 },
             ],
+            parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
         }
     }
 }
@@ -617,6 +621,7 @@ pub struct MetalSurface {
     forward_plus_enabled: bool,
     /// Ordered compositor pass chain (B-091).
     post_chain: Vec<crate::renderer::PassNode>,
+    oit_enabled: bool,
     /// Real Obj-C surface handle (None until the main-thread attach runs).
     layer: Option<RetainedLayer>,
     /// Real `id<MTLDevice>` (None → system default resolved on attach).
@@ -638,6 +643,10 @@ pub struct MetalSurface {
     /// Per-mesh cached world bounding spheres (center, radius) for the Forward+
     /// per-object light culling (B-086).
     mesh_bounds: Vec<crate::common::BoundingSphere>,
+    /// Per-mesh 4-bone skeletal skinning influences (parity hook for B-064 / B-096).
+    mesh_skin_influences: Vec<Vec<crate::common::VertexSkinInfluence>>,
+    /// Per-skin joint matrix palettes (`inverse(mesh_world) * joint_world * IBM`).
+    skin_palettes: Vec<Vec<Mat4>>,
     draws_scratch: Vec<MetalFrameDraw>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
@@ -691,6 +700,7 @@ impl MetalSurface {
             reflections_enabled: true,
             forward_plus_enabled: true,
             post_chain: crate::renderer::default_post_chain(),
+            oit_enabled: false,
             layer: None,
             device: None,
             pending_attach: true,
@@ -701,6 +711,8 @@ impl MetalSurface {
             opaque_scratch: Vec::new(),
             blended_scratch: Vec::new(),
             mesh_bounds: Vec::new(),
+            mesh_skin_influences: Vec::new(),
+            skin_palettes: Vec::new(),
             draws_scratch: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
@@ -972,6 +984,46 @@ impl RendererBackend for MetalSurface {
 
     fn post_chain(&self) -> Vec<crate::renderer::PassNode> {
         self.post_chain.clone()
+    }
+
+    fn set_oit_enabled(&mut self, enabled: bool) {
+        self.oit_enabled = enabled;
+    }
+
+    fn is_oit_enabled(&self) -> bool {
+        self.oit_enabled
+    }
+
+    fn set_mesh_skin_influences(
+        &mut self,
+        slot_idx: usize,
+        influences: &[crate::common::VertexSkinInfluence],
+    ) -> Result<(), RendererError> {
+        if self.mesh_skin_influences.len() <= slot_idx {
+            self.mesh_skin_influences.resize_with(slot_idx + 1, Vec::new);
+        }
+        self.mesh_skin_influences[slot_idx] = influences.to_vec();
+        Ok(())
+    }
+
+    fn set_skin_palette(
+        &mut self,
+        skin_index: usize,
+        matrices: &[Mat4],
+    ) -> Result<(), RendererError> {
+        if matrices.len() > crate::common::MAX_SKIN_JOINTS {
+            return Err(RendererError::VulkanError(format!(
+                "Metal skin palette {} exceeds MAX_SKIN_JOINTS ({} > {})",
+                skin_index,
+                matrices.len(),
+                crate::common::MAX_SKIN_JOINTS
+            )));
+        }
+        if self.skin_palettes.len() <= skin_index {
+            self.skin_palettes.resize_with(skin_index + 1, Vec::new);
+        }
+        self.skin_palettes[skin_index] = matrices.to_vec();
+        Ok(())
     }
 
     fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize> {

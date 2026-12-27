@@ -1,0 +1,37 @@
+#version 450
+
+// Separable 9-tap Gaussian blur pass for bloom mip levels (B-092).
+// Run once with step = (1/w, 0) and once with step = (0, 1/h).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dstTex;
+
+layout(push_constant) uniform BloomBlurParams {
+    // xy = directional texel step, zw = unused
+    vec4 stepAndUnused;
+    // w0, w1, w2, w3
+    vec4 weights0;
+    // x = w4, yzw = unused
+    vec4 weights1;
+} pc;
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(dstSize);
+    vec2 stepUv = pc.stepAndUnused.xy;
+
+    vec3 sum = texture(srcTex, uv).rgb * pc.weights0.x;
+    sum += (texture(srcTex, uv + stepUv * 1.0).rgb + texture(srcTex, uv - stepUv * 1.0).rgb) * pc.weights0.y;
+    sum += (texture(srcTex, uv + stepUv * 2.0).rgb + texture(srcTex, uv - stepUv * 2.0).rgb) * pc.weights0.z;
+    sum += (texture(srcTex, uv + stepUv * 3.0).rgb + texture(srcTex, uv - stepUv * 3.0).rgb) * pc.weights0.w;
+    sum += (texture(srcTex, uv + stepUv * 4.0).rgb + texture(srcTex, uv - stepUv * 4.0).rgb) * pc.weights1.x;
+
+    imageStore(dstTex, gid, vec4(max(sum, vec3(0.0)), 1.0));
+}
