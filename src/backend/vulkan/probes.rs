@@ -186,7 +186,14 @@ impl VulkanState {
                     self.device.cmd_end_render_pass(cmd);
                 }
                 // Copy the rendered face into this probe's cubemap layer.
-                let face_range = vk::ImageSubresourceRange {
+                let scratch_range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let cube_range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
                     level_count: 1,
@@ -201,7 +208,7 @@ impl VulkanState {
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(self.probe_face_image)
-                        .subresource_range(face_range)
+                        .subresource_range(scratch_range)
                         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                     vk::ImageMemoryBarrier::default()
@@ -210,8 +217,8 @@ impl VulkanState {
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(probe_image)
-                        .subresource_range(face_range)
-                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .subresource_range(cube_range)
+                        .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                 ];
                 unsafe {
@@ -258,7 +265,7 @@ impl VulkanState {
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(self.probe_face_image)
-                            .subresource_range(face_range)
+                            .subresource_range(scratch_range)
                             .src_access_mask(vk::AccessFlags::TRANSFER_READ)
                             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
                         vk::ImageMemoryBarrier::default()
@@ -267,14 +274,15 @@ impl VulkanState {
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(probe_image)
-                            .subresource_range(face_range)
+                            .subresource_range(cube_range)
                             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .dst_access_mask(vk::AccessFlags::SHADER_READ),
                     ];
                     self.device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -457,7 +465,7 @@ impl VulkanState {
             vk::SampleCountFlags::TYPE_1,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         )?;
-        let (pipeline_layout, pipeline, _ds, _blend) = create_main_pipeline(
+        let (pipeline_layout, pipeline, ds_pipeline, blend_pipeline) = create_main_pipeline(
             &self.device,
             render_pass,
             self.descriptor_set_layout,
@@ -467,6 +475,10 @@ impl VulkanState {
             vk::SampleCountFlags::TYPE_1,
             shader,
         )?;
+        unsafe {
+            self.device.destroy_pipeline(ds_pipeline, None);
+            self.device.destroy_pipeline(blend_pipeline, None);
+        }
         let attachments = [face_view, depth.2];
         let fb_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -587,14 +599,17 @@ impl VulkanState {
             return false;
         }
         let probe = self.reflection_probes.remove(id.0);
+        self.probe_uniform_dirty = true;
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        self.write_probe_descriptor();
         unsafe {
             self.device.destroy_image_view(probe.cubemap.view, None);
             self.device.destroy_image(probe.cubemap.image, None);
             self.device.free_memory(probe.cubemap.memory, None);
             self.device.destroy_sampler(probe.cubemap.sampler, None);
         }
-        self.probe_uniform_dirty = true;
-        self.write_probe_descriptor();
         true
     }
 }

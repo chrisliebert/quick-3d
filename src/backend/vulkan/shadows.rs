@@ -260,6 +260,69 @@ pub(crate) fn round_local_shadow_layers(layers: u32) -> u32 {
 
 /// Creates the local (point/spot) shadow cube-array atlas: image, device memory,
 /// a `CUBE_ARRAY` sampling view, and per-layer 2D views (B-089).
+/// Transitions newly created depth array/cube images from `UNDEFINED` to
+/// `SHADER_READ_ONLY_OPTIMAL` so frames that bind them without rendering into
+/// every layer never trigger invalid-layout hazards.
+pub(super) fn transition_depth_layers_to_shader_read(
+    device: &ash::Device,
+    command_pool: vk::CommandPool,
+    graphics_queue: vk::Queue,
+    images: &[vk::Image],
+    layer_count: u32,
+) -> Result<(), RendererError> {
+    if images.is_empty() || layer_count == 0 {
+        return Ok(());
+    }
+    let alloc_info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    let cmd = unsafe { device.allocate_command_buffers(&alloc_info)? }[0];
+    let begin_info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    unsafe {
+        device.begin_command_buffer(cmd, &begin_info)?;
+        let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
+            .iter()
+            .filter(|&&img| img != vk::Image::null())
+            .map(|&img| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(img)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count,
+                    })
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            })
+            .collect();
+        if !barriers.is_empty() {
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+        }
+        device.end_command_buffer(cmd)?;
+        let submit = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd))];
+        device.queue_submit(graphics_queue, &submit, vk::Fence::null())?;
+        device.queue_wait_idle(graphics_queue)?;
+        device.free_command_buffers(command_pool, std::slice::from_ref(&cmd));
+    }
+    Ok(())
+}
+
 pub(super) fn create_local_shadow_resources(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,

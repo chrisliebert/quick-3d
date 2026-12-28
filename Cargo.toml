@@ -125,6 +125,13 @@ path = "tests/ray_tracing_toggle.rs"
 harness = false
 required-features = ["native-gpu"]
 
+# Comprehensive live Vulkan GPU E2E sweep across S12-S18 features.
+[[test]]
+name = "vulkan_features_e2e"
+path = "tests/vulkan_features_e2e.rs"
+harness = false
+required-features = ["native-gpu"]
+
 # WASM export example (B-044): builds with `cargo build --lib --target
 # wasm32-unknown-unknown --no-default-features` plus the wasm feature set.
 [[example]]

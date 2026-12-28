@@ -211,6 +211,7 @@ pub(crate) struct VulkanState {
     anisotropy_supported: bool,
     device_max_anisotropy: f32,
     device_max_lod_bias: f32,
+    backend_capabilities: crate::backend::BackendCapabilities,
     sampler_config: SamplerConfig,
     default_normal_image: vk::Image,
     default_normal_memory: vk::DeviceMemory,
@@ -550,6 +551,28 @@ impl VulkanState {
         }
         let draw_indirect_count_supported = dev_props.api_version >= vk::API_VERSION_1_2
             && vulkan12_query.draw_indirect_count == vk::TRUE;
+        let float16_supported = dev_props.api_version >= vk::API_VERSION_1_2
+            && vulkan12_query.shader_float16 == vk::TRUE;
+        let backend_capabilities = crate::backend::BackendCapabilities {
+            compute: true,
+            storage_buffers: dev_props.limits.max_per_stage_descriptor_storage_buffers > 0,
+            float16: float16_supported,
+            float32_filterable: true,
+            multi_draw_indirect: multi_draw_indirect_supported,
+            draw_indirect_count: draw_indirect_count_supported,
+            max_anisotropy: if anisotropy_enabled {
+                device_max_anisotropy
+            } else {
+                1.0
+            },
+            max_sample_count: msaa_samples.as_raw(),
+            max_storage_buffer_binding_size: dev_props.limits.max_storage_buffer_range as u64,
+            max_storage_buffers_per_shader_stage: dev_props
+                .limits
+                .max_per_stage_descriptor_storage_buffers,
+            max_texture_dimension_2d: dev_props.limits.max_image_dimension2_d,
+            ray_tracing_supported,
+        };
 
         let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
         if ray_tracing_supported {
@@ -965,6 +988,13 @@ impl VulkanState {
             local_shadow_cube_view[f] = lcview;
             local_shadow_layer_views[f] = llviews;
         }
+        transition_depth_layers_to_shader_read(
+            &device,
+            command_pool,
+            graphics_queue,
+            &local_shadow_image,
+            6,
+        )?;
 
         // Skybox resources
         let (skybox_vertex_buffer, skybox_vertex_memory) = upload_device_local_buffer(
@@ -1879,6 +1909,7 @@ impl VulkanState {
                 anisotropy_supported: anisotropy_enabled,
                 device_max_anisotropy,
                 device_max_lod_bias,
+                backend_capabilities,
                 sampler_config,
                 default_normal_image,
                 default_normal_memory,
@@ -2357,6 +2388,14 @@ impl VulkanState {
                 self.local_shadow_framebuffers[f].push(fb);
             }
         }
+        let rounded_layers = round_local_shadow_layers(layers).max(6);
+        transition_depth_layers_to_shader_read(
+            &self.device,
+            self.command_pool,
+            self.graphics_queue,
+            &self.local_shadow_image,
+            rounded_layers,
+        )?;
         self.local_shadow_layer_capacity = round_local_shadow_layers(layers);
         self.write_local_shadow_descriptors();
         Ok(())
@@ -2674,6 +2713,9 @@ impl VulkanState {
             .anisotropy_enable(aniso_on)
             .max_anisotropy(if aniso_on { clamped.anisotropy } else { 1.0 });
         let new_sampler = unsafe { self.device.create_sampler(&sampler_info, None)? };
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
         let old_sampler = std::mem::replace(&mut self.shared_sampler, new_sampler);
         self.sampler_config = clamped;
 
@@ -2725,9 +2767,6 @@ impl VulkanState {
                 self.local_shadow_sampler,
             );
         }
-        unsafe {
-            self.device.destroy_sampler(old_sampler, None);
-        }
         let skybox_size = (1u32 << self.skybox_cubemap.mip_levels.saturating_sub(1)).max(1);
         self.refresh_skybox_ibl_sampler(skybox_size)?;
         update_skybox_descriptor_sets(
@@ -2737,7 +2776,12 @@ impl VulkanState {
             self.skybox_cubemap.sampler,
             &self.frame_ubo_buffers,
         );
+        self.write_probe_descriptor();
         self.write_reflection_descriptors();
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_sampler(old_sampler, None);
+        }
         Ok(())
     }
 
@@ -6070,8 +6114,12 @@ impl Drop for VulkanState {
                 self.device.destroy_sampler(probe.cubemap.sampler, None);
             }
             if self.probe_pipeline != vk::Pipeline::null() {
+                let mut seen = Vec::with_capacity(6);
                 for fb in self.probe_framebuffers {
-                    self.device.destroy_framebuffer(fb, None);
+                    if fb != vk::Framebuffer::null() && !seen.contains(&fb) {
+                        self.device.destroy_framebuffer(fb, None);
+                        seen.push(fb);
+                    }
                 }
                 self.device.destroy_pipeline(self.probe_pipeline, None);
                 self.device
@@ -6180,6 +6228,10 @@ impl VulkanState {
 impl RendererBackend for VulkanState {
     fn kind(&self) -> BackendKind {
         BackendKind::Vulkan
+    }
+
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        self.backend_capabilities
     }
 
     fn extent(&self) -> (u32, u32) {
