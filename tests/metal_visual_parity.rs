@@ -38,8 +38,8 @@ const H: u32 = 64;
 const CLEAR_RGBA: [f64; 4] = [10.0 / 255.0, 20.0 / 255.0, 40.0 / 255.0, 1.0];
 const CLEAR_BYTES: [u8; 4] = [10, 20, 40, 255];
 
-/// Mirrors `MetalFrameUniforms` in `src/backend/metal.rs` and `FrameUniforms` in
-/// `src/backend/metal_shaders.rs` (`quick3d_lit`).
+/// Mirrors `MetalFrameUniforms` in `src/backend/metal/mod.rs` and `FrameUniforms` in
+/// `src/backend/metal/shaders.rs` (`quick3d_lit`, 448 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct FrameUniformsPayload {
@@ -52,9 +52,13 @@ struct FrameUniformsPayload {
     reflection_params: [f32; 4],
     viewport: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
+    light_params: [f32; 4],
+    probe_position: [f32; 4],
+    probe_box_min: [f32; 4],
+    probe_box_max: [f32; 4],
 }
 
-/// Mirrors `DrawBlock` in `src/backend/metal_shaders.rs` (`quick3d_lit`).
+/// Mirrors `DrawBlock` in `src/backend/metal/shaders.rs` (`quick3d_lit`).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct DrawBlockPayload {
@@ -63,13 +67,20 @@ struct DrawBlockPayload {
     diffuse: [f32; 4],
 }
 
-/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` (`quick3d_lit`).
+/// Mirrors `MetalMaterialUniforms` in `src/backend/metal/mod.rs` and
+/// `MaterialUniforms` in `src/backend/metal/shaders.rs` (`quick3d_lit`, 144 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct MaterialUniformsPayload {
     pbr_params: [f32; 4],
     uv_transform: [f32; 4],
     map_flags: [f32; 4],
+    parallax_params: [f32; 4],
+    emissive_params: [f32; 4],
+    ao_params: [f32; 4],
+    clearcoat_params: [f32; 4],
+    sheen_params: [f32; 4],
+    transmission_params: [f32; 4],
 }
 
 impl Default for MaterialUniformsPayload {
@@ -78,6 +89,12 @@ impl Default for MaterialUniformsPayload {
             pbr_params: [0.0, 0.85, 1.0, -1.0],
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             map_flags: [0.0, 0.0, 0.0, 0.0],
+            parallax_params: [0.0, quick3d::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
+            emissive_params: [0.0, 0.0, 0.0, 0.0],
+            ao_params: [0.0, 1.0, 0.0, 0.0],
+            clearcoat_params: [0.0, 0.0, 0.0, 0.0],
+            sheen_params: [0.0, 0.0, 0.0, 0.0],
+            transmission_params: [0.0, quick3d::common::DEFAULT_IOR, 0.0, 0.0],
         }
     }
 }
@@ -116,6 +133,10 @@ impl FrameUniformsPayload {
             reflection_params: [1.0, 1.0, 0.0, 0.0],
             viewport: [W as f32, H as f32, 1.0 / W as f32, 1.0 / H as f32],
             inv_view_proj,
+            light_params: [0.0; 4],
+            probe_position: [0.0; 4],
+            probe_box_min: [0.0; 4],
+            probe_box_max: [0.0; 4],
         }
     }
 }
@@ -164,7 +185,7 @@ impl OffscreenMetalHarness {
         {
             let pipe = surface.pipeline_mut();
             let count = pipe.compile_all_msl_libraries().expect("compile MSL");
-            assert_eq!(count, 4);
+            assert_eq!(count, 6);
             let _ = pipe.depth_stencil_state().expect("depth stencil state");
         }
         let device = surface.pipeline().device().inner();
@@ -316,7 +337,7 @@ impl OffscreenMetalHarness {
         winding: MTLWinding,
         cull_mode: MTLCullMode,
     ) -> Vec<u8> {
-        assert_eq!(std::mem::size_of::<FrameUniformsPayload>(), 384);
+        assert_eq!(std::mem::size_of::<FrameUniformsPayload>(), 448);
         let frame_ubo = self.upload_shared_bytes(bytemuck::bytes_of(uniforms));
 
         let mut prepared = Vec::with_capacity(draws.len());
@@ -416,6 +437,9 @@ impl OffscreenMetalHarness {
                 encoder.setFragmentTexture_atIndex(Some(&self.default_normal_tex), 2);
                 encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 3);
                 encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 4);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 8);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 9);
+                encoder.setFragmentTexture_atIndex(Some(&self.default_normal_tex), 10);
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
                     MTLPrimitiveType::Triangle,
                     *index_count as NSUInteger,
@@ -1025,7 +1049,7 @@ fn test_bin_gz_scene_uploads_and_renders_offscreen_under_debug_layer() {
 #[test]
 fn pbr_shadow_overlay_pipelines_and_canvas_constructor_parity() {
     assert_eq!(std::mem::size_of::<VertexPbr>(), 48);
-    assert_eq!(std::mem::size_of::<MaterialUniformsPayload>(), 48);
+    assert_eq!(std::mem::size_of::<MaterialUniformsPayload>(), 144);
     assert_eq!(std::mem::size_of::<OverlayVertex>(), 28);
 
     let mut harness = OffscreenMetalHarness::new(W, H);
