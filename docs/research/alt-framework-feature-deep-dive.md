@@ -21,7 +21,7 @@ in a way Unity/Godot (full engines) and Bevy (ECS-centric) are not.
 
 Key structural comparison:
 
-| Concern | OGRE 14 (≤14.6) | OGRE-Next 2.3 / 3.0 | OpenSceneGraph 3.6.5 | VulkanSceneGraph 1.1.x | quick-3d (post-S14) |
+| Concern | OGRE 14 (≤14.6) | OGRE-Next 2.3 / 3.0 | OpenSceneGraph 3.6.5 | VulkanSceneGraph 1.1.x | quick-3d (post-S18) |
 |---|---|---|---|---|---|
 | Core language | C++ | C++ (data-oriented / SoA) | C++ (C++98/11; maintenance mode) | C++17 (custom `IntrusiveAllocator`, built-in GLSL math) | Rust (modular `src/{assets,backend/{vulkan,metal,webgpu},ffi,platform,renderer,scene}/`) |
 | Primary API | Scene-oriented C++ classes | `OgreNext` (`SceneManager`, `Item`, `Hlms`, `AbiCookie` check in 3.0) | Scene-graph C++ (`osg::Group`, `StateSet`, `NodeVisitor`, `OpenThreads`) | Explicit Vulkan scene graph (`vsg::Node`, `RecordTraversal`, `RenderGraph`, `ViewDependentState`) | `Renderer` / `SceneGraph` / `Camera` + 118-export C ABI (`genbind`-generated [`quick3d.h`](../../quick3d.h), `catch_unwind` guarded) |
@@ -32,7 +32,7 @@ Key structural comparison:
 
 The important architectural difference: **OGRE's RTSS, OGRE-Next's HLMS, and VSG's `#pragma(tic)`
 `ShaderSet` synthesize or compose shaders per material/feature state.** quick-3d's hand-written
-GLSL shaders (14 sources post-S14, cached via a bounded LRU permutation cache) now cover most fixed
+GLSL shaders (25 sources post-S18, cached via a bounded LRU permutation cache) now cover most fixed
 lighting, shadow, post-process, and RT features — the remaining structural gap is general per-user
 shader synthesis, not individual lighting features. OSG 3.6.5 sits at the opposite end: deeply
 battle-tested for simulation/GIS (`PagedLOD`, `osgTerrain`, `osgEarth`) but frozen on OpenGL without

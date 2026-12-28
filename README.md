@@ -97,7 +97,7 @@ src/
 - **WGSL Shaders (WebGPU):** All 23 non-RT shaders under `shaders/wgsl/*.wgsl` are embedded by [`src/backend/webgpu/shaders.rs`](src/backend/webgpu/shaders.rs) and validated with `naga::valid::Validator` (`cargo test --lib --features webgpu wgsl`).
 - **C ABI Header:** [`build.rs`](build.rs) invokes `genbind v0.2.2` against `src/lib.rs` to write `$OUT_DIR/quick3d.h` (including `KeyCode`). After changing C exports, copy the generated header to [`quick3d.h`](quick3d.h).
 
-*Recent milestone note:* [Sprint S10](docs/sprints/sprint-s10.md) completed all 11/11 items covering CPU heightfield terrain/deformation, SQLite/format/exporter hardening, gamepad/camera/input ABI tests, WASM browser smoke tests, and cross-language FFI checks.
+*Documentation hub:* See [`docs/README.md`](docs/README.md) for the organized guide index across rendering, backends, asset formats, terrain, FFI/TypeScript bindings, and research comparisons. *Recent milestone:* Sprints `S1`–`S18` (`172/172` backlog rows) are complete, including the opt-in WebGPU/`naga` backend ([`sprint-s18.md`](docs/sprints/sprint-s18.md)) and live Vulkan E2E validation (`tests/vulkan_features_e2e.rs`, 0 validation errors).
 
 ---
 

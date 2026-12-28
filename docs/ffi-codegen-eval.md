@@ -1,5 +1,7 @@
 # FFI Header Codegen Evaluation (`genbind`) — GH #13
 
+> **Historical evaluation snapshot:** Measurements below (`52/52` exports) were recorded when integrating `genbind` `v0.2.2`. The checked-in [`quick3d.h`](../quick3d.h) now exports **118** `extern` functions (see [`ffi.md`](ffi.md) and [`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md)).
+
 ## Recommendation
 
 **Use [`chrisliebert/rust-genbind`](https://github.com/chrisliebert/rust-genbind) (latest release: [`v0.2.2`](https://github.com/chrisliebert/rust-genbind/releases/tag/v0.2.2), commit `f4a8e9b`) — do *not* adopt `cbindgen`.**

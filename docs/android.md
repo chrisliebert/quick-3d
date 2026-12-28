@@ -90,7 +90,7 @@ No runtime shader files are required on Android unless you want to hot-swap or o
 
 In [`app/build.gradle.kts`](examples/android/app/build.gradle.kts):
 
-1. `syncQuick3dAssets` copies `../../../../test.bin.gz` and `../../../../shaders/*.spv` into `build/generated/quick3dAssets/` so binary files are never duplicated in git.
+1. `syncQuick3dAssets` copies `../../../../test.bin.gz` (and optional pre-compiled override `.spv` files from `target/` if desired) into `build/generated/quick3dAssets/` so binary files are never duplicated in git. Note that `build.rs` compiles `shaders/*.{vert,frag,comp}` into `$OUT_DIR/shaders/*.spv` automatically; default shaders are embedded into the binary and do not need to be copied from `shaders/`.
 2. `androidResources { noCompress += listOf("spv", "gz", "bin") }` keeps assets uncompressed in the APK (allowing `AAssetManager` file-descriptor access if desired).
 
 Because Android APK assets live inside the ZIP archive rather than on the POSIX filesystem, [`rust/src/lib.rs`](examples/android/rust/src/lib.rs) provides two options:
