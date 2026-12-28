@@ -28,7 +28,7 @@ public readonly struct Mouse
 }
 
 /// <summary>
-/// Source-generated P/Invoke declarations matching all 111 C ABI exports in <c>quick3d.h</c>.
+/// Source-generated P/Invoke declarations matching all 118 C ABI exports in <c>quick3d.h</c>.
 /// </summary>
 internal static partial class NativeMethods
 {
@@ -278,7 +278,7 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void wait_console_quit(ulong handle);
 
-    // ---- Renderer (65) ----
+    // ---- Renderer (72) ----
 
     [LibraryImport(LibraryName, EntryPoint = "create_renderer_from_db_loader")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -344,6 +344,53 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool renderer_is_ray_tracing_supported(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_webgpu_available")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_webgpu_available();
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_preferred_backend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_preferred_backend(int backend);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_preferred_backend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_preferred_backend();
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_backend_kind")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_backend_kind(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_downlevel")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_downlevel(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_device_lost")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_device_lost(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_get_capabilities")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_get_capabilities(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] out bool outCompute,
+        [MarshalAs(UnmanagedType.U1)] out bool outStorageBuffers,
+        [MarshalAs(UnmanagedType.U1)] out bool outFloat16,
+        [MarshalAs(UnmanagedType.U1)] out bool outFloat32Filterable,
+        [MarshalAs(UnmanagedType.U1)] out bool outMultiDrawIndirect,
+        [MarshalAs(UnmanagedType.U1)] out bool outDrawIndirectCount,
+        out float outMaxAnisotropy,
+        out int outMaxSampleCount,
+        out ulong outMaxStorageBufferBindingSize,
+        out int outMaxStorageBuffersPerShaderStage,
+        out int outMaxTextureDimension2d,
+        [MarshalAs(UnmanagedType.U1)] out bool outRayTracingSupported,
+        [MarshalAs(UnmanagedType.U1)] out bool outIsDownlevel);
 
     [LibraryImport(LibraryName, EntryPoint = "renderer_set_local_lights_enabled")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

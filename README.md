@@ -2,7 +2,7 @@
 
 Copyright (C) 2016–2026 Chris Liebert
 
-A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulkan 1.2** (`ash 0.38`) on Linux/Windows/Android and **native Apple Metal** (`objc2-metal 0.3`) on macOS, with `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
+A hardware-accelerated 3D rendering framework written in Rust, powered by **Vulkan 1.2** (`ash 0.38`) on Linux/Windows/Android, **native Apple Metal** (`objc2-metal 0.3`) on macOS, and an opt-in **WebGPU** backend (`wgpu 31` + `naga 31`) for browser `wasm32` and native desktop, with `winit 0.30`, `glam 0.25`, `frustum_query 0.1.4` SIMD culling, and `tobj 4.0` Wavefront OBJ loading.
 
 | Windows — Vulkan 1.2 (`ash 0.38`) | macOS — Native Apple Metal (`objc2-metal`) |
 | :---: | :---: |
@@ -44,7 +44,7 @@ Ray tracing adds hardware ray-query lighting with contact shadows along geometri
 | **Forward3D Clustered Light Culling** | Supported | `16×16` tiles × `Z_SLICES = 16` logarithmic depth slices (froxel grid) compute pass (`vulkan_light_cull.comp`) feeding `vulkan.frag`, `vulkan_oit.frag`, and `vulkan_rt.frag` (`Renderer::set_forward_plus_enabled`, default enabled). Metal uses per-object light lists. |
 | **GPU Culling, Indirect & Hi-Z** | Supported | Multi-draw indirect + GPU compute frustum culling (`src/renderer/culling.rs`, `gpu_frustum_cull.comp`) and Hi-Z depth pyramid occlusion culling (`hiz_downsample.comp`, `CullBvh::collect_visible_with_hiz`). |
 | **Scene Reflections & GI Probes** | Supported | Skybox + SSR + baked PCC reflection probes (`add_reflection_probe_with_bounds`), plus baked/real-time SH L2 GI irradiance probe volume (`quick3d::gi`, `GiProbeGrid`, `gi_probe_update.comp` + optional RT bounce `gi_probe_update_rt.comp`). |
-| **Hardware Ray Tracing** | Supported (Vulkan RTX) | Runtime toggle: `Renderer::set_ray_tracing_enabled` / `is_ray_tracing_enabled` / `is_ray_tracing_supported` (default disabled). On Vulkan devices with `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, traces directional/local shadow, reflection, and optional GI bounce rays against scene BLAS/TLAS. |
+| **Hardware Ray Tracing** | Supported (Vulkan RTX) | Runtime toggle: `Renderer::set_ray_tracing_enabled` / `is_ray_tracing_enabled` / `is_ray_tracing_supported` (default disabled). On Vulkan devices with `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, traces directional/local shadow, reflection, and optional GI bounce rays against scene BLAS/TLAS. WebGPU and Metal report unsupported. |
 | **PBR Materials, Animation & Morphs** | Supported | Clearcoat/sheen/transmission/IOR, emissive/AO/unlit, `GltfAnimationPlayer` blending/layers/additive masks/crossfade, glTF morph targets (`MorphTarget`, GPU SSBO in `vulkan.vert` & shadow depth), and GPU compute particle/billboard/ribbon emitters (`quick3d::particles`, `ParticleSystem`). |
 | **Post-Processing Compositor** | Supported | Linear FP16 HDR with exposure & `TonemapMode` (`Aces`/`Agx`/`Reinhard`/`None`), `BloomConfig`, `SsaoConfig`, distance/height `FogConfig`, `PostPass::Fxaa`, 3D LUT `ColorGrading`, `DepthOfField`, camera `MotionBlur`, and optional `Q3D_RELAXED_PRECISION`. |
 | **Scene Graph & SIMD Frustum Culling** | Supported | Hierarchical `SceneGraph`, Welzl minimal enclosing bounding spheres, BVH (`CullBvh`), and `frustum_query 0.1.4` SIMD culling. |
@@ -52,22 +52,24 @@ Ray tracing adds hardware ray-query lighting with contact shadows along geometri
 | **Mesh LOD & Automatic Instancing** | Supported | Quadric-error-metric LOD generation (`quick3d::lod`, 2 index-only levels per mesh, screen-space selection) and automatic GPU instancing of shared-material meshes (`Renderer::set_auto_instancing_enabled`, default enabled, batches of ≥ 8). |
 | **SQLite Scene/Shader Loader (Optional)** | `--features sqlite` | Optional `rusqlite` loader (`DBLoader`) for `.db` scenes and legacy `shaders.db` metadata. |
 | **Asset format support** | Built-in + opt-in Cargo features | Format-by-format loader capability, limitations, sample sources, and end-to-end test instructions are documented in the [asset format matrix](docs/asset-formats.md); the glTF loader's node hierarchy and animation playback, its lack of skinning, and per-format export losses are detailed there. |
-| **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET) | 111-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i), [coverage matrix](ffi/c-abi-coverage.md)) with [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java), and [`ffi/DotNet`](ffi/DotNet/README.md) bindings ([FFI guide](docs/ffi.md)). |
+| **Language Bindings (`ffi/`)** | Supported (C, Python, Lua, Java, .NET, TypeScript) | 118-export C11 ABI ([`quick3d.h`](quick3d.h), [`quick3d.i`](quick3d.i), [coverage matrix](ffi/c-abi-coverage.md)) with [`ffi/C`](ffi/C), [`ffi/Python`](ffi/Python) (118/118), [`ffi/Lua`](ffi/Lua/README.md), [`ffi/Java`](ffi/Java) (83/118 `main`, 84/118 incl. tests), [`ffi/DotNet`](ffi/DotNet/README.md) (`NativeMethods.cs` 118/118, `Wrappers.cs` 85/118), and typed [`ffi/TypeScript/quick3d.d.ts`](ffi/TypeScript/quick3d.d.ts) declarations ([FFI guide](docs/ffi.md)). |
 | **Android Vulkan Example** | Supported | `winit 0.30` + `ash 0.38` NativeActivity/GameActivity project under [`docs/examples/android/`](docs/examples/android/README.md) ([Android guide](docs/android.md)). |
-| **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples` and headless `cargo test` on Ubuntu, Windows, and macOS (Metal), plus downloaded asset format end-to-end coverage on Ubuntu and `wasm32-unknown-unknown` builds. |
+| **Cross-Platform CI** | Supported | GitHub Actions workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/wasm.yml`](.github/workflows/wasm.yml)) running `cargo check --examples`, headless `cargo test`, `wgsl-validation` (`naga`), `webgpu-check` matrix (Linux/Windows/macOS), downloaded asset format end-to-end coverage, and `wasm32` builds (`wasm_scene` + 25 MiB cap + `webgpu-browser-smoke`). |
 | **Apple Metal Backend** | Active (S12–S17 parity sweep; macOS unverified on Windows) | Native macOS Metal backend (`MetalSurface`, default on macOS): `CAMetalLayer`, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural & cubemap skybox, `AlphaMode::Mask`/`Blend`, **6 MSL libraries** (incl. `quick3d_lit_vertex_skinned`, `OIT_RESOLVE_MSL`, `POST_EFFECTS_MSL`), and S12–S17 `RendererBackend` hooks. macOS `rustc` build & `macos-latest` CI remain unverified on Windows. See the [backends guide](docs/backends.md#metal-backend-active-on-macos--github-23). |
+| **WebGPU Backend (Opt-in)** | Supported (`--features webgpu`) | `wgpu 31` + `naga 31` + `pollster 1.0` backend (`src/backend/webgpu/`, `default = ["native-gpu"]` unchanged): 23/23 validated WGSL shaders (`shaders/wgsl/*.wgsl`), full S12–S17 parity minus hardware RT (`is_gi_rt_bounce_supported() == false`), `BackendCapabilities`, WebGL2 downlevel model, device-loss hooks, and `tests/webgpu_parity.rs` (6/6 default, 12/12 `webgpu`). See the [backends guide](docs/backends.md#webgpu-backend-supported--opt-in---features-webgpu). |
 | **Heightfield Terrain** | Supported (CPU + Quadtree LOD + Splatting) | Validated row-major height grid, indexed grid mesh (`to_mesh`/`mesh`), height/normal/ray queries, brush deformation (`deform_brush_tracking`/`set_sample_tracking`), chunked quadtree/geomipmap LOD with crack-preventing skirts (`TerrainQuadtree`, `TerrainLodConfig`, `CullBvh`), and multi-layer texture splatting (`TerrainSplatMap`, `TerrainSplatLayer`). See the [Heightfield guide](docs/heightfield.md). |
-| **WASM Export (`wasm32`)** | Supported (lib + demo) | Portable library builds with `--no-default-features` plus `wasm_triangle` WebGL2 demo (`--features wasm-export`, [`examples-wasm/`](examples-wasm/Cargo.toml)); full `Renderer` web backend parity is *Planned*. See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
+| **WASM Export (`wasm32`)** | Supported (`wasm_scene` + `wasm_triangle`) | Interactive WebGPU browser viewer (`--no-default-features --features webgpu,wasm-export`, [`examples-wasm/src/scene.rs`](examples-wasm/src/scene.rs) + `examples-wasm/web/viewer.html`) plus minimal `wasm_triangle` WebGL2 smoke demo (`--features wasm-export`). See the [backends guide](docs/backends.md#wasm-export-wasm32-unknown-unknown). |
 
 ## Language Bindings (`ffi/`)
 
-`quick-3d` exposes 111 C FFI entry points and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples, and [`ffi/c-abi-coverage.md`](ffi/c-abi-coverage.md) for the per-binding parity audit):
+`quick-3d` exposes 118 C FFI entry points (including 7 Sprint S18 WebGPU/`BackendCapabilities` exports) and 149 `KeyCode` constants in [`quick3d.h`](quick3d.h) for non-Rust consumers (see [`docs/ffi.md`](docs/ffi.md) for build flags, SWIG details, and interactive examples, and [`ffi/c-abi-coverage.md`](ffi/c-abi-coverage.md) for the per-binding parity audit):
 
 - **C11 ([`ffi/C`](ffi/C)):** CMake (`>= 3.16`) static or shared linking; verify with `cargo test --manifest-path ffi/C/Cargo.toml`.
-- **Python 3 ([`ffi/Python`](ffi/Python)):** SWIG wrapper with automatic `ctypes` fallback; verify with `python -B ffi/Python/test.py --headless` or `cargo test --manifest-path ffi/Python/Cargo.toml`.
+- **Python 3 ([`ffi/Python`](ffi/Python)):** SWIG wrapper with automatic `ctypes` fallback (118/118); verify with `python -B ffi/Python/test.py --headless` or `cargo test --manifest-path ffi/Python/Cargo.toml`.
 - **Lua / LuaJIT ([`ffi/Lua`](ffi/Lua/README.md)):** LuaJIT `ffi.cdef` or SWIG module; verify with `cargo test --manifest-path ffi/Lua/Cargo.toml`.
-- **Java 25 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI; verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
-- **.NET 11 / C# ([`ffi/DotNet`](ffi/DotNet/README.md)):** Zero-SWIG source-generated `[LibraryImport]` P/Invoke + `IDisposable` wrappers; verify with `dotnet run --project ffi/DotNet/Quick3D.Tests`.
+- **Java 25 ([`ffi/Java`](ffi/Java)):** Gradle + `AutoCloseable` wrappers + SWIG JNI (83/118 `main`, 84/118 incl. tests); verify with `cargo test --manifest-path ffi/Java/Cargo.toml`.
+- **.NET 11 / C# ([`ffi/DotNet`](ffi/DotNet/README.md)):** Zero-SWIG source-generated `[LibraryImport]` P/Invoke (`NativeMethods.cs` 118/118) + `IDisposable` wrappers (`Wrappers.cs` 85/118); verify with `dotnet run --project ffi/DotNet/Quick3D.Tests`.
+- **TypeScript / Browser WASM ([`ffi/TypeScript`](ffi/TypeScript/README.md)):** Typed `wasm-bindgen` declarations ([`quick3d.d.ts`](ffi/TypeScript/quick3d.d.ts)) for `WasmSceneViewer`, `BackendCapabilities`, `RenderStats`, and `WebGpuConfig`.
 
 ---
 
@@ -81,7 +83,8 @@ src/
 ├── assets/                # OBJ/MTL loader, optional SQLite (dbloader), multi-format importers, exporters
 ├── backend/
 │   ├── vulkan/            # Vulkan 1.2 backend (pipelines, post, probes, shadows, swapchain, resources, textures)
-│   └── metal/             # Native macOS Metal backend (pipelines, runtime MSL shaders)
+│   ├── metal/             # Native macOS Metal backend (pipelines, runtime MSL shaders)
+│   └── webgpu/            # Opt-in wgpu 31 backend (23 WGSL shaders, lighting, environment, post, compute)
 ├── ffi/                   # Generation-checked handle table and C ABI exports (platform, renderer)
 ├── platform/              # Camera, display/windowing, input, optional gamepad support
 ├── renderer/              # Renderer API, Forward+ culling, IBL, post compositor, ray tracing, types, WASM stub
@@ -91,6 +94,7 @@ src/
 ### Build-Time Code & Shader Generation (`build.rs`)
 
 - **SPIR-V Shaders:** [`build.rs`](build.rs) automatically discovers every `shaders/*.{vert,frag,comp}` source and compiles it targeting Vulkan 1.2 (`--target-env=vulkan1.2`) into `$OUT_DIR/shaders/*.spv`, using `glslc` (from `VULKAN_SDK` or `PATH`) with `glslangValidator` (`-V --target-env vulkan1.2`) as fallback. Pre-compiled `.spv` files do not need to be committed; the Vulkan backend embeds them via `include_bytes!(concat!(env!("OUT_DIR"), "/shaders/<name>.spv"))`.
+- **WGSL Shaders (WebGPU):** All 23 non-RT shaders under `shaders/wgsl/*.wgsl` are embedded by [`src/backend/webgpu/shaders.rs`](src/backend/webgpu/shaders.rs) and validated with `naga::valid::Validator` (`cargo test --lib --features webgpu wgsl`).
 - **C ABI Header:** [`build.rs`](build.rs) invokes `genbind v0.2.2` against `src/lib.rs` to write `$OUT_DIR/quick3d.h` (including `KeyCode`). After changing C exports, copy the generated header to [`quick3d.h`](quick3d.h).
 
 *Recent milestone note:* [Sprint S10](docs/sprints/sprint-s10.md) completed all 11/11 items covering CPU heightfield terrain/deformation, SQLite/format/exporter hardening, gamepad/camera/input ABI tests, WASM browser smoke tests, and cross-language FFI checks.
@@ -117,15 +121,15 @@ cargo check --examples
 cargo test
 ```
 
-*(If building with the optional SQLite feature: `cargo check --features sqlite`.)*
+*(If building with optional features: `cargo check --features sqlite`, `cargo check --features webgpu`, or `cargo test --test webgpu_parity --features webgpu`.)*
 
 ### Android (`NativeActivity` + Vulkan)
 
 See [docs/android.md](docs/android.md) and the reference project under [docs/examples/android/](docs/examples/android/) for `cargo-ndk` setup, `winit 0.30` `AndroidApp` lifecycle integration, Vulkan validation layers, APK asset packaging (`test.bin.gz` / `.spv`), and `surface_alpha` notes.
 
-### Rendering Backends (Vulkan / Metal / WASM)
+### Rendering Backends (Vulkan / Metal / WebGPU / WASM)
 
-See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), the active native macOS Metal backend (`MetalSurface`, triple-buffered lit/depth/texture/alpha/skybox/culling parity + remaining shadow/MSAA/overlay/PBR items), the Vulkan-vs-Metal feature-parity matrix, and the `wasm32-unknown-unknown` quickstart.
+See [docs/backends.md](docs/backends.md) for the rendering backend overview: Vulkan 1.2 (Linux/Windows/Android), native macOS Metal (`MetalSurface`, 6 MSL libraries, S12–S17 hooks), the opt-in **WebGPU** backend (`--features webgpu`, 23/23 `naga`-validated WGSL shaders, full S12–S17 parity minus hardware RT, WebGL2 downlevel model, device-loss callbacks), the Vulkan-vs-Metal-vs-WebGPU feature-parity matrix, browser support matrix, and static-server/Vite quickstarts for `wasm_scene` (`examples-wasm/web/viewer.html`).
 
 ### Heightfield Terrain
 

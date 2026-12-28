@@ -65,6 +65,13 @@ extern void renderer_set_local_light_shadows_enabled(unsigned long long renderer
 extern bool renderer_is_local_light_shadows_enabled(unsigned long long renderer);
 extern bool renderer_shader_permutation_cache_stats(unsigned long long renderer, unsigned long long* out_entries, unsigned long long* out_hits, unsigned long long* out_misses);
 extern bool renderer_is_ray_tracing_supported(unsigned long long renderer);
+extern bool renderer_is_webgpu_available(void);
+extern bool renderer_set_preferred_backend(int backend);
+extern int renderer_preferred_backend(void);
+extern int renderer_backend_kind(unsigned long long renderer);
+extern bool renderer_is_downlevel(unsigned long long renderer);
+extern bool renderer_is_device_lost(unsigned long long renderer);
+extern bool renderer_get_capabilities(unsigned long long renderer, bool* out_compute, bool* out_storage_buffers, bool* out_float16, bool* out_float32_filterable, bool* out_multi_draw_indirect, bool* out_draw_indirect_count, float* out_max_anisotropy, int* out_max_sample_count, unsigned long long* out_max_storage_buffer_binding_size, int* out_max_storage_buffers_per_shader_stage, int* out_max_texture_dimension_2d, bool* out_ray_tracing_supported, bool* out_is_downlevel);
 extern int renderer_upload_texture(unsigned long long renderer, const char* name, const void* rgba, int width, int height, bool linear, int* out_generation);
 extern bool renderer_remove_texture(unsigned long long renderer, int index, int generation);
 extern int renderer_add_material(unsigned long long renderer, const char* name, float diffuse_r, float diffuse_g, float diffuse_b, float metallic_factor, float roughness_factor, float opacity, int alpha_mode, float alpha_cutoff, float uv_scale_x, float uv_scale_y, float uv_offset_x, float uv_offset_y, int albedo_idx, int albedo_gen, int normal_idx, int normal_gen, int rough_idx, int rough_gen, int metal_idx, int metal_gen, int* out_generation);

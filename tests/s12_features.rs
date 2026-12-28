@@ -635,10 +635,10 @@ fn brute_force_tile_planes(
     let h = height as f32;
     let x0 = (tile_x as f32 * TILE_SIZE as f32) / w * 2.0 - 1.0;
     let x1 = ((tile_x + 1) as f32 * TILE_SIZE as f32).min(w) / w * 2.0 - 1.0;
-    // Screen y grows downward while Vulkan NDC y grows upward, so `y0` (the
-    // tile's top edge) is the larger NDC y and `y1` the smaller one.
-    let y0 = 1.0 - (tile_y as f32 * TILE_SIZE as f32) / h * 2.0;
-    let y1 = 1.0 - ((tile_y + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0;
+    // Vulkan NDC Y is flipped by `vulkan_clip_matrix()`, so screen y=0 (top)
+    // maps to NDC y=-1 and y=height (bottom) maps to NDC y=+1 (`y0 < y1`).
+    let y0 = (tile_y as f32 * TILE_SIZE as f32) / h * 2.0 - 1.0;
+    let y1 = ((tile_y + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0 - 1.0;
 
     let normalize = |n: Vec3, d: f32| {
         let len = n.length().max(1e-6);
@@ -649,10 +649,10 @@ fn brute_force_tile_planes(
         normalize(Vec3::new(p00, 0.0, x0), 0.0),
         // x_ndc <= x1  ->  -p00*x - x1*z >= 0
         normalize(Vec3::new(-p00, 0.0, -x1), 0.0),
-        // y_ndc >= y1  ->  -p11*y + y1*z >= 0
-        normalize(Vec3::new(0.0, -p11, y1), 0.0),
-        // y_ndc <= y0  ->  p11*y - y0*z >= 0
-        normalize(Vec3::new(0.0, p11, -y0), 0.0),
+        // y_ndc >= y0  ->  -p11*y + y0*z >= 0
+        normalize(Vec3::new(0.0, -p11, y0), 0.0),
+        // y_ndc <= y1  ->  p11*y - y1*z >= 0
+        normalize(Vec3::new(0.0, p11, -y1), 0.0),
         // z_ndc >= 0  <=>  depth >= near  ->  -z - near >= 0
         normalize(Vec3::new(0.0, 0.0, -1.0), -near),
         // z_ndc <= 1  <=>  depth <= far   ->  z + far >= 0

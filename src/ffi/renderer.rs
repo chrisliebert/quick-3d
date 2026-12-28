@@ -1,6 +1,8 @@
 // Copyright(C) 2016-2026 Chris Liebert
 // C ABI exports for Renderer creation, runtime controls, dynamic scene mutation, and picking.
 
+use std::cell::Cell;
+
 use glam::{Mat4, Vec3};
 
 use crate::camera::Camera;
@@ -10,10 +12,32 @@ use crate::dbloader::DBLoader;
 use crate::display::Display;
 use crate::renderer::{
     MaterialDesc, MaterialId, MeshId, PassNode, PostPass, ReflectionProbeId, Renderer,
-    TextureColorSpace, TextureId,
+    RendererError, TextureColorSpace, TextureId,
 };
 use crate::scene::Scene;
 use crate::shader::Shader;
+
+const BACKEND_AUTO: libc::c_int = 0;
+const BACKEND_VULKAN: libc::c_int = 1;
+const BACKEND_METAL: libc::c_int = 2;
+const BACKEND_WEBGPU: libc::c_int = 3;
+
+thread_local! {
+    static PREFERRED_BACKEND: Cell<libc::c_int> = const { Cell::new(BACKEND_AUTO) };
+}
+
+fn create_renderer_with_preferred_backend(
+    display: &Display,
+    scene: Scene,
+) -> Result<Renderer, RendererError> {
+    let preferred = PREFERRED_BACKEND.with(Cell::get);
+    #[cfg(feature = "webgpu")]
+    if preferred == BACKEND_WEBGPU {
+        return pollster::block_on(Renderer::new_webgpu(display, scene));
+    }
+    let _ = preferred;
+    Renderer::new(display, scene)
+}
 
 // ---------------------------------------------------------------------------
 // C FFI exports
@@ -50,7 +74,7 @@ pub extern "C" fn create_renderer_from_db_loader(dbloader: u64, display: u64) ->
                 return 0;
             }
         };
-        let renderer = match Renderer::new(display, scene) {
+        let renderer = match create_renderer_with_preferred_backend(display, scene) {
             Ok(renderer) => renderer,
             Err(e) => {
                 eprintln!("quick3d: Unable to create renderer: {:?}", e);
@@ -100,7 +124,7 @@ where
                 return 0;
             }
         };
-        let renderer = match Renderer::new(display, scene) {
+        let renderer = match create_renderer_with_preferred_backend(display, scene) {
             Ok(renderer) => renderer,
             Err(e) => {
                 eprintln!("quick3d: Unable to create renderer: {:?}", e);
@@ -648,6 +672,192 @@ pub extern "C" fn renderer_is_ray_tracing_supported(renderer: u64) -> bool {
         Renderer::is_ray_tracing_supported,
     )
     .unwrap_or(false)
+}
+
+/// Returns `true` when this library build includes the optional `webgpu` backend (`B-170`).
+///
+/// `extern bool renderer_is_webgpu_available(void);`
+#[no_mangle]
+pub extern "C" fn renderer_is_webgpu_available() -> bool {
+    std::panic::catch_unwind(|| cfg!(feature = "webgpu")).unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_webgpu_available");
+        false
+    })
+}
+
+/// Sets the thread-local preferred backend used by `create_renderer_from_*` constructors (`B-170`).
+///
+/// Values: `0 = Auto` (platform default), `1 = Vulkan`, `2 = Metal`, `3 = WebGPU`.
+/// Returns `true` when `backend` is valid and compiled/supported on this platform;
+/// otherwise returns `false` without changing the current preference.
+#[no_mangle]
+pub extern "C" fn renderer_set_preferred_backend(backend: libc::c_int) -> bool {
+    std::panic::catch_unwind(|| {
+        let supported = match backend {
+            BACKEND_AUTO => true,
+            BACKEND_VULKAN => cfg!(not(target_os = "macos")),
+            BACKEND_METAL => cfg!(target_os = "macos"),
+            BACKEND_WEBGPU => cfg!(feature = "webgpu"),
+            _ => false,
+        };
+        if supported {
+            PREFERRED_BACKEND.with(|p| p.set(backend));
+        }
+        supported
+    })
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_preferred_backend");
+        false
+    })
+}
+
+/// Returns the thread-local preferred backend (`0 = Auto`, `1 = Vulkan`, `2 = Metal`, `3 = WebGPU`).
+#[no_mangle]
+pub extern "C" fn renderer_preferred_backend() -> libc::c_int {
+    std::panic::catch_unwind(|| PREFERRED_BACKEND.with(Cell::get)).unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_preferred_backend");
+        BACKEND_AUTO
+    })
+}
+
+/// Returns the active backend kind for a live renderer handle:
+/// `0 = Unknown/Invalid`, `1 = Vulkan`, `2 = Metal`, `3 = WebGPU` (`B-170`).
+#[no_mangle]
+pub extern "C" fn renderer_backend_kind(renderer: u64) -> libc::c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+            match r.backend_name() {
+                "vulkan" => BACKEND_VULKAN,
+                "metal" => BACKEND_METAL,
+                "webgpu" => BACKEND_WEBGPU,
+                _ => BACKEND_AUTO,
+            }
+        })
+        .unwrap_or(BACKEND_AUTO)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_backend_kind");
+        BACKEND_AUTO
+    })
+}
+
+/// Returns `true` when the live renderer is running on a downlevel adapter lacking compute or
+/// storage buffers (`B-170`). Returns `false` if `renderer` is invalid.
+#[no_mangle]
+pub extern "C" fn renderer_is_downlevel(renderer: u64) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+            r.capabilities().is_downlevel()
+        })
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_downlevel");
+        false
+    })
+}
+
+/// Returns `true` when the underlying GPU device has been lost (`B-170`).
+/// Returns `false` if `renderer` is invalid.
+#[no_mangle]
+pub extern "C" fn renderer_is_device_lost(renderer: u64) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with(
+            renderer,
+            crate::ffi_handles::RENDERER,
+            Renderer::is_device_lost,
+        )
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_device_lost");
+        false
+    })
+}
+
+/// Writes portable `BackendCapabilities` fields to each non-null output pointer (`B-170`).
+/// Returns `true` if `renderer` is a live handle, or `false` on invalid handle/panic.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Each non-null output pointer must point to a writable value of its declared type.
+pub unsafe extern "C" fn renderer_get_capabilities(
+    renderer: u64,
+    out_compute: *mut bool,
+    out_storage_buffers: *mut bool,
+    out_float16: *mut bool,
+    out_float32_filterable: *mut bool,
+    out_multi_draw_indirect: *mut bool,
+    out_draw_indirect_count: *mut bool,
+    out_max_anisotropy: *mut libc::c_float,
+    out_max_sample_count: *mut libc::c_int,
+    out_max_storage_buffer_binding_size: *mut u64,
+    out_max_storage_buffers_per_shader_stage: *mut libc::c_int,
+    out_max_texture_dimension_2d: *mut libc::c_int,
+    out_ray_tracing_supported: *mut bool,
+    out_is_downlevel: *mut bool,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let caps = renderer.capabilities();
+        if !out_compute.is_null() {
+            unsafe { *out_compute = caps.compute };
+        }
+        if !out_storage_buffers.is_null() {
+            unsafe { *out_storage_buffers = caps.storage_buffers };
+        }
+        if !out_float16.is_null() {
+            unsafe { *out_float16 = caps.float16 };
+        }
+        if !out_float32_filterable.is_null() {
+            unsafe { *out_float32_filterable = caps.float32_filterable };
+        }
+        if !out_multi_draw_indirect.is_null() {
+            unsafe { *out_multi_draw_indirect = caps.multi_draw_indirect };
+        }
+        if !out_draw_indirect_count.is_null() {
+            unsafe { *out_draw_indirect_count = caps.draw_indirect_count };
+        }
+        if !out_max_anisotropy.is_null() {
+            unsafe { *out_max_anisotropy = caps.max_anisotropy };
+        }
+        if !out_max_sample_count.is_null() {
+            unsafe {
+                *out_max_sample_count =
+                    caps.max_sample_count.min(libc::c_int::MAX as u32) as libc::c_int
+            };
+        }
+        if !out_max_storage_buffer_binding_size.is_null() {
+            unsafe { *out_max_storage_buffer_binding_size = caps.max_storage_buffer_binding_size };
+        }
+        if !out_max_storage_buffers_per_shader_stage.is_null() {
+            unsafe {
+                *out_max_storage_buffers_per_shader_stage = caps
+                    .max_storage_buffers_per_shader_stage
+                    .min(libc::c_int::MAX as u32)
+                    as libc::c_int
+            };
+        }
+        if !out_max_texture_dimension_2d.is_null() {
+            unsafe {
+                *out_max_texture_dimension_2d =
+                    caps.max_texture_dimension_2d.min(libc::c_int::MAX as u32) as libc::c_int
+            };
+        }
+        if !out_ray_tracing_supported.is_null() {
+            unsafe { *out_ray_tracing_supported = caps.ray_tracing_supported };
+        }
+        if !out_is_downlevel.is_null() {
+            unsafe { *out_is_downlevel = caps.is_downlevel() };
+        }
+        true
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_get_capabilities");
+        false
+    })
 }
 
 #[inline]
@@ -1434,5 +1644,65 @@ pub extern "C" fn render(renderer: u64, shader: u64, camera: u64, display: u64) 
     }));
     if result.is_err() {
         eprintln!("quick3d: panic caught in render");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_preference_and_invalid_handle_queries() {
+        assert_eq!(renderer_is_webgpu_available(), cfg!(feature = "webgpu"));
+
+        let initial = renderer_preferred_backend();
+        assert!(renderer_set_preferred_backend(BACKEND_AUTO));
+        assert_eq!(renderer_preferred_backend(), BACKEND_AUTO);
+
+        assert!(!renderer_set_preferred_backend(-1));
+        assert!(!renderer_set_preferred_backend(99));
+        assert_eq!(renderer_preferred_backend(), BACKEND_AUTO);
+
+        assert_eq!(
+            renderer_set_preferred_backend(BACKEND_WEBGPU),
+            cfg!(feature = "webgpu")
+        );
+        if cfg!(feature = "webgpu") {
+            assert_eq!(renderer_preferred_backend(), BACKEND_WEBGPU);
+        } else {
+            assert_eq!(renderer_preferred_backend(), BACKEND_AUTO);
+        }
+
+        let _ = renderer_set_preferred_backend(initial);
+
+        for invalid in [0u64, 1, u64::MAX] {
+            assert_eq!(renderer_backend_kind(invalid), BACKEND_AUTO);
+            assert!(!renderer_is_downlevel(invalid));
+            assert!(!renderer_is_device_lost(invalid));
+            let mut compute = true;
+            let mut downlevel = true;
+            let mut max_tex = 1234;
+            unsafe {
+                assert!(!renderer_get_capabilities(
+                    invalid,
+                    &mut compute,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut max_tex,
+                    std::ptr::null_mut(),
+                    &mut downlevel,
+                ));
+            }
+            assert!(compute);
+            assert!(downlevel);
+            assert_eq!(max_tex, 1234);
+        }
     }
 }

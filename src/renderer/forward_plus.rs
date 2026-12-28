@@ -138,14 +138,15 @@ pub fn tile_frustum_planes(
     let h = height.max(1) as f32;
     let x0 = (tile_x as f32 * TILE_SIZE as f32) / w * 2.0 - 1.0;
     let x1 = ((tile_x + 1) as f32 * TILE_SIZE as f32).min(w) / w * 2.0 - 1.0;
-    // Screen y grows downward while Vulkan NDC y grows upward (so y0 > y1).
-    let y0 = 1.0 - (tile_y as f32 * TILE_SIZE as f32) / h * 2.0;
-    let y1 = 1.0 - ((tile_y + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0;
+    // Vulkan NDC Y is flipped by `vulkan_clip_matrix()`, so screen y=0 (top)
+    // maps to NDC y=-1 and y=height (bottom) maps to NDC y=+1 (y0 < y1).
+    let y0 = (tile_y as f32 * TILE_SIZE as f32) / h * 2.0 - 1.0;
+    let y1 = ((tile_y + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0 - 1.0;
     let raw = [
         r0 - r3 * x0,
         r3 * x1 - r0,
-        r1 - r3 * y1,
-        r3 * y0 - r1,
+        r1 - r3 * y0,
+        r3 * y1 - r1,
         r2,
         r3 - r2,
     ];
@@ -588,5 +589,41 @@ mod tests {
         let cell = grid[cluster_index(cx, cy, s_far, gx, gy)];
         assert_eq!(cell[1], 1);
         assert_eq!(indices[1 + cell[0] as usize], 1);
+
+        // Regression guard for Vulkan Y-flip tile coordinates: a light above the
+        // camera (y > 0) must land in top tiles (low tile_y), not bottom tiles.
+        let mut v_table = LightTable::with_capacity(MAX_LIGHTS);
+        v_table.add(Light::point(Vec3::new(0.0, 2.5, -10.0), [1.0; 3], 1.0, 0.5));
+        let mut v_lights = vec![LightUniforms::default(); 1];
+        let v_count = v_table.pack(&mut v_lights);
+        let s_mid = depth_to_cluster_slice(10.0, near, far, Z_SLICES);
+        let top_hits = cull_froxel_lights(
+            cx,
+            2,
+            s_mid,
+            320,
+            180,
+            near,
+            far,
+            &camera.modelview_matrix,
+            &inv,
+            &v_lights,
+            v_count,
+        );
+        let bot_hits = cull_froxel_lights(
+            cx,
+            gy - 3,
+            s_mid,
+            320,
+            180,
+            near,
+            far,
+            &camera.modelview_matrix,
+            &inv,
+            &v_lights,
+            v_count,
+        );
+        assert_eq!(top_hits, vec![0], "upper light must hit top tile");
+        assert!(bot_hits.is_empty(), "upper light must not hit bottom tile");
     }
 }

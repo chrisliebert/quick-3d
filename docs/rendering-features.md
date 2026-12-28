@@ -1,11 +1,13 @@
 # Runtime Rendering Features
 
-Runtime toggles and resources added across Sprints S12–S17 (with the S13 C ABI
-audit in `B-115`), motivated and benchmarked against OGRE 14.6, OGRE-Next
-2.3/3.0, OpenSceneGraph, and VulkanSceneGraph in the
+Runtime toggles and resources added across Sprints S12–S18 (with the S13/S18
+C ABI audits in `B-115` and `B-170`), motivated and benchmarked against OGRE 14.6,
+OGRE-Next 2.3/3.0, OpenSceneGraph, and VulkanSceneGraph in the
 [feature deep dive](research/alt-framework-feature-deep-dive.md). For the full
-111-export C ABI audit and per-language wrapper parity matrix (including S15–S16
-wrapper sync gaps), see [`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md).
+118-export C ABI audit and per-language wrapper parity matrix (including the 7
+new S18 WebGPU/`BackendCapabilities` exports and S15–S16 wrapper sync gaps), see
+[`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md); for browser TypeScript
+definitions, see [`ffi/TypeScript/quick3d.d.ts`](../ffi/TypeScript/quick3d.d.ts).
 Every name below is taken from the current implementation:
 [`src/renderer/mod.rs`](../src/renderer/mod.rs),
 [`src/renderer/post.rs`](../src/renderer/post.rs),
@@ -28,7 +30,10 @@ Every name below is taken from the current implementation:
 Vulkan GLSL sources (25 `shaders/*.{vert,frag,comp}` files) are compiled
 automatically at build time by [`build.rs`](../build.rs) into
 `$OUT_DIR/shaders/*.spv` via `glslc` or `glslangValidator`
-(`--target-env=vulkan1.2`), with no committed `.spv` files required.
+(`--target-env=vulkan1.2`), with no committed `.spv` files required. The opt-in
+WebGPU backend (`--features webgpu`) bundles 23/23 matching non-RT WGSL shaders
+under `shaders/wgsl/*.wgsl`, validated with `naga` (`ValidationFlags::all()`,
+`Capabilities::default()`).
 
 Rust examples assume `use glam::Vec3;` and an existing `renderer: Renderer`,
 `shader: Shader`, `camera: Camera`. C ABI examples use the handle-based
@@ -557,10 +562,27 @@ Core S17 features landed in [`src/assets/gltf/animation.rs`](../src/assets/gltf/
 
 ---
 
+## Sprint S18 Additions (WebGPU Backend, Capabilities & Browser Viewer)
+
+All 12 implementation/build/FFI/test items in Sprint S18 landed behind the opt-in `webgpu` Cargo feature (`wgpu = "31"` with `features = ["webgl"]`, `naga = "31"` with `wgsl-in`, `pollster = "1.0"`; `default = ["native-gpu"]` unchanged):
+
+| Feature | Key APIs / Exports | Details |
+| :--- | :--- | :--- |
+| **WebGPU backend (`src/backend/webgpu/`)** (`B-160`–`B-166`) | `WebGpuBackend`, `WebGpuConfig`, `WebGpuBackendPreference::{Auto, WebGpuOnly, WebGl2}`, `is_gi_rt_bounce_supported()` | Full S12–S17 rendering parity **minus hardware ray tracing** (`is_gi_rt_bounce_supported() == false`): PBR extensions, 4 directional lights, 3-cascade CSM, local cube-array shadows, 128–1,024 light SSBO, Forward3D froxels, rect/tube lights, skybox + FBM clouds, 6-mip IBL, PCC probes, SSR, OIT, decals, `OverlayBatch`, `Rgba16Float` HDR compositor, GPU skinning, morph targets, indirect/Hi-Z culling, compute particles, `Heightfield` LOD/splatting, and non-RT SH L2 GI probes. |
+| **WGSL / `naga` pipeline** (`B-161`) | `shaders/wgsl/*.wgsl`, [`src/backend/webgpu/shaders.rs`](../src/backend/webgpu/shaders.rs) | 23/23 non-RT shaders validated via `naga::valid::Validator` (`@group(0..=3)`, 4/8 vertex SSBOs, 7/8 fragment SSBOs, push constants converted to uniform buffers, WebGPU `+Y` / `[0,1]` depth clip). |
+| **Capabilities & WebGL2 downlevel model** (`B-169`) | `BackendCapabilities` (`downlevel_webgl2`, `is_downlevel`, `supports_compute_pass`, `supports_forward_plus`, `supports_bloom`, `supports_ssao`, `supports_fxaa`, `supports_hiz`, `supports_gpu_particles`, `active_feature_report`) | Uses `Limits::downlevel_webgl2_defaults()` on downlevel adapters and disables compute-only passes safely. Core lit WGSL shaders still bind read-only SSBOs, so strict GL-only contexts (`max_storage_buffers_per_shader_stage == 0`) require a future UBO-only variant. |
+| **Device-loss & error hooks** (`B-160`) | `set_device_lost_callback`, `set_uncaptured_error_callback`, `is_device_lost` | Surfaces GPU device loss and uncaptured validation errors at runtime and in `wasm_scene` HUD stats. |
+| **Browser viewer & TypeScript** (`B-167`, `B-170`) | [`examples-wasm/src/scene.rs`](../examples-wasm/src/scene.rs) (`wasm_scene`), `examples-wasm/web/viewer.html`, [`ffi/TypeScript/quick3d.d.ts`](../ffi/TypeScript/quick3d.d.ts) | Interactive browser viewer with `FlyCameraController`, HUD, runtime toggles, and `?backend=webgl2` / `?scene=test.bin.gz` params; `wasm_triangle` / `index.html` preserved. |
+| **S18 C ABI exports** (`B-170`) | `renderer_is_webgpu_available`, `renderer_set_preferred_backend`, `renderer_preferred_backend`, `renderer_backend_kind`, `renderer_is_downlevel`, `renderer_is_device_lost`, `renderer_get_capabilities` | Brings [`quick3d.h`](../quick3d.h) to **118 exports** (Python 118/118, .NET `NativeMethods.cs` 118/118 / `Wrappers.cs` 85/118, Java 83/118 `main`, 84/118 incl. tests). |
+| **Parity tests & CI** (`B-168`, `B-171`) | [`tests/webgpu_parity.rs`](../tests/webgpu_parity.rs), `ci.yml` (`wgsl-validation`, `webgpu-check`), `wasm.yml` (`wasm_scene`, 25 MiB cap, `webgpu-browser-smoke`) | 6/6 default tests, 12/12 under `--features webgpu` and `--features native-gpu,webgpu` (offscreen RGBA render verified on DX12 CPU adapter `Microsoft Basic Render Driver`). |
+
+---
+
 ## Backend Support
 
-These features are implemented on the Vulkan backend; the Metal backend
-exposes the same runtime API surface and reflects the toggles in its
-`RenderStats` (see the [backends guide](backends.md) for the parity matrix,
-the 6 compiled MSL libraries, and current macOS verification status). WASM
-builds carry the API and stats as no-ops.
+* **Vulkan 1.2** (default on Linux/Windows/Android): full S12–S17 pipeline plus optional hardware ray tracing (`VK_KHR_ray_query`).
+* **WebGPU** (opt-in `--features webgpu`, native and browser `wasm32`): full S12–S17 parity **minus hardware ray tracing** (`is_gi_rt_bounce_supported() == false`), with compute passes gated by `BackendCapabilities` on WebGL2 downlevel adapters (note: core lit WGSL shaders still require read-only SSBOs).
+* **Apple Metal** (default on macOS): exposes the same runtime API surface, **6 MSL libraries**, and S12–S17 `RendererBackend` hooks; macOS `rustc` compilation and `macos-latest` CI remain unverified on Windows.
+* **WASM** (`wasm32-unknown-unknown`): interactive WebGPU `wasm_scene` viewer (`--no-default-features --features webgpu,wasm-export`) plus minimal `wasm_triangle` WebGL2 smoke demo (`--features wasm-export`).
+
+See the [backends guide](backends.md) for the full Vulkan vs Metal vs WebGPU parity matrix, browser matrix, and quickstarts.

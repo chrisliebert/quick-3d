@@ -12,6 +12,7 @@ include = [
 	"shaders/*.vert",
 	"shaders/*.frag",
 	"shaders/*.comp",
+	"shaders/wgsl/*.wgsl",
 	"build.rs",
 	"CHANGELOG.md",
 	"Cargo.toml",
@@ -32,7 +33,10 @@ default = ["native-gpu"]
 native-gpu = ["dep:ash", "ash-loaded", "dep:ash-window", "dep:winit", "dep:raw-window-handle"]
 ash-loaded = ["ash?/loaded"]
 # WASM export bindings (B-044): opt-in so native default builds stay unchanged.
-wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook"]
+wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook", "dep:wasm-bindgen-futures"]
+# WebGPU rendering backend (B-160): opt-in for both native (wgpu Vulkan/DX12/Metal)
+# and wasm32 browser builds. Default `native-gpu` Vulkan path stays unchanged.
+webgpu = ["dep:wgpu", "dep:naga", "dep:raw-window-handle", "dep:pollster", "dep:web-sys"]
 
 # SQLite scene/shader loader and pure-Rust obj2sqlite export
 sqlite = ["rusqlite"]
@@ -129,6 +133,13 @@ path = "examples-wasm/src/lib.rs"
 crate-type = ["cdylib"]
 required-features = ["wasm-export"]
 
+# Interactive WebGPU browser viewer example (B-167).
+[[example]]
+name = "wasm_scene"
+path = "examples-wasm/src/scene.rs"
+crate-type = ["cdylib"]
+required-features = ["webgpu", "wasm-export"]
+
 [[bench]]
 name = "core_bench"
 harness = false
@@ -136,9 +147,16 @@ harness = false
 [dependencies]
 # WASM export bindings (B-044), enabled by the `wasm-export` feature.
 wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["console", "Document", "Element", "HtmlCanvasElement", "Window", "WebGl2RenderingContext", "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation"] }
 console_error_panic_hook = { version = "0.1", optional = true }
+
+# Optional WebGPU backend stack (B-160..B-162): wgpu + naga WGSL validator.
+# `webgl` enables wgpu's WebGL2 downlevel backend on wasm32 browsers lacking WebGPU (B-169).
+wgpu = { version = "31", optional = true, features = ["webgl"] }
+naga = { version = "31", optional = true, features = ["wgsl-in"] }
+pollster = { version = "1.0", optional = true }
 
 # Native Vulkan/windowing stack: ash 0.38 + default `loaded` feature pull
 # libloading, which fails to compile for wasm32 (B-043/B-045); gated by

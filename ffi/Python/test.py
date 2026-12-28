@@ -47,6 +47,13 @@ EXPECTED_EXPORTS = (
     "renderer_set_ray_tracing_enabled",
     "renderer_is_ray_tracing_enabled",
     "renderer_is_ray_tracing_supported",
+    "renderer_is_webgpu_available",
+    "renderer_set_preferred_backend",
+    "renderer_preferred_backend",
+    "renderer_backend_kind",
+    "renderer_is_downlevel",
+    "renderer_is_device_lost",
+    "renderer_get_capabilities",
     "renderer_set_local_lights_enabled",
     "renderer_is_local_lights_enabled",
     "renderer_add_point_light",
@@ -214,6 +221,19 @@ def verify_headless() -> None:
     q3d.free_console_buffer(None)
     q3d.thread_sleep(10)
     q3d.thread_yield()
+
+    # Backend selection & capability queries (B-170)
+    assert isinstance(q3d.renderer_is_webgpu_available(), bool)
+    prev_backend = q3d.renderer_preferred_backend()
+    assert q3d.renderer_set_preferred_backend(q3d.BACKEND_AUTO) is True
+    assert q3d.renderer_preferred_backend() == q3d.BACKEND_AUTO
+    assert q3d.renderer_set_preferred_backend(99) is False
+    assert q3d.renderer_set_preferred_backend(q3d.BACKEND_WEBGPU) == q3d.renderer_is_webgpu_available()
+    assert q3d.renderer_set_preferred_backend(prev_backend) is True
+    assert q3d.renderer_backend_kind(0) == q3d.BACKEND_AUTO
+    assert q3d.renderer_is_downlevel(0) is False
+    assert q3d.renderer_is_device_lost(0) is False
+    assert q3d.renderer_get_capabilities(0) is None
 
 
 def _write_minimal_q3d2_scene(path: Path) -> None:

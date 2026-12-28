@@ -21,6 +21,7 @@ pub mod ibl;
 pub mod post;
 pub mod types;
 
+pub use crate::backend::BackendCapabilities;
 pub use crate::backend::vulkan::{
     fit_directional_shadow_matrix, plan_auto_batches, projected_screen_diameter,
     select_lod_range, AutoBatch, AUTO_BATCH_MIN_COUNT, LOD0_MAX_SCREEN_PX, LOD1_MAX_SCREEN_PX,
@@ -54,9 +55,256 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Active rendering backend identifier (e.g. `"vulkan"` or `"metal"`).
+    /// Active rendering backend identifier (e.g. `"vulkan"`, `"metal"`, or `"webgpu"`).
     pub fn backend_name(&self) -> &'static str {
         self.backend.borrow().kind().as_str()
+    }
+
+    /// Query runtime backend capabilities and limits.
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.backend.borrow().capabilities()
+    }
+
+    /// Returns `true` if the underlying GPU device has been lost.
+    pub fn is_device_lost(&self) -> bool {
+        self.backend.borrow().is_device_lost()
+    }
+
+    /// Register a callback invoked when the GPU device is lost.
+    pub fn set_device_lost_callback(&self, callback: Box<dyn FnMut(String) + Send>) {
+        self.backend.borrow_mut().set_device_lost_callback(callback);
+    }
+
+    /// Register a callback invoked on uncaptured GPU errors.
+    pub fn set_uncaptured_error_callback(&self, callback: Box<dyn FnMut(String) + Send>) {
+        self.backend
+            .borrow_mut()
+            .set_uncaptured_error_callback(callback);
+    }
+
+    /// Shared WebGPU backend initialization helper (`feature = "webgpu"`).
+    #[cfg(feature = "webgpu")]
+    fn build_with_webgpu_backend(
+        mut backend: crate::backend::webgpu::WebGpuBackend,
+        scene: Scene,
+        scene_graph: SceneGraph,
+        cull_bvh: CullBvh,
+    ) -> Result<Self, RendererError> {
+        let decoded_images = crate::backend::vulkan::textures::decode_scene_images_parallel(&scene.images);
+        let (texture_inputs, texture_color_spaces, texture_by_key, texture_names) =
+            plan_scene_texture_uploads(&scene, decoded_images);
+        for (idx, (decoded, &cs)) in texture_inputs
+            .iter()
+            .zip(texture_color_spaces.iter())
+            .enumerate()
+        {
+            backend.upload_texture_slot(
+                idx,
+                false,
+                &decoded.pixels,
+                decoded.width,
+                decoded.height,
+                cs,
+            )?;
+        }
+
+        let texture_slots = SlotTable::new(texture_names.len());
+        let initial_materials =
+            build_initial_material_records(&scene.materials, &texture_by_key, &texture_slots);
+        let material_slots = MaterialTable::from_initial(initial_materials);
+        for (mi, mat) in scene.materials.iter().enumerate() {
+            let lookup = |name: &str, cs: TextureColorSpace| -> Option<usize> {
+                if name.is_empty() || name == "DEFAULT_BLANK_TEXTURE.png" {
+                    None
+                } else {
+                    texture_by_key.get(&(name.to_string(), cs)).copied()
+                }
+            };
+            let resolved = ResolvedMaterial {
+                diffuse: mat.diffuse,
+                albedo_slot: lookup(&mat.diffuse_texname, TextureColorSpace::Srgb),
+                normal_slot: lookup(&mat.normal_texname, TextureColorSpace::Linear),
+                roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
+                metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
+                height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
+                emissive_slot: lookup(&mat.emissive_texname, TextureColorSpace::Srgb),
+                ao_slot: lookup(&mat.ao_texname, TextureColorSpace::Linear),
+                clearcoat_normal_slot: lookup(
+                    &mat.clearcoat_normal_texname,
+                    TextureColorSpace::Linear,
+                ),
+                parallax_enabled: mat.parallax_enabled,
+                metallic_factor: mat.metallic_factor,
+                roughness_factor: mat.roughness_factor,
+                opacity: mat.opacity,
+                alpha_mode: mat.alpha_mode,
+                double_sided: mat.double_sided,
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
+                emissive_factor: mat.emissive_factor,
+                unlit: mat.unlit,
+                clearcoat_factor: mat.clearcoat_factor,
+                clearcoat_roughness: mat.clearcoat_roughness,
+                sheen_color: mat.sheen_color,
+                sheen_roughness: mat.sheen_roughness,
+                transmission_factor: mat.transmission_factor,
+                ior: mat.ior,
+            };
+            backend.upsert_material_slot(mi, true, &resolved)?;
+        }
+
+        let mut mesh_infos = Vec::with_capacity(scene.meshes.len());
+        for (i, mesh) in scene.meshes.iter().enumerate() {
+            let transform = *mesh.matrix.borrow();
+            let index_count = backend.upsert_mesh_slot(
+                i,
+                true,
+                mesh,
+                transform,
+                compute_normal_matrix_cols(transform),
+            )?;
+            let mat = scene.materials.get(mesh.material_index);
+            let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+            let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+            let double_sided = mat.map(|m| m.double_sided).unwrap_or(false);
+            let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
+            let is_blank_name = tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
+            let tex_idx = if tex_name.is_empty() {
+                0
+            } else {
+                texture_by_key
+                    .get(&(tex_name.to_string(), TextureColorSpace::Srgb))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let has_custom_texture = !is_blank_name && tex_idx > 0;
+            mesh_infos.push(MeshRenderInfo {
+                first_index: 0,
+                index_count,
+                texture_index: tex_idx,
+                material_index: mat.map(|_| mesh.material_index),
+                alpha_mode,
+                double_sided,
+                material_diffuse: [
+                    diffuse[0],
+                    diffuse[1],
+                    diffuse[2],
+                    if has_custom_texture { 1.0 } else { 0.0 },
+                ],
+                alive: true,
+                has_custom_buffers: false,
+                lod_ranges: Vec::new(),
+            });
+        }
+
+        backend.set_scene_bounds(scene_graph.compute_scene_bounds());
+        let msaa_samples = backend
+            .capabilities()
+            .clamp_msaa_samples(backend.config().msaa_samples);
+        let mesh_slots = SlotTable::new(mesh_infos.len());
+        let initial_stats = RenderStats {
+            total_objects: mesh_slots.alive_count(),
+            msaa_samples,
+            ..Default::default()
+        };
+
+        Ok(Self {
+            scene,
+            scene_graph: RefCell::new(scene_graph),
+            cull_bvh: RefCell::new(cull_bvh),
+            mesh_infos,
+            mesh_slots,
+            texture_slots,
+            texture_names,
+            material_slots,
+            backend: RefCell::new(Box::new(backend)),
+            last_stats: RefCell::new(initial_stats),
+        })
+    }
+
+    /// Create a new renderer backed by WebGPU (`feature = "webgpu"`) from a `Display`.
+    #[cfg(feature = "webgpu")]
+    pub async fn new_webgpu(display: &Display, scene: Scene) -> Result<Self, RendererError> {
+        let raw_display = display
+            .window()
+            .display_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        let raw_window = display
+            .window()
+            .window_handle()
+            .map_err(|e| RendererError::VulkanError(e.to_string()))?
+            .as_raw();
+        let (width, height) = display.inner_size();
+        // SAFETY: `display`'s window outlives the caller-managed WebGPU surface creation
+        // when callers keep `Display` alive for the lifetime of `Renderer`.
+        unsafe { Self::from_raw_handles_webgpu(raw_display, raw_window, width, height, scene).await }
+    }
+
+    /// Create a new WebGPU renderer bound to an owned `wgpu::SurfaceTarget`.
+    #[cfg(feature = "webgpu")]
+    pub async fn from_window_handle_webgpu(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        let backend = crate::backend::webgpu::WebGpuBackend::from_window_handle(
+            target,
+            width,
+            height,
+            crate::backend::webgpu::WebGpuConfig::default(),
+        )
+        .await?;
+        Self::build_with_webgpu_backend(backend, scene, scene_graph, cull_bvh)
+    }
+
+    /// Create a new WebGPU renderer from raw platform display/window handles.
+    ///
+    /// # Safety
+    /// `raw_display_handle` and `raw_window_handle` must refer to a valid window
+    /// that outlives the returned `Renderer`.
+    #[cfg(feature = "webgpu")]
+    pub async unsafe fn from_raw_handles_webgpu(
+        raw_display_handle: RawDisplayHandle,
+        raw_window_handle: RawWindowHandle,
+        width: u32,
+        height: u32,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        let backend = unsafe {
+            crate::backend::webgpu::WebGpuBackend::from_raw_handles(
+                raw_display_handle,
+                raw_window_handle,
+                width,
+                height,
+                crate::backend::webgpu::WebGpuConfig::default(),
+            )
+        }
+        .await?;
+        Self::build_with_webgpu_backend(backend, scene, scene_graph, cull_bvh)
+    }
+
+    /// Create a headless offscreen WebGPU renderer (no window required).
+    #[cfg(feature = "webgpu")]
+    pub async fn new_webgpu_headless(
+        width: u32,
+        height: u32,
+        scene: Scene,
+    ) -> Result<Self, RendererError> {
+        let scene_graph = SceneGraph::from_scene(&scene);
+        let cull_bvh = CullBvh::build(&scene_graph, 16);
+        let backend = crate::backend::webgpu::WebGpuBackend::new_headless(
+            width,
+            height,
+            crate::backend::webgpu::WebGpuConfig::default(),
+        )
+        .await?;
+        Self::build_with_webgpu_backend(backend, scene, scene_graph, cull_bvh)
     }
 
     /// Shared macOS Metal backend initialization for `Renderer::new` and
@@ -68,7 +316,7 @@ impl Renderer {
         scene_graph: SceneGraph,
         cull_bvh: CullBvh,
     ) -> Result<Self, RendererError> {
-        let decoded_images = decode_scene_images_parallel(&scene.images);
+        let decoded_images = crate::backend::vulkan::textures::decode_scene_images_parallel(&scene.images);
         let (texture_inputs, texture_color_spaces, texture_by_key, texture_names) =
             plan_scene_texture_uploads(&scene, decoded_images);
         for (idx, (decoded, &cs)) in texture_inputs

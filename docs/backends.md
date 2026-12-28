@@ -1,4 +1,4 @@
-# Rendering Backends: Vulkan, Metal, and WebAssembly
+# Rendering Backends: Vulkan, Metal, WebGPU, and WebAssembly
 
 `quick-3d` renders through the internal `RendererBackend` trait
 ([`src/backend/mod.rs`](../src/backend/mod.rs)) so the public `Renderer` API
@@ -9,9 +9,10 @@ multiple GPU backends without changing user code.
 
 | Backend | Target Platforms | Status |
 | :--- | :--- | :--- |
-| **Vulkan 1.2** (`ash 0.38`) | Linux, Windows, Android | **Supported** (default on Linux, Windows, Android) — full S12–S17 pipeline incl. Forward3D, indirect/Hi-Z culling, `MAX_FRAMES_IN_FLIGHT = 2` overlap, GI probes, morph targets, and GPU particles |
+| **Vulkan 1.2** (`ash 0.38`) | Linux, Windows, Android | **Supported** (default on Linux, Windows, Android) — full S12–S17 pipeline incl. Forward3D, indirect/Hi-Z culling, `MAX_FRAMES_IN_FLIGHT = 2` overlap, GI probes, morph targets, GPU particles, and optional hardware ray tracing (`VK_KHR_ray_query`) |
 | **Apple Metal** (`objc2-metal 0.3`) | macOS (Apple Silicon / Cocoa) | **Active (S12–S17 parity sweep landed; macOS unverified on Windows)** — default backend on macOS (`CAMetalLayer`, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, 6 MSL libraries incl. `quick3d_lit_vertex_skinned`, `OIT_RESOLVE_MSL`, `POST_EFFECTS_MSL`, and `RendererBackend` hooks for S12–S17 configs); **macOS `rustc` compilation & `macos-latest` CI execution remain unverified on Windows** |
-| **WASM** (`wasm32-unknown-unknown`) | Web browsers | **Supported (lib + demo)** — `quick3d` lib builds with `--no-default-features`, plus `wasm_triangle` WebGL2 example (`--features wasm-export`); full `Renderer` web backend parity is **Planned** |
+| **WebGPU** (`wgpu 31`, `naga 31`) | Web browsers (`wasm32`) & native (Vulkan/DX12/Metal via `wgpu`) | **Supported (opt-in `--features webgpu`)** — full S12–S17 parity **minus hardware ray tracing** (`is_gi_rt_bounce_supported() == false`), 23/23 `naga`-validated WGSL shaders, WebGL2 downlevel capability model, device-loss hooks, interactive `wasm_scene` browser viewer, and `tests/webgpu_parity.rs` |
+| **WASM** (`wasm32-unknown-unknown`) | Web browsers | **Supported (lib + `wasm_scene` WebGPU viewer + `wasm_triangle` smoke demo)** — portable lib builds with `--no-default-features`; interactive WebGPU viewer builds with `--no-default-features --features webgpu,wasm-export`; minimal `wasm_triangle` WebGL2 smoke demo stays intact (`--features wasm-export`) |
 
 > Items marked **In progress** or **Planned** below are not yet wired into the
 > active render pass; do not depend on them until the corresponding parity work lands.
@@ -172,44 +173,132 @@ What is implemented and running on screen today:
   texture/color, opacity/cutout, and directional + hemisphere lighting rather
   than Vulkan's `VertexPbr` Cook-Torrance GGX + normal/roughness/metallic maps.
 
-### Feature-parity matrix: Vulkan vs Metal
+### Feature-parity matrix: Vulkan vs Metal vs WebGPU
 
-| Feature | Vulkan | Metal | Notes |
-| :--- | :---: | :---: | :--- |
-| Indexed vertex/index buffers | Supported | Supported | Metal synthesizes sequential `0..n` indices for non-indexed meshes |
-| Swapchain presentation | Supported | Supported | Triple-buffered rings + `CAMetalLayer::nextDrawable` + `presentDrawable` |
-| Depth buffer (`Depth32Float` / `D32_SFLOAT`) | Supported | Supported | Drawable-sized `Depth32Float` attachment, recreated on resize |
-| Diffuse texture sampling (`RGBA8Unorm`) | Supported | Supported | `upload_texture_slot` + `diffuseTex`/`diffuseSampler` + `1×1` white fallback |
-| Transparency (`AlphaMode::Mask` / `Blend`) | Supported | Supported | `discard_fragment()` cutout + back-to-front `lit_blend_pipeline_states` |
-| Procedural skybox | Supported | Supported | Rayleigh/Mie + domain-warped clouds (`quick3d_skybox`) with early-Z depth |
-| Cubemap skybox | Supported | Supported | Loads `textures/skybox/` or `Renderer::set_skybox_cubemap_faces` via `texturecube<half>` |
-| Scene reflections (skybox + SSR) | Supported | Partial | Vulkan: skybox/cubemap sampling + previous-frame SSR. Metal: skybox/environment sampling and the same runtime toggle; SSR history capture is still in progress. WASM: API/stats only |
-| Hardware ray tracing (ray query) | Supported | Unsupported | Vulkan RTX path with runtime toggle (`set_ray_tracing_enabled`, default off). Metal/WASM report unsupported and keep raster rendering |
-| Instanced draws | Supported | Supported | Per-instance `Mat4` buffer at `buffer(1)` + identity fallback |
-| SIMD BVH frustum culling (`CullBvh`) | Supported | Supported | Shared `SceneGraph` + `CullBvh` + `frustum_query` traversal |
-| `RenderStats` telemetry | Supported | Supported | `visible_objects`, `total_objects`, `culled_objects`, `draw_calls`, `visible_triangles`, `cpu_frame_ms` |
-| Standalone `winit` window | Supported | Supported | `Renderer::new` selects `MetalSurface::from_window` on macOS |
-| Embedded surface (external handle) | Supported (`Renderer::from_window_handle`) | Supported (`Renderer::from_window_handle` / `from_raw_handles` / `MetalSurface::from_canvas_handle`) | `Renderer::from_window_handle`/`from_raw_handles` share `build_with_metal_surface`; `MetalCanvasHandle` wraps `id<MTLDevice>` + `CAMetalLayer` |
-| Resize handling | Supported | Supported | Syncs `CAMetalLayer::setDrawableSize` and recreates depth attachment |
-| PBR maps (normal / roughness / metallic, Cook-Torrance GGX) | Supported | *Planned* | Metal uses `Vertex8f32` diffuse + directional/hemisphere shading today |
-| MSAA (`4x`/`2x`/`1x`) | Supported | *In progress* | Runs at `1x` (`msaa_samples: 1`); `4x`/`2x` resolve targets not yet wired in `render_frame` |
-| Directional shadow mapping (Poisson PCF) | Supported | *Planned* | `quick3d_shadow_depth` MSL compiles; pass not yet encoded (`shadow_pass_rendered: false`) |
-| Editor overlays (`OverlayBatch`) | Supported | *Planned* | `quick3d_overlay` MSL compiles; `set_overlay_batch` / selection stubs |
-| Forward3D / dynamic lights (128–1,024) | Supported | Partial (config hook) | Vulkan: `16×16×16` froxel compute pass + dynamic light SSBO (`Point`/`Spot`/`Rect`/`Tube`). Metal: per-object light lists + `set_forward_plus_enabled` hook (unverified on macOS) |
-| GPU skinning / morph targets | Supported | Partial (MSL + hooks) | Vulkan: `vulkan.vert` + `vulkan_shadow_depth.vert` SSBOs. Metal: `quick3d_lit_vertex_skinned` + `set_skin_palette` / `set_mesh_morph_targets` / `set_morph_weights` hooks (unverified on macOS) |
-| OIT, bloom, SSAO, fog, FXAA, LUT, DoF, motion blur | Supported | Partial (MSL + hooks) | Vulkan: compute compositor chain (`PostPass`). Metal: `OIT_RESOLVE_MSL` + `POST_EFFECTS_MSL` libraries + S12–S17 config hooks (unverified on macOS) |
-| GI SH L2 probes & GPU particles | Supported | Partial (config hooks) | Vulkan: `gi_probe_update*.comp` + `particle_update.comp`/indirect draw. Metal: `set_gi_*` & `set_particle*` hooks (unverified on macOS) |
-| Multi-draw indirect & Hi-Z occlusion culling | Supported | *Planned* | Vulkan: `gpu_frustum_cull.comp` + `hiz_downsample.comp` (`CullBvh::collect_visible_with_hiz`) |
-| `MAX_FRAMES_IN_FLIGHT = 2` overlap | Supported | Supported (3 rings) | Vulkan: double-buffered render/post targets (+6.8% FPS: 440.0 → 470.0 FPS). Metal: `METAL_FRAMES_IN_FLIGHT = 3` command/uniform rings |
-| CI job | Supported (Ubuntu, Windows) | *Unverified on Windows* (`macos-latest`) | Headless `cargo check --examples` + `cargo test` in `.github/workflows/ci.yml`; S15–S17 Metal edits not yet compiled on macOS |
+| Feature | Vulkan | Metal | WebGPU (`--features webgpu`) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Indexed vertex/index buffers | Supported | Supported | Supported | Metal synthesizes sequential `0..n` indices for non-indexed meshes |
+| Swapchain / canvas presentation | Supported | Supported | Supported | Vulkan: triple-buffered swapchain. Metal: `CAMetalLayer::nextDrawable`. WebGPU: `wgpu::Surface` (`HtmlCanvasElement` or native window) |
+| Depth buffer (`Depth32Float` / `D32_SFLOAT`) | Supported | Supported | Supported | Drawable/surface-sized depth attachment, recreated on resize |
+| Diffuse & PBR texture sampling | Supported | Supported (diffuse `RGBA8Unorm`) | Supported | WebGPU uploads mipmapped textures with `SamplerConfig` / anisotropy (clamped to adapter limits) |
+| Transparency (`AlphaMode::Mask` / `Blend`) | Supported | Supported | Supported | Cutout discard + back-to-front blending across all three backends |
+| Procedural skybox | Supported | Supported | Supported | Rayleigh/Mie + domain-warped FBM clouds with early-Z depth |
+| Cubemap skybox | Supported | Supported | Supported | Loads `textures/skybox/` or `Renderer::set_skybox_cubemap_faces` |
+| Scene reflections (skybox + SSR + PCC probes) | Supported | Partial | Supported | WebGPU includes 6-mip prefiltered IBL, PCC reflection probes, and previous-frame SSR. Metal SSR history capture remains in progress |
+| Hardware ray tracing (ray query) | Supported | Unsupported | Unsupported | Vulkan RTX path (`VK_KHR_ray_query`, default off). Metal/WebGPU report unsupported (`is_gi_rt_bounce_supported() == false`) and keep raster rendering |
+| Instanced draws & auto-batching | Supported | Supported (manual) | Supported | Vulkan/WebGPU support manual `set_instances` and automatic material batching |
+| SIMD BVH frustum culling (`CullBvh`) | Supported | Supported | Supported | Shared `SceneGraph` + `CullBvh` + `frustum_query` traversal |
+| `RenderStats` telemetry | Supported | Supported | Supported | `visible_objects`, `total_objects`, `culled_objects`, `draw_calls`, `visible_triangles`, `cpu_frame_ms`, plus pass flags |
+| Standalone `winit` / native handle | Supported | Supported | Supported | Native `wgpu` supports `from_window_handle` / `from_raw_handles` (Vulkan/DX12/Metal) |
+| Browser canvas (`HtmlCanvasElement`) | n/a | n/a | Supported | Async `wasm_scene` viewer (`examples-wasm/src/scene.rs`) + `viewer.html` |
+| Resize / DPR handling | Supported | Supported | Supported | Recreates depth/post targets and syncs `devicePixelRatio` in browser viewer |
+| Full PBR maps & extensions | Supported | *Planned* | Supported | Clearcoat, sheen, transmission/refraction, emissive, AO, unlit, POM. Metal currently uses `Vertex8f32` diffuse + directional/hemisphere shading |
+| MSAA (`4x`/`2x`/`1x`) | Supported | *In progress* | Supported | WebGPU clamps to `BackendCapabilities::max_sample_count`. Metal currently runs at `1x` |
+| Directional shadow mapping (CSM + PCF) | Supported | *Planned* | Supported | Vulkan/WebGPU: up to 4 directional lights, 3-cascade CSM + Poisson PCF. Metal `quick3d_shadow_depth` MSL compiles; pass not yet encoded |
+| Local-light shadows (cube-array atlas) | Supported | Partial (hook) | Supported | Capability-scaled cube-array shadow atlas on WebGPU |
+| Editor overlays (`OverlayBatch`) | Supported | *Planned* | Supported | Grid, wireframes, and always-on-top gizmos on Vulkan/WebGPU; Metal stubs |
+| Forward3D / dynamic lights (128–1,024) | Supported | Partial (config hook) | Supported | `16×16×16` froxel compute culling + `Point`/`Spot`/`Rect`/`Tube` area lights + clustered decals. Metal uses per-object light lists (unverified on macOS) |
+| GPU skinning / morph targets | Supported | Partial (MSL + hooks) | Supported | 4-bone GPU LBS skinning + morph target SSBO delta accumulation (Metal unverified on macOS) |
+| OIT, bloom, SSAO, fog, FXAA, LUT, DoF, motion blur | Supported | Partial (MSL + hooks) | Supported | Full `Rgba16Float` HDR compositor chain on Vulkan/WebGPU (compute passes gated by `BackendCapabilities`; Metal unverified on macOS) |
+| GI SH L2 probes & GPU particles | Supported | Partial (config hooks) | Supported (non-RT GI) | Vulkan has optional RT bounce GI (`gi_probe_update_rt.comp`); WebGPU uses non-RT `gi_probe_update.comp` (`is_gi_rt_bounce_supported() == false`) + GPU compute particles |
+| Multi-draw indirect & Hi-Z occlusion culling | Supported | *Planned* | Supported | `draw_indexed_indirect` (capability-gated) + `gpu_frustum_cull.comp` + `hiz_downsample.comp` |
+| `Heightfield` chunked LOD + splatting | Supported | Partial | Supported | Shared CPU quadtree LOD/splatting + WebGPU rendering path |
+| Device-loss & uncaptured error callbacks | *Planned* | *Planned* | Supported | `set_device_lost_callback`, `set_uncaptured_error_callback`, `is_device_lost` |
+| `MAX_FRAMES_IN_FLIGHT` overlap | Supported (`2`) | Supported (`3` rings) | Managed by `wgpu` | Vulkan: double-buffered targets (+6.8% FPS: 440.0 → 470.0 FPS). Metal: `METAL_FRAMES_IN_FLIGHT = 3` rings |
+| CI job | Supported (Ubuntu, Windows) | *Unverified on Windows* (`macos-latest`) | Supported (`wgsl-validation`, `webgpu-check`, `wasm.yml`) | See `.github/workflows/ci.yml` and `.github/workflows/wasm.yml`; S15–S17 Metal edits not yet compiled on macOS |
+
+---
+
+## WebGPU Backend (Supported — Opt-in `--features webgpu`)
+
+Sprint S18 added a full `wgpu`-based WebGPU backend under
+[`src/backend/webgpu/`](../src/backend/webgpu/) covering both **browser
+`wasm32`** and **native desktop** (`wgpu` Vulkan/DX12/Metal). The default
+`native-gpu` Vulkan path remains unchanged.
+
+### Cargo Feature Flags & Dependencies
+
+Defined in [`Cargo.toml`](../Cargo.toml):
+
+* `default = ["native-gpu"]` — unchanged; `wgpu` is strictly opt-in.
+* `webgpu` — enables `wgpu = "31"` (with `features = ["webgl"]` for WebGL2 downlevel support), `naga = "31"` (with `features = ["wgsl-in"]`), `pollster = "1.0"`, `raw-window-handle`, and `web-sys`.
+* `wasm-export` — enables `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys`, and `console_error_panic_hook`.
+
+```bash
+# Native WebGPU backend (standalone or alongside Vulkan)
+cargo check --features webgpu
+cargo check --features native-gpu,webgpu
+
+# Browser wasm32 WebGPU library check
+cargo check --lib --target wasm32-unknown-unknown --no-default-features --features webgpu,wasm-export
+```
+
+### Module Layout (`src/backend/webgpu/`)
+
+| Module | Responsibility |
+| :--- | :--- |
+| [`mod.rs`](../src/backend/webgpu/mod.rs) | `WebGpuBackend`, `WebGpuBackendPreference`, `WebGpuConfig`, device-loss/error hooks, `RendererBackend` implementation |
+| [`shaders.rs`](../src/backend/webgpu/shaders.rs) | Registry of all 23 non-RT WGSL shaders (`WGSL_SHADERS`) and `naga` validation helpers (`validate_all_wgsl`) |
+| [`resources.rs`](../src/backend/webgpu/resources.rs) | GPU mesh buffers (`VertexPbr`), per-instance buffers, `DrawUniformRing`, `WebGpuFrameUniforms`, material uniforms |
+| [`textures.rs`](../src/backend/webgpu/textures.rs) | Mipmapped texture uploads, `SamplerConfig`/anisotropy, sRGB/linear views, cubemap helpers |
+| [`pipeline.rs`](../src/backend/webgpu/pipeline.rs) | `LitPipelineCache`, `FrameAttachments`, `Depth32Float`, MSAA (`1x`/`2x`/`4x` resolve), backface culling/`double_sided`, alpha modes |
+| [`lighting.rs`](../src/backend/webgpu/lighting.rs) | Multi-directional lights (4), 3-cascade CSM (`texture_depth_2d_array`), capability-scaled local shadow cube-array atlas, 128–1,024 light SSBO, Forward3D froxel culling, rect/tube area lights |
+| [`environment.rs`](../src/backend/webgpu/environment.rs) | Procedural Rayleigh/Mie + FBM clouds skybox, cubemap skybox, 6-mip IBL, PCC reflection probes, SSR history, weighted blended OIT (`rgba16float` + `r16float`), clustered decals, `OverlayBatch` |
+| [`post.rs`](../src/backend/webgpu/post.rs) | `Rgba16Float` HDR compositor chain: half-res SSAO, bloom, linear-HDR fog, ACES/AgX/Reinhard/None + exposure, FXAA, 3D LUT color grading, DoF, Motion Blur |
+| [`compute_features.rs`](../src/backend/webgpu/compute_features.rs) | 4-bone GPU skinning, morph target SSBO deltas, `draw_indexed_indirect` + GPU frustum/Hi-Z culling, GPU compute particles, non-RT SH L2 GI probe volume (`is_gi_rt_bounce_supported() == false`) |
+
+### WGSL / `naga` Shader Pipeline
+
+All **23/23** non-ray-tracing shaders live under `shaders/wgsl/*.wgsl` (excluding
+only the Vulkan ray-query shaders `vulkan_rt.frag` and
+`gi_probe_update_rt.comp`):
+
+* Validated by `naga::valid::Validator` with `ValidationFlags::all()` and core WebGPU `Capabilities::default()` (run locally via `cargo test --lib --features webgpu wgsl` and gated in CI by `wgsl-validation`).
+* Fits strictly within core WebGPU binding limits: **`@group(0..=3)`** (4/4 bind groups), **4/8** vertex SSBOs, and **7/8** fragment SSBOs.
+* Push constants are converted to uniform buffers for WebGPU portability.
+* Targets WebGPU's **`+Y` up / `[0, 1]` depth clip** convention.
+* Hardware ray tracing is explicitly unsupported on WebGPU (`is_gi_rt_bounce_supported() == false`, `BackendCapabilities::ray_tracing_supported == false`).
+
+### WebGL2 Downlevel Fallback & Capability Negotiation
+
+[`src/backend/mod.rs`](../src/backend/mod.rs) defines `BackendCapabilities` and
+[`src/backend/webgpu/mod.rs`](../src/backend/webgpu/mod.rs) exposes
+`WebGpuBackendPreference::{Auto, WebGpuOnly, WebGl2}`:
+
+* `Auto` selects `BROWSER_WEBGPU | GL` on `wasm32` (preferring WebGPU and falling back to WebGL2) and `wgpu::Backends::PRIMARY` on native.
+* `WebGpuOnly` requires WebGPU without GL fallback; `WebGl2` forces `wgpu::Backends::GL` for testing fallback behavior.
+* Downlevel/WebGL2 adapters use `Limits::downlevel_webgl2_defaults()`.
+* Query helpers on `BackendCapabilities`: `downlevel_webgl2()`, `is_downlevel()`, `supports_compute_pass()`, `supports_forward_plus()`, `supports_bloom()`, `supports_ssao()`, `supports_fxaa()`, `supports_hiz()`, `supports_gpu_particles()`, and `active_feature_report()`.
+* Compute-only passes (Forward3D, SSAO, bloom, FXAA, Hi-Z, GPU particles) degrade gracefully without panicking when `compute` or `storage_buffers` is absent, and MSAA clamps to `max_sample_count`.
+* **Current WebGL2 shader caveat:** The core WGSL lit pipeline (`vulkan.vert.wgsl` / `vulkan.frag.wgsl`) currently still binds read-only SSBOs (`storage_buffers`). Strict GL-only contexts reporting `max_storage_buffers_per_shader_stage == 0` require a future UBO-only forward shader variant to render lit meshes; until then, `examples-wasm/web/index.html` (`wasm_triangle`) remains available as the pure WebGL2 smoke demo.
+
+### Device-Loss & Uncaptured Error Handling
+
+The WebGPU backend registers `wgpu::Device` loss and uncaptured error hooks:
+
+* `set_device_lost_callback` — notified when the GPU device is lost or reset.
+* `set_uncaptured_error_callback` — notified on uncaptured validation/out-of-memory GPU errors.
+* `is_device_lost()` — polled per frame (also surfaced via C ABI `renderer_is_device_lost` and `WasmFrameStatsJson.device_lost` in `viewer.html`).
+
+### FFI, TypeScript & CI Coverage
+
+* **C ABI:** [`quick3d.h`](../quick3d.h) exposes **118** exports (including 7 new S18 WebGPU/capabilities exports; see [`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md)): Python **118/118**, .NET `NativeMethods.cs` **118/118** (`Wrappers.cs` **85/118**), Java **83/118** `main` (**84/118** incl. tests).
+* **TypeScript:** Typed browser declarations live in [`ffi/TypeScript/quick3d.d.ts`](../ffi/TypeScript/quick3d.d.ts) (see [`ffi/TypeScript/README.md`](../ffi/TypeScript/README.md)).
+* **CI workflows:**
+  * [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): `wgsl-validation` (`cargo test --lib --features webgpu wgsl`) and `webgpu-check` matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`: `cargo check --features webgpu`).
+  * [`.github/workflows/wasm.yml`](../.github/workflows/wasm.yml): builds `wasm_triangle` + `wasm_scene`, enforces a **25 MiB** release size cap on `wasm_scene_bg.wasm`, and runs `webgpu-browser-smoke` (headless Chromium with SwiftShader when available).
+* **Tests:** [`tests/webgpu_parity.rs`](../tests/webgpu_parity.rs) — **6/6** under default features, **12/12** under `--features webgpu` and `--features native-gpu,webgpu`, including offscreen RGBA render verification on the `Microsoft Basic Render Driver` DX12 CPU adapter and `naga` struct-span cross-checks against Rust `bytemuck` layouts.
 
 ---
 
 ## WASM Export (`wasm32-unknown-unknown`)
 
-`quick-3d` builds for `wasm32-unknown-unknown` and ships a working browser
-example (`wasm_triangle` under [`examples-wasm/`](../examples-wasm/Cargo.toml)),
-built and verified by [`.github/workflows/wasm.yml`](../.github/workflows/wasm.yml).
+`quick-3d` builds for `wasm32-unknown-unknown` and ships two browser examples:
+
+* **`wasm_scene` (interactive WebGPU viewer):** [`examples-wasm/src/scene.rs`](../examples-wasm/src/scene.rs) + [`examples-wasm/web/viewer.html`](../examples-wasm/web/viewer.html) — async WebGPU renderer with `FlyCameraController`, keyboard/pointer/wheel/resize/DPR handling, live `RenderStats` HUD, runtime toggles (shadows, skybox, Forward3D, OIT, fog, bloom, SSAO, FXAA, tonemapper, exposure, MSAA), file loader (`.bin.gz`, `.bin`, `.q3d`; `.gltf`/`.glb` requires `--features format-gltf`), `?backend=webgl2` and `?scene=test.bin.gz` query params, and friendly fallback UI.
+* **`wasm_triangle` (minimal WebGL2 smoke demo):** [`examples-wasm/src/lib.rs`](../examples-wasm/src/lib.rs) + `examples-wasm/web/index.html` — kept intact for minimal WebGL2 sanity checks.
+
+Both are built and verified by [`.github/workflows/wasm.yml`](../.github/workflows/wasm.yml).
 
 ### How `wasm32` feature gating works
 
@@ -220,46 +309,77 @@ built and verified by [`.github/workflows/wasm.yml`](../.github/workflows/wasm.y
 * Portable CPU-side modules (`camera`, `common`, `culling`, `dbloader`, `gi`,
   `objloader`, `particles`, `scene`, `scenegraph`, `shader`) compile on `wasm32`,
   and [`src/renderer/wasm.rs`](../src/renderer/wasm.rs) exposes the WASM-safe
-  `renderer` types (`OverlayBatch`, `RenderStats`, `RendererError`,
-  `TonemapMode`, `BloomConfig`, `SsaoConfig`, `FxaaConfig`, `FogConfig`,
-  `PostPass`, `fit_directional_shadow_matrix`).
-* S15–S17 CPU math/data types (expanded `Camera` API, `TerrainQuadtree`/`TerrainSplatMap`,
-  `culling` indirect/Hi-Z helpers, `gi::ShL2`/`GiProbeGrid`, and
-  `particles::ParticleSystem`) are portable; GPU rendering passes remain no-ops
-  until the planned WebGPU/WebGL2 backend (Sprint S18).
-* Enabling `--features wasm-export` pulls in `wasm-bindgen`, `js-sys`,
-  `web-sys`, and `console_error_panic_hook` for the `wasm_triangle` `cdylib`
-  example ([`examples-wasm/src/lib.rs`](../examples-wasm/src/lib.rs)).
+  `renderer` types (`WebGpuRenderer`, `BackendCapabilities`, `OverlayBatch`,
+  `RenderStats`, `RendererError`, `TonemapMode`, `BloomConfig`, `SsaoConfig`,
+  `FxaaConfig`, `FogConfig`, `PostPass`, `fit_directional_shadow_matrix`).
+* Enabling `--features webgpu,wasm-export` adds the full `wgpu` browser backend
+  plus `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys`, and
+  `console_error_panic_hook`.
 
-### Quickstart
+### Browser Quickstart (Static Server)
 
 ```bash
 # Install the Rust wasm32 target and wasm-bindgen CLI (once)
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version "^0.2" --locked
 
-# 1. Check the portable quick-3d library for wasm32
-cargo check --lib --target wasm32-unknown-unknown --no-default-features
+# 1. Build the interactive WebGPU viewer (wasm_scene)
+cargo build --example wasm_scene --release --target wasm32-unknown-unknown --no-default-features --features webgpu,wasm-export
+mkdir -p examples-wasm/web/pkg-scene
+wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_scene.wasm --target web --out-dir examples-wasm/web/pkg-scene
 
-# 2. Build the wasm_triangle example and generate JS/WASM bindings
+# (Optional) Copy test.bin.gz so ?scene=test.bin.gz or "Load test.bin.gz" works
+cp test.bin.gz examples-wasm/web/
+
+# 2. Serve examples-wasm/web/ over HTTP and open viewer.html
+python -m http.server --directory examples-wasm/web 8080
+# Open http://127.0.0.1:8080/viewer.html
+# Add ?scene=test.bin.gz to auto-load test.bin.gz, or ?backend=webgl2 to test fallback mode.
+```
+
+To build the minimal `wasm_triangle` WebGL2 smoke demo instead:
+
+```bash
 cargo build --example wasm_triangle --release --target wasm32-unknown-unknown --features wasm-export --no-default-features
 mkdir -p examples-wasm/web/pkg
 wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_triangle.wasm --target web --out-dir examples-wasm/web/pkg
-
-# 3. Serve examples-wasm/web/ over any static HTTP server and open index.html
-python3 -m http.server --directory examples-wasm/web 8080
+# Open http://127.0.0.1:8080/index.html
 ```
 
-Alternatively, `examples-wasm/` can be built as a standalone crate:
-`cd examples-wasm && cargo build --release --target wasm32-unknown-unknown`.
+### Vite Quickstart
 
-### Planned WASM work
+When bundling `wasm_scene` inside a Vite + TypeScript app:
 
-[`examples-wasm/src/lib.rs`](../examples-wasm/src/lib.rs) currently exercises
-`quick3d::camera::Camera` and `glam` while drawing a triangle with
-`WebGl2RenderingContext`, and `display` / `input` / `renderer` / C FFI symbols
-are `#[cfg(not(target_arch = "wasm32"))]`. Full `Renderer` WebGPU/WebGL2 backend
-parity remains **Planned**.
+1. Generate bindings into `src/pkg-scene/` (or `public/pkg-scene/` for runtime `fetch`):
+   `wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_scene.wasm --target web --out-dir public/pkg-scene`
+2. Copy [`ffi/TypeScript/quick3d.d.ts`](../ffi/TypeScript/quick3d.d.ts) into your project's types directory (e.g., `src/types/quick3d.d.ts`).
+3. If importing from `src/pkg-scene`, exclude the generated folder from Vite's pre-bundler in `vite.config.ts`:
+   ```ts
+   import { defineConfig } from "vite";
+
+   export default defineConfig({
+     optimizeDeps: { exclude: ["./src/pkg-scene/wasm_scene.js"] },
+     build: { target: "esnext" },
+   });
+   ```
+4. Initialize from a secure context (`http://localhost` or `https://`, required for `navigator.gpu`):
+   ```ts
+   import init, { WasmSceneViewer } from "/pkg-scene/wasm_scene.js";
+
+   await init();
+   const viewer = await WasmSceneViewer.create(canvas, false);
+   ```
+
+### Browser Support Matrix
+
+| Browser | WebGPU Status | Notes |
+| :--- | :---: | :--- |
+| **Chrome / Edge** (Chromium 113+ desktop, Android 121+) | **Supported** | Recommended target; full compute, Forward3D, and HDR post-processing |
+| **Firefox** (Nightly / WebGPU-enabled releases) | **Supported** | Enable WebGPU where still gated behind release flags; behavior varies by OS driver |
+| **Safari** (Safari 26+ / Technology Preview) | **Supported** | Requires WebGPU-enabled macOS/iOS build; Metal-backed via browser |
+| **WebGL2 fallback** (older browsers / `?backend=webgl2`) | **Partial (downlevel)** | `BackendCapabilities::downlevel_webgl2()` disables compute passes safely; core lit WGSL shaders still bind read-only SSBOs (UBO-only variant planned). Use `index.html` (`wasm_triangle`) for strict GL-only smoke checks |
+
+*(WebGPU requires a secure context: `https://` or `http://localhost` / `http://127.0.0.1`.)*
 
 ---
 
@@ -267,8 +387,8 @@ parity remains **Planned**.
 
 | Platform | Working backend today | Notes / Roadmap |
 | :--- | :--- | :--- |
-| Linux | Vulkan 1.2 | Full feature set |
-| Windows | Vulkan 1.2 | Full feature set |
+| Linux | Vulkan 1.2 (default), WebGPU (opt-in `--features webgpu`) | Full feature set on Vulkan; WebGPU full parity minus hardware RT |
+| Windows | Vulkan 1.2 (default), WebGPU (opt-in `--features webgpu`) | Full feature set on Vulkan; `tests/webgpu_parity.rs` verified on DX12 CPU adapter |
 | Android | Vulkan 1.2 ([guide](android.md)) | Full feature set |
-| macOS | Native Metal (`MetalSurface`, default in `Renderer::new` / `from_window_handle` / `from_raw_handles`) | Lit pass, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, `CullBvh`, `RenderStats` active; shadows, MSAA > 1, overlays in progress |
-| Web (`wasm32`) | Portable lib (`--no-default-features`) + `wasm_triangle` WebGL2 example | Full `Renderer` web backend parity **Planned** |
+| macOS | Native Metal (`MetalSurface`, default), WebGPU (opt-in `--features webgpu`) | Metal: lit pass, triple-buffered rings, `Depth32Float`, `RGBA8Unorm`, skybox, `AlphaMode::Mask`/`Blend`, 6 MSL libraries, S12–S17 hooks (macOS compilation unverified on Windows) |
+| Web (`wasm32`) | WebGPU (`--features webgpu,wasm-export`, `wasm_scene` / `viewer.html`) + WebGL2 (`wasm_triangle` / `index.html`) | Full S12–S17 parity minus hardware RT; UBO-only forward shader for strict GL-only contexts remains future work |

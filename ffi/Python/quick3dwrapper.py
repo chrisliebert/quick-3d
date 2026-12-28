@@ -74,6 +74,13 @@ _FUNCTION_NAMES = (
     "renderer_set_ray_tracing_enabled",
     "renderer_is_ray_tracing_enabled",
     "renderer_is_ray_tracing_supported",
+    "renderer_is_webgpu_available",
+    "renderer_set_preferred_backend",
+    "renderer_preferred_backend",
+    "renderer_backend_kind",
+    "renderer_is_downlevel",
+    "renderer_is_device_lost",
+    "renderer_get_capabilities",
     "renderer_set_local_lights_enabled",
     "renderer_is_local_lights_enabled",
     "renderer_add_point_light",
@@ -190,9 +197,20 @@ DEFAULT_POST_CHAIN_PASSES = (
     POST_PASS_UI,
 )
 
+# Backend preference / kind constants accepted by renderer_set_preferred_backend
+# and returned by renderer_preferred_backend / renderer_backend_kind (B-170).
+BACKEND_AUTO = 0
+BACKEND_VULKAN = 1
+BACKEND_METAL = 2
+BACKEND_WEBGPU = 3
+
 __all__ = [
     "KeyCode",
     "Mouse",
+    "BACKEND_AUTO",
+    "BACKEND_VULKAN",
+    "BACKEND_METAL",
+    "BACKEND_WEBGPU",
     "POST_PASS_LIT",
     "POST_PASS_SSAO",
     "POST_PASS_SSR",
@@ -377,6 +395,32 @@ if not _try_load_swig_backend():
     _c_renderer_set_ray_tracing_enabled = _bind("renderer_set_ray_tracing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_ray_tracing_enabled = _bind("renderer_is_ray_tracing_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_is_ray_tracing_supported = _bind("renderer_is_ray_tracing_supported", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_is_webgpu_available = _bind("renderer_is_webgpu_available", [], ctypes.c_bool)
+    _c_renderer_set_preferred_backend = _bind("renderer_set_preferred_backend", [ctypes.c_int], ctypes.c_bool)
+    _c_renderer_preferred_backend = _bind("renderer_preferred_backend", [], ctypes.c_int)
+    _c_renderer_backend_kind = _bind("renderer_backend_kind", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_is_downlevel = _bind("renderer_is_downlevel", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_is_device_lost = _bind("renderer_is_device_lost", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_get_capabilities = _bind(
+        "renderer_get_capabilities",
+        [
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+        ],
+        ctypes.c_bool,
+    )
     _c_renderer_set_local_lights_enabled = _bind("renderer_set_local_lights_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_local_lights_enabled = _bind("renderer_is_local_lights_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_add_point_light = _bind("renderer_add_point_light", [ctypes.c_uint64] + [ctypes.c_float] * 8, ctypes.c_int)
@@ -651,6 +695,79 @@ if not _try_load_swig_backend():
 
     def renderer_is_ray_tracing_supported(renderer: int) -> bool:
         return bool(_c_renderer_is_ray_tracing_supported(_require_handle(renderer, "renderer")))
+
+    def renderer_is_webgpu_available() -> bool:
+        """Return ``True`` when the native library was built with ``--features webgpu``."""
+        return bool(_c_renderer_is_webgpu_available())
+
+    def renderer_set_preferred_backend(backend: int) -> bool:
+        """Set the thread-local preferred backend (``BACKEND_AUTO``..``BACKEND_WEBGPU``)."""
+        return bool(_c_renderer_set_preferred_backend(int(backend)))
+
+    def renderer_preferred_backend() -> int:
+        """Return the thread-local preferred backend code (``BACKEND_AUTO``..``BACKEND_WEBGPU``)."""
+        return int(_c_renderer_preferred_backend())
+
+    def renderer_backend_kind(renderer: int) -> int:
+        """Return the active backend kind code (``0`` if invalid/unknown, ``1`` Vulkan, ``2`` Metal, ``3`` WebGPU)."""
+        return int(_c_renderer_backend_kind(int(renderer) if renderer is not None else 0))
+
+    def renderer_is_downlevel(renderer: int) -> bool:
+        """Return ``True`` if ``renderer`` runs on a downlevel adapter lacking compute/storage buffers."""
+        return bool(_c_renderer_is_downlevel(int(renderer) if renderer is not None else 0))
+
+    def renderer_is_device_lost(renderer: int) -> bool:
+        """Return ``True`` if the underlying GPU device has been lost."""
+        return bool(_c_renderer_is_device_lost(int(renderer) if renderer is not None else 0))
+
+    def renderer_get_capabilities(renderer: int) -> Optional[dict[str, Any]]:
+        """Query portable ``BackendCapabilities`` fields for a live renderer handle."""
+        out_compute = ctypes.c_bool(False)
+        out_storage_buffers = ctypes.c_bool(False)
+        out_float16 = ctypes.c_bool(False)
+        out_float32_filterable = ctypes.c_bool(False)
+        out_multi_draw_indirect = ctypes.c_bool(False)
+        out_draw_indirect_count = ctypes.c_bool(False)
+        out_max_anisotropy = ctypes.c_float(1.0)
+        out_max_sample_count = ctypes.c_int(1)
+        out_max_storage_buffer_binding_size = ctypes.c_ulonglong(0)
+        out_max_storage_buffers_per_shader_stage = ctypes.c_int(0)
+        out_max_texture_dimension_2d = ctypes.c_int(0)
+        out_ray_tracing_supported = ctypes.c_bool(False)
+        out_is_downlevel = ctypes.c_bool(False)
+        ok = _c_renderer_get_capabilities(
+            int(renderer) if renderer is not None else 0,
+            ctypes.byref(out_compute),
+            ctypes.byref(out_storage_buffers),
+            ctypes.byref(out_float16),
+            ctypes.byref(out_float32_filterable),
+            ctypes.byref(out_multi_draw_indirect),
+            ctypes.byref(out_draw_indirect_count),
+            ctypes.byref(out_max_anisotropy),
+            ctypes.byref(out_max_sample_count),
+            ctypes.byref(out_max_storage_buffer_binding_size),
+            ctypes.byref(out_max_storage_buffers_per_shader_stage),
+            ctypes.byref(out_max_texture_dimension_2d),
+            ctypes.byref(out_ray_tracing_supported),
+            ctypes.byref(out_is_downlevel),
+        )
+        if not ok:
+            return None
+        return {
+            "compute": bool(out_compute.value),
+            "storage_buffers": bool(out_storage_buffers.value),
+            "float16": bool(out_float16.value),
+            "float32_filterable": bool(out_float32_filterable.value),
+            "multi_draw_indirect": bool(out_multi_draw_indirect.value),
+            "draw_indirect_count": bool(out_draw_indirect_count.value),
+            "max_anisotropy": float(out_max_anisotropy.value),
+            "max_sample_count": int(out_max_sample_count.value),
+            "max_storage_buffer_binding_size": int(out_max_storage_buffer_binding_size.value),
+            "max_storage_buffers_per_shader_stage": int(out_max_storage_buffers_per_shader_stage.value),
+            "max_texture_dimension_2d": int(out_max_texture_dimension_2d.value),
+            "ray_tracing_supported": bool(out_ray_tracing_supported.value),
+            "is_downlevel": bool(out_is_downlevel.value),
+        }
 
     def renderer_set_local_lights_enabled(renderer: int, enabled: bool) -> None:
         _c_renderer_set_local_lights_enabled(_require_handle(renderer, "renderer"), bool(enabled))

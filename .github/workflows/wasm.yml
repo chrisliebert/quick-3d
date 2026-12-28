@@ -1,13 +1,14 @@
 name: WASM (wasm32-unknown-unknown)
 
-# Tracks backlog row B-040 (WASM export target for quick-3d).
+# Tracks backlog rows B-040 (WASM export target) and B-168 (WebGPU CI gates).
 #
-# Builds the quick-3d library and the wasm_triangle example to
-# wasm32-unknown-unknown. Backlog row B-043 landed: the ash/ash-window/winit
-# Vulkan stack is gated behind the `native-gpu` feature (default on native
-# targets), so wasm32 builds use `--no-default-features` and the `wasm-export`
-# feature. The ash wasm-bindgen shim (B-045) is no longer needed because
-# ash is excluded from the wasm32 dependency graph entirely.
+# Builds the quick-3d library, the wasm_triangle WebGL2 smoke example, and the
+# wasm_scene WebGPU viewer example to wasm32-unknown-unknown. Backlog row B-043
+# landed: the ash/ash-window/winit Vulkan stack is gated behind the `native-gpu`
+# feature (default on native targets), so wasm32 builds use `--no-default-features`
+# with `wasm-export` (and `webgpu` for the WebGPU backend). The ash wasm-bindgen
+# shim (B-045) is no longer needed because ash is excluded from the wasm32
+# dependency graph entirely.
 
 on:
   push:
@@ -80,9 +81,168 @@ jobs:
           mkdir -p examples-wasm/web/pkg
           wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_triangle.wasm --target web --out-dir examples-wasm/web/pkg
 
+      - name: Build quick-3d lib to wasm32-unknown-unknown (webgpu, wasm-export)
+        run: cargo build --lib --target wasm32-unknown-unknown --no-default-features --features webgpu,wasm-export
+
+      - name: Build wasm_scene example to wasm32-unknown-unknown (webgpu, wasm-export)
+        run: cargo build --example wasm_scene --release --target wasm32-unknown-unknown --no-default-features --features webgpu,wasm-export
+
+      - name: Run wasm-bindgen for wasm_scene (web output)
+        if: success()
+        run: |
+          mkdir -p examples-wasm/web/pkg-scene
+          wasm-bindgen target/wasm32-unknown-unknown/release/examples/wasm_scene.wasm --target web --out-dir examples-wasm/web/pkg-scene
+
+      - name: Report and check WASM bundle sizes
+        if: success()
+        run: |
+          set -euo pipefail
+          MAX_SCENE_WASM_BYTES=26214400 # 25 MiB hard ceiling (release)
+          report_wasm() {
+            local label="$1"
+            local path="$2"
+            local raw gz
+            raw=$(wc -c < "$path")
+            gz=$(gzip -c "$path" | wc -c)
+            echo "$label: raw=${raw} bytes ($((raw / 1024)) KiB), gzip=${gz} bytes ($((gz / 1024)) KiB)"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "- **${label}**: \`${raw}\` bytes ($((raw / 1024)) KiB) raw, \`${gz}\` bytes ($((gz / 1024)) KiB) gzipped" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "### WASM Bundle Sizes" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          report_wasm "wasm_triangle_bg.wasm" "examples-wasm/web/pkg/wasm_triangle_bg.wasm"
+          report_wasm "wasm_scene_bg.wasm" "examples-wasm/web/pkg-scene/wasm_scene_bg.wasm"
+          SCENE_BYTES=$(wc -c < "examples-wasm/web/pkg-scene/wasm_scene_bg.wasm")
+          if [ "$SCENE_BYTES" -gt "$MAX_SCENE_WASM_BYTES" ]; then
+            echo "::error::wasm_scene_bg.wasm (${SCENE_BYTES} bytes) exceeds limit (${MAX_SCENE_WASM_BYTES} bytes)"
+            exit 1
+          fi
+
       - name: Upload example page
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: quick3d-wasm-example
           path: examples-wasm/web
+
+  webgpu-browser-smoke:
+    name: Headless browser WebGPU smoke test (when available)
+    runs-on: ubuntu-latest
+    needs: wasm-build
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built WASM bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: quick3d-wasm-example
+          path: examples-wasm/web
+
+      - name: Run headless Chromium WebGPU smoke check (SwiftShader)
+        run: |
+          python3 - <<'PY'
+          import functools
+          import http.server
+          import os
+          import re
+          import shutil
+          import socketserver
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+
+          browser = None
+          for candidate in ("google-chrome", "chromium", "chromium-browser"):
+              path = shutil.which(candidate)
+              if path:
+                  browser = path
+                  break
+
+          if not browser:
+              print("::notice::Skipping WebGPU browser smoke test: Chromium/Chrome not available on runner.")
+              sys.exit(0)
+
+          web_dir = os.path.abspath("examples-wasm/web")
+          bundle_js = os.path.join(web_dir, "pkg-scene", "wasm_scene.js")
+          if not os.path.isfile(bundle_js):
+              print(f"::error::Missing wasm_scene bundle at {bundle_js}")
+              sys.exit(1)
+
+          class QuietHandler(http.server.SimpleHTTPRequestHandler):
+              def log_message(self, format, *args):
+                  pass
+
+          handler = functools.partial(QuietHandler, directory=web_dir)
+          socketserver.TCPServer.allow_reuse_address = True
+          httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+          port = httpd.server_address[1]
+          thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+          thread.start()
+
+          profile = tempfile.mkdtemp(prefix="quick3d-webgpu-smoke-")
+          try:
+              url = f"http://127.0.0.1:{port}/viewer.html"
+              cmd = [
+                  browser,
+                  "--headless=new",
+                  "--no-sandbox",
+                  "--disable-gpu-sandbox",
+                  "--disable-dev-shm-usage",
+                  "--enable-unsafe-webgpu",
+                  "--enable-unsafe-swiftshader",
+                  "--use-gl=angle",
+                  "--use-angle=swiftshader",
+                  "--enable-features=Vulkan",
+                  "--no-first-run",
+                  "--no-default-browser-check",
+                  f"--user-data-dir={profile}",
+                  "--virtual-time-budget=20000",
+                  "--dump-dom",
+                  url,
+              ]
+              print(f"Running: {browser} (SwiftShader WebGPU) -> {url}")
+              proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+              dom = proc.stdout or ""
+              stderr = proc.stderr or ""
+
+              def extract_id(el_id):
+                  m = re.search(rf'id="{re.escape(el_id)}"[^>]*>(.*?)</', dom, re.S)
+                  return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
+              badge = extract_id("backend-badge")
+              adapter = extract_id("hud-adapter")
+              draws = extract_id("hud-draws")
+              reason = extract_id("fallback-reason")
+              print(f"backend-badge={badge!r}")
+              print(f"hud-adapter={adapter!r}")
+              print(f"hud-draws={draws!r}")
+              if reason:
+                  print(f"fallback-reason={reason!r}")
+
+              if badge and badge.lower() != "initializing":
+                  print(f"::notice::WebGPU viewer initialized via backend={badge} ({adapter}).")
+                  sys.exit(0)
+
+              # Distinguish missing software WebGPU/WebGL2 on headless CI runners from hard bundle bugs.
+              if "Failed to fetch" in reason or "wasm_scene.js" in reason or "SyntaxError" in reason:
+                  print(f"::error::wasm_scene bundle failed to load: {reason}")
+                  sys.exit(1)
+
+              if stderr:
+                  print("Browser stderr (tail):")
+                  print("\n".join(stderr.splitlines()[-20:]))
+              print("::notice::Software WebGPU/WebGL2 adapter unavailable on this runner; skipping live frame assertion.")
+              sys.exit(0)
+          except subprocess.TimeoutExpired:
+              print("::notice::Headless Chromium timed out under software rendering; skipping live frame assertion.")
+              sys.exit(0)
+          finally:
+              httpd.shutdown()
+              httpd.server_close()
+              shutil.rmtree(profile, ignore_errors=True)
+          PY

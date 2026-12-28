@@ -12,6 +12,12 @@ pub mod scene;
 
 // Re-export legacy top-level module paths so external callers, examples, tests,
 // and genbind continue working without breaking changes.
+pub use backend::BackendCapabilities;
+#[cfg(feature = "webgpu")]
+pub mod webgpu {
+    //! Opt-in WebGPU rendering backend (`feature = "webgpu"`).
+    pub use crate::backend::webgpu::*;
+}
 #[cfg(target_os = "macos")]
 pub use backend::metal::{MetalCanvasHandle, MetalSurface};
 pub use assets::{dbloader, export, formats, objloader};
@@ -35,7 +41,11 @@ pub mod particles;
 #[path = "renderer/raytracing.rs"]
 mod raytracing;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "renderer/mod.rs"]
 pub mod renderer;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+#[path = "renderer/ibl.rs"]
+pub(crate) mod ibl;
 #[cfg(target_arch = "wasm32")]
 #[path = "renderer/wasm.rs"]
 pub mod renderer_wasm;

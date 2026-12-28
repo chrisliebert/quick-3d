@@ -23,6 +23,188 @@ pub(crate) mod metal;
 pub(crate) use metal::shaders as metal_shaders;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod vulkan;
+#[cfg(feature = "webgpu")]
+pub(crate) mod webgpu;
+
+/// Portable summary of GPU backend capabilities and limits queried at startup.
+///
+/// Reused by WebGPU, WebGL2 downlevel fallbacks (`B-169`), FFI/WASM queries
+/// (`B-170`), and parity tests (`B-171`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BackendCapabilities {
+    /// Compute shader dispatch is available.
+    pub compute: bool,
+    /// Storage buffers (SSBOs) are supported in shaders.
+    pub storage_buffers: bool,
+    /// Shader `f16` extension (`shader-f16`) is supported.
+    pub float16: bool,
+    /// Filtering linear sampling on `Rgba32Float`/`R32Float` textures is supported.
+    pub float32_filterable: bool,
+    /// Hardware multi-draw indirect is supported (not emulated).
+    pub multi_draw_indirect: bool,
+    /// `draw_indirect_count` / `multi_draw_indexed_indirect_count` is supported.
+    pub draw_indirect_count: bool,
+    /// Maximum anisotropic filtering level (`1.0` disables anisotropy).
+    pub max_anisotropy: f32,
+    /// Maximum MSAA sample count supported for core color/depth attachments (`1`, `2`, or `4`).
+    pub max_sample_count: u32,
+    /// Maximum byte size of a single storage buffer binding.
+    pub max_storage_buffer_binding_size: u64,
+    /// Maximum storage buffers accessible in a single shader stage.
+    pub max_storage_buffers_per_shader_stage: u32,
+    /// Maximum 2D texture width/height dimension.
+    pub max_texture_dimension_2d: u32,
+    /// Hardware ray tracing (inline ray query / RT pipelines) is supported.
+    pub ray_tracing_supported: bool,
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self {
+            compute: false,
+            storage_buffers: false,
+            float16: false,
+            float32_filterable: false,
+            multi_draw_indirect: false,
+            draw_indirect_count: false,
+            max_anisotropy: 1.0,
+            max_sample_count: 1,
+            max_storage_buffer_binding_size: 0,
+            max_storage_buffers_per_shader_stage: 0,
+            max_texture_dimension_2d: 2048,
+            ray_tracing_supported: false,
+        }
+    }
+}
+
+impl BackendCapabilities {
+    /// Conservative capability profile matching WebGL2 downlevel adapters (`B-169`).
+    #[inline]
+    #[must_use]
+    pub const fn downlevel_webgl2() -> Self {
+        Self {
+            compute: false,
+            storage_buffers: false,
+            float16: false,
+            float32_filterable: false,
+            multi_draw_indirect: false,
+            draw_indirect_count: false,
+            max_anisotropy: 1.0,
+            max_sample_count: 1,
+            max_storage_buffer_binding_size: 0,
+            max_storage_buffers_per_shader_stage: 0,
+            max_texture_dimension_2d: 2048,
+            ray_tracing_supported: false,
+        }
+    }
+
+    /// Returns `true` when running on a downlevel adapter lacking compute or storage buffers.
+    #[inline]
+    #[must_use]
+    pub const fn is_downlevel(&self) -> bool {
+        !self.compute || !self.storage_buffers
+    }
+
+    /// Returns `true` when general compute passes with storage buffers can be dispatched.
+    #[inline]
+    #[must_use]
+    pub const fn supports_compute_pass(&self) -> bool {
+        self.compute && self.storage_buffers
+    }
+
+    /// Returns `true` when the backend supports compute-driven Forward3D light culling.
+    #[inline]
+    #[must_use]
+    pub const fn supports_forward_plus(&self) -> bool {
+        self.compute && self.storage_buffers && self.max_storage_buffers_per_shader_stage >= 4
+    }
+
+    /// Returns `true` when compute-driven HDR bloom passes are supported.
+    #[inline]
+    #[must_use]
+    pub const fn supports_bloom(&self) -> bool {
+        self.compute
+    }
+
+    /// Returns `true` when compute-driven half-res SSAO passes are supported.
+    #[inline]
+    #[must_use]
+    pub const fn supports_ssao(&self) -> bool {
+        self.compute
+    }
+
+    /// Returns `true` when compute-driven FXAA post-processing is supported.
+    #[inline]
+    #[must_use]
+    pub const fn supports_fxaa(&self) -> bool {
+        self.compute
+    }
+
+    /// Returns `true` when Hi-Z occlusion culling and GPU frustum culling are supported.
+    #[inline]
+    #[must_use]
+    pub const fn supports_hiz(&self) -> bool {
+        self.compute && self.storage_buffers
+    }
+
+    /// Returns `true` when GPU compute particle simulation is supported.
+    #[inline]
+    #[must_use]
+    pub const fn supports_gpu_particles(&self) -> bool {
+        self.compute && self.storage_buffers
+    }
+
+    /// Human-readable summary of active vs degraded backend capabilities (`B-169`).
+    #[must_use]
+    pub fn active_feature_report(&self) -> String {
+        let mode = if self.is_downlevel() {
+            "downlevel (forward fallback)"
+        } else {
+            "full compute"
+        };
+        format!(
+            "mode={mode}; compute={}; storage_buffers={} (max_stage={}, max_bytes={}); forward_plus={}; bloom={}; ssao={}; fxaa={}; hiz={}; gpu_particles={}; f16={}; f32_filterable={}; mdi={}; draw_indirect_count={}; max_aniso={:.1}; max_msaa={}x; max_tex2d={}; rt={}",
+            self.compute,
+            self.storage_buffers,
+            self.max_storage_buffers_per_shader_stage,
+            self.max_storage_buffer_binding_size,
+            self.supports_forward_plus(),
+            self.supports_bloom(),
+            self.supports_ssao(),
+            self.supports_fxaa(),
+            self.supports_hiz(),
+            self.supports_gpu_particles(),
+            self.float16,
+            self.float32_filterable,
+            self.multi_draw_indirect,
+            self.draw_indirect_count,
+            self.max_anisotropy,
+            self.max_sample_count,
+            self.max_texture_dimension_2d,
+            self.ray_tracing_supported,
+        )
+    }
+
+    /// Clamps a requested MSAA sample count to a valid power-of-two within `max_sample_count`.
+    #[inline]
+    #[must_use]
+    pub const fn clamp_msaa_samples(&self, requested: u32) -> u32 {
+        let cap = if self.max_sample_count >= 4 {
+            4
+        } else if self.max_sample_count >= 2 {
+            2
+        } else {
+            1
+        };
+        if requested >= 4 && cap >= 4 {
+            4
+        } else if requested >= 2 && cap >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+}
 
 /// Supported rendering backend families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -33,6 +215,8 @@ pub(crate) enum BackendKind {
     #[cfg(not(target_os = "macos"))]
     #[allow(dead_code)]
     Metal,
+    #[allow(dead_code)]
+    WebGpu,
 }
 
 impl BackendKind {
@@ -41,6 +225,7 @@ impl BackendKind {
         match self {
             BackendKind::Vulkan => "vulkan",
             BackendKind::Metal => "metal",
+            BackendKind::WebGpu => "webgpu",
         }
     }
 }
@@ -55,6 +240,35 @@ impl BackendKind {
 /// 4. Verify `RenderStats`, shadows, skybox, PBR, transparency, instancing, and overlays on Apple Silicon CI.
 pub(crate) trait RendererBackend {
     fn kind(&self) -> BackendKind;
+
+    /// Query runtime backend capabilities and limits.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
+
+    /// Returns `true` if the underlying GPU device has been lost.
+    fn is_device_lost(&self) -> bool {
+        false
+    }
+
+    /// Return and clear the most recent uncaptured backend error message, if any.
+    fn take_last_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Register a callback invoked when the GPU device is lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_device_lost_callback(&mut self, _callback: Box<dyn FnMut(String) + Send>) {}
+    /// Register a callback invoked when the GPU device is lost (wasm32 non-`Send` variant).
+    #[cfg(target_arch = "wasm32")]
+    fn set_device_lost_callback(&mut self, _callback: Box<dyn FnMut(String)>) {}
+
+    /// Register a callback invoked on uncaptured GPU validation or out-of-memory errors.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_uncaptured_error_callback(&mut self, _callback: Box<dyn FnMut(String) + Send>) {}
+    /// Register a callback invoked on uncaptured GPU validation or out-of-memory errors (wasm32 non-`Send` variant).
+    #[cfg(target_arch = "wasm32")]
+    fn set_uncaptured_error_callback(&mut self, _callback: Box<dyn FnMut(String)>) {}
 
     fn extent(&self) -> (u32, u32);
     fn resize(&mut self, width: u32, height: u32) -> Result<bool, RendererError>;
@@ -701,5 +915,57 @@ mod tests {
         assert_eq!(backend.light_count(), 0);
         backend.set_mesh_instances(0, &[Mat4::IDENTITY; 4]).unwrap();
         assert_eq!(backend.mesh_instance_count(0), 4);
+    }
+
+    #[test]
+    fn test_downlevel_webgl2_capabilities_and_feature_report() {
+        let dl = BackendCapabilities::downlevel_webgl2();
+        assert!(dl.is_downlevel());
+        assert!(!dl.supports_compute_pass());
+        assert!(!dl.supports_forward_plus());
+        assert!(!dl.supports_bloom());
+        assert!(!dl.supports_ssao());
+        assert!(!dl.supports_fxaa());
+        assert!(!dl.supports_hiz());
+        assert!(!dl.supports_gpu_particles());
+        assert!(!dl.ray_tracing_supported);
+        assert_eq!(dl.max_sample_count, 1);
+        assert_eq!(dl.clamp_msaa_samples(4), 1);
+        assert_eq!(dl.max_anisotropy, 1.0);
+        let dl_report = dl.active_feature_report();
+        assert!(dl_report.contains("downlevel"));
+        assert!(dl_report.contains("compute=false"));
+        assert!(dl_report.contains("forward_plus=false"));
+        assert!(dl_report.contains("rt=false"));
+
+        let full = BackendCapabilities {
+            compute: true,
+            storage_buffers: true,
+            float16: true,
+            float32_filterable: true,
+            multi_draw_indirect: true,
+            draw_indirect_count: true,
+            max_anisotropy: 16.0,
+            max_sample_count: 4,
+            max_storage_buffer_binding_size: 128 * 1024 * 1024,
+            max_storage_buffers_per_shader_stage: 8,
+            max_texture_dimension_2d: 8192,
+            ray_tracing_supported: false,
+        };
+        assert!(!full.is_downlevel());
+        assert!(full.supports_compute_pass());
+        assert!(full.supports_forward_plus());
+        assert!(full.supports_bloom());
+        assert!(full.supports_ssao());
+        assert!(full.supports_fxaa());
+        assert!(full.supports_hiz());
+        assert!(full.supports_gpu_particles());
+        assert_eq!(full.clamp_msaa_samples(8), 4);
+        assert_eq!(full.clamp_msaa_samples(2), 2);
+        let full_report = full.active_feature_report();
+        assert!(full_report.contains("full compute"));
+        assert!(full_report.contains("forward_plus=true"));
+        assert!(full_report.contains("gpu_particles=true"));
+        assert!(full_report.contains("rt=false"));
     }
 }

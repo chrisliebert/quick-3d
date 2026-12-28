@@ -14,6 +14,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use crate::camera::Camera;
+pub use crate::backend::BackendCapabilities;
+
+#[cfg(target_arch = "wasm32")]
 use crate::common::{AlphaMode, BoundingSphere, Mesh};
 use crate::shader::ShaderError;
 
@@ -580,5 +583,525 @@ impl Default for FogConfig {
             sun_intensity: 0.35,
             sun_exponent: 12.0,
         }
+    }
+}
+
+/// Texture sampler filtering configuration (WASM parity mirror of `renderer::types::SamplerConfig`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SamplerConfig {
+    /// Requested anisotropic filtering level (`1.0` disables anisotropy; typical `1.0..=16.0`).
+    pub anisotropy: f32,
+    /// Mipmap LOD bias applied during texture sampling.
+    pub mip_lod_bias: f32,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            anisotropy: 16.0,
+            mip_lod_bias: 0.0,
+        }
+    }
+}
+
+impl SamplerConfig {
+    /// Clamp `anisotropy` and `mip_lod_bias` safely against device limits.
+    #[must_use]
+    pub fn clamp_to_limits(
+        self,
+        anisotropy_supported: bool,
+        max_anisotropy: f32,
+        max_lod_bias: f32,
+    ) -> Self {
+        let max_a = if anisotropy_supported && max_anisotropy.is_finite() {
+            max_anisotropy.max(1.0)
+        } else {
+            1.0
+        };
+        let max_b = if max_lod_bias.is_finite() {
+            max_lod_bias.max(0.0)
+        } else {
+            0.0
+        };
+        let anisotropy = if self.anisotropy.is_finite() {
+            self.anisotropy.clamp(1.0, max_a)
+        } else {
+            1.0
+        };
+        let mip_lod_bias = if self.mip_lod_bias.is_finite() {
+            self.mip_lod_bias.clamp(-max_b, max_b)
+        } else {
+            0.0
+        };
+        Self {
+            anisotropy,
+            mip_lod_bias,
+        }
+    }
+}
+
+/// Runtime parameters for cubic 3D LUT color grading (WASM parity mirror).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LutConfig {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub size: u32,
+}
+
+impl Default for LutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 1.0,
+            size: 16,
+        }
+    }
+}
+
+/// Runtime parameters for Depth of Field bokeh blur (WASM parity mirror).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DepthOfFieldConfig {
+    pub enabled: bool,
+    pub focus_distance: f32,
+    pub focus_range: f32,
+    pub max_blur_radius: f32,
+}
+
+impl Default for DepthOfFieldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_distance: 10.0,
+            focus_range: 5.0,
+            max_blur_radius: 8.0,
+        }
+    }
+}
+
+/// Runtime parameters for camera motion blur (WASM parity mirror).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MotionBlurConfig {
+    pub enabled: bool,
+    pub strength: f32,
+    pub max_pixels: f32,
+    pub samples: u32,
+}
+
+impl Default for MotionBlurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.5,
+            max_pixels: 24.0,
+            samples: 8,
+        }
+    }
+}
+
+/// Browser-side WebGPU renderer wrapper (`wasm32` + `feature = "webgpu"`).
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+pub struct WebGpuRenderer {
+    pub scene: crate::scene::Scene,
+    scene_graph: std::cell::RefCell<crate::scenegraph::SceneGraph>,
+    cull_bvh: std::cell::RefCell<crate::scenegraph::CullBvh>,
+    mesh_infos: Vec<MeshRenderInfo>,
+    backend: std::cell::RefCell<crate::backend::webgpu::WebGpuBackend>,
+    last_stats: std::cell::RefCell<RenderStats>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+pub use crate::backend::webgpu::{WebGpuBackendPreference, WebGpuConfig};
+
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+impl WebGpuRenderer {
+    /// Async constructor creating a WebGPU renderer attached to a browser `HtmlCanvasElement`.
+    pub async fn from_canvas(
+        canvas: web_sys::HtmlCanvasElement,
+        scene: crate::scene::Scene,
+    ) -> Result<Self, RendererError> {
+        Self::from_canvas_with_config(canvas, scene, WebGpuConfig::default()).await
+    }
+
+    /// Async constructor creating a WebGPU renderer with an explicit [`WebGpuConfig`].
+    pub async fn from_canvas_with_config(
+        canvas: web_sys::HtmlCanvasElement,
+        scene: crate::scene::Scene,
+        config: WebGpuConfig,
+    ) -> Result<Self, RendererError> {
+        let width = canvas.width().max(1);
+        let height = canvas.height().max(1);
+        let backend = crate::backend::webgpu::WebGpuBackend::from_canvas(
+            canvas, width, height, config,
+        )
+        .await?;
+        Ok(Self::from_backend(backend, scene))
+    }
+
+    /// Async constructor alias matching `Renderer::new_webgpu` on native targets.
+    pub async fn new_webgpu(
+        canvas: web_sys::HtmlCanvasElement,
+        scene: crate::scene::Scene,
+    ) -> Result<Self, RendererError> {
+        Self::from_canvas(canvas, scene).await
+    }
+
+    /// Headless browser/worker constructor without a canvas surface.
+    pub async fn new_headless(
+        width: u32,
+        height: u32,
+        scene: crate::scene::Scene,
+    ) -> Result<Self, RendererError> {
+        let backend = crate::backend::webgpu::WebGpuBackend::new_headless(
+            width,
+            height,
+            crate::backend::webgpu::WebGpuConfig::default(),
+        )
+        .await?;
+        Ok(Self::from_backend(backend, scene))
+    }
+
+    fn from_backend(
+        mut backend: crate::backend::webgpu::WebGpuBackend,
+        scene: crate::scene::Scene,
+    ) -> Self {
+        use crate::backend::RendererBackend;
+        let scene_graph = crate::scenegraph::SceneGraph::from_scene(&scene);
+        let cull_bvh = crate::scenegraph::CullBvh::build(&scene_graph, 16);
+        let mesh_infos = scene
+            .meshes
+            .iter()
+            .map(|mesh| {
+                let mat = scene.materials.get(mesh.material_index);
+                let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+                MeshRenderInfo {
+                    first_index: 0,
+                    index_count: mesh.indices.len() as u32,
+                    texture_index: 0,
+                    material_index: mat.map(|_| mesh.material_index),
+                    alpha_mode: mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque),
+                    double_sided: mat.map(|m| m.double_sided).unwrap_or(false),
+                    material_diffuse: [diffuse[0], diffuse[1], diffuse[2], 0.0],
+                    alive: true,
+                    has_custom_buffers: false,
+                }
+            })
+            .collect();
+        backend.set_scene_bounds(scene_graph.compute_scene_bounds());
+        Self {
+            scene,
+            scene_graph: std::cell::RefCell::new(scene_graph),
+            cull_bvh: std::cell::RefCell::new(cull_bvh),
+            mesh_infos,
+            backend: std::cell::RefCell::new(backend),
+            last_stats: std::cell::RefCell::new(RenderStats::default()),
+        }
+    }
+
+    /// Active backend name (`"webgpu"`).
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        "webgpu"
+    }
+
+    /// Query runtime backend capabilities and limits.
+    #[must_use]
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.backend.borrow().backend_capabilities()
+    }
+
+    /// Returns `true` when running on a downlevel (e.g. WebGL2) adapter.
+    #[must_use]
+    pub fn is_downlevel(&self) -> bool {
+        self.backend.borrow().is_downlevel()
+    }
+
+    /// Active graphics API label reported by the adapter (`"webgpu"`, `"webgl2"`, etc.).
+    #[must_use]
+    pub fn adapter_backend_name(&self) -> &'static str {
+        self.backend.borrow().backend_label()
+    }
+
+    /// Adapter device name string.
+    #[must_use]
+    pub fn adapter_name(&self) -> String {
+        self.backend.borrow().adapter_info().name
+    }
+
+    /// Human-readable capability report detailing active vs degraded features.
+    #[must_use]
+    pub fn active_feature_report(&self) -> String {
+        self.backend.borrow().active_feature_report()
+    }
+
+    /// Returns active MSAA sample count (`1`, `2`, or `4`).
+    #[must_use]
+    pub fn msaa_samples(&self) -> u32 {
+        self.backend.borrow().msaa_samples()
+    }
+
+    /// Update requested MSAA sample count (clamped to adapter limits).
+    pub fn set_msaa_samples(&self, samples: u32) {
+        self.backend.borrow_mut().set_msaa_samples(samples);
+    }
+
+    pub fn set_shadows_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_shadows_enabled(enabled);
+    }
+
+    pub fn set_skybox_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_skybox_enabled(enabled);
+    }
+
+    pub fn set_forward_plus_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_forward_plus_enabled(enabled);
+    }
+
+    pub fn set_oit_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_oit_enabled(enabled);
+    }
+
+    pub fn set_tonemapping_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_tonemapping_enabled(enabled);
+    }
+
+    pub fn set_tonemap_mode(&self, mode: TonemapMode) {
+        use crate::backend::webgpu::post::WebGpuTonemapMode;
+        let mapped = match mode {
+            TonemapMode::Aces => WebGpuTonemapMode::Aces,
+            TonemapMode::Agx => WebGpuTonemapMode::Agx,
+            TonemapMode::Reinhard => WebGpuTonemapMode::Reinhard,
+            TonemapMode::None => WebGpuTonemapMode::None,
+        };
+        self.backend.borrow_mut().post_processor_mut().settings.tonemap_mode = mapped;
+    }
+
+    pub fn set_exposure(&self, exposure: f32) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_exposure(exposure);
+    }
+
+    pub fn set_bloom_enabled(&self, enabled: bool) {
+        use crate::backend::webgpu::post::WebGpuPostPass;
+        self.backend
+            .borrow_mut()
+            .post_processor_mut()
+            .settings
+            .set_pass_enabled(WebGpuPostPass::Bloom, enabled);
+    }
+
+    pub fn set_ssao_enabled(&self, enabled: bool) {
+        use crate::backend::webgpu::post::WebGpuPostPass;
+        self.backend
+            .borrow_mut()
+            .post_processor_mut()
+            .settings
+            .set_pass_enabled(WebGpuPostPass::Ssao, enabled);
+    }
+
+    pub fn set_fxaa_enabled(&self, enabled: bool) {
+        let mut backend = self.backend.borrow_mut();
+        let settings = &mut backend.post_processor_mut().settings;
+        settings.fxaa_enabled = enabled;
+        settings.set_pass_enabled(crate::backend::webgpu::post::WebGpuPostPass::Fxaa, enabled);
+    }
+
+    pub fn set_fog_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().post_processor_mut().settings.fog_enabled = enabled;
+    }
+
+    pub fn set_local_lights_enabled(&self, enabled: bool) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_local_lights_enabled(enabled);
+    }
+
+    pub fn add_point_light(&self, position: Vec3, color: [f32; 3], intensity: f32, range: f32) {
+        let mut backend = self.backend.borrow_mut();
+        let rec = crate::backend::webgpu::lighting::WebGpuLightRecord {
+            kind: crate::backend::webgpu::lighting::WebGpuLightKind::Point,
+            position,
+            color,
+            intensity,
+            range,
+            ..Default::default()
+        };
+        let _ = backend.add_light_record(rec);
+    }
+
+    /// Upload the scene's textures, materials, and meshes into the WebGPU backend.
+    pub fn upload_scene(&self) -> Result<(), RendererError> {
+        use std::collections::HashMap;
+        use crate::backend::RendererBackend;
+
+        let mut backend = self.backend.borrow_mut();
+        let mut tex_slots: HashMap<String, usize> = HashMap::new();
+        for (i, blob) in self.scene.images.iter().enumerate() {
+            let Ok(img) = image::load_from_memory(&blob.image) else {
+                continue;
+            };
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if backend
+                .upload_texture_slot(i, false, rgba.as_raw(), w, h, TextureColorSpace::Srgb)
+                .is_ok()
+            {
+                tex_slots.insert(blob.name.clone(), i);
+            }
+        }
+        let lookup = |name: &str| -> Option<usize> {
+            if name.is_empty() {
+                None
+            } else {
+                tex_slots.get(name).copied()
+            }
+        };
+        for (i, mat) in self.scene.materials.iter().enumerate() {
+            let resolved = ResolvedMaterial {
+                diffuse: mat.diffuse,
+                albedo_slot: lookup(&mat.diffuse_texname),
+                normal_slot: lookup(&mat.normal_texname),
+                roughness_slot: lookup(&mat.roughness_texname),
+                metallic_slot: lookup(&mat.metallic_texname),
+                height_slot: lookup(&mat.height_texname),
+                emissive_slot: lookup(&mat.emissive_texname),
+                ao_slot: lookup(&mat.ao_texname),
+                clearcoat_normal_slot: lookup(&mat.clearcoat_normal_texname),
+                parallax_enabled: mat.parallax_enabled,
+                metallic_factor: mat.metallic_factor,
+                roughness_factor: mat.roughness_factor,
+                opacity: mat.opacity,
+                alpha_mode: mat.alpha_mode,
+                double_sided: mat.double_sided,
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
+                emissive_factor: mat.emissive_factor,
+                unlit: mat.unlit,
+                clearcoat_factor: mat.clearcoat_factor,
+                clearcoat_roughness: mat.clearcoat_roughness,
+                sheen_color: mat.sheen_color,
+                sheen_roughness: mat.sheen_roughness,
+                transmission_factor: mat.transmission_factor,
+                ior: mat.ior,
+            };
+            let _ = backend.upsert_material_slot(i, true, &resolved);
+        }
+        for (i, mesh) in self.scene.meshes.iter().enumerate() {
+            let model = *mesh.matrix.borrow();
+            let normal_mat = model.inverse().transpose();
+            let normal_cols = [
+                normal_mat.x_axis.to_array(),
+                normal_mat.y_axis.to_array(),
+                normal_mat.z_axis.to_array(),
+            ];
+            let _ = backend.upsert_mesh_slot(i, true, mesh, model, normal_cols);
+        }
+        Ok(())
+    }
+
+    /// Replace the active scene, clearing previous GPU slots and uploading the new scene.
+    pub fn replace_scene(&mut self, scene: crate::scene::Scene) -> Result<(), RendererError> {
+        use crate::backend::RendererBackend;
+
+        let old_meshes = self.scene.meshes.len();
+        let old_mats = self.scene.materials.len();
+        let old_texs = self.scene.images.len();
+
+        {
+            let mut backend = self.backend.borrow_mut();
+            for i in 0..old_meshes {
+                backend.remove_mesh_slot(i);
+            }
+            for i in 0..old_mats {
+                backend.remove_material_slot(i);
+            }
+            for i in 0..old_texs {
+                backend.remove_texture_slot(i);
+            }
+        }
+
+        let scene_graph = crate::scenegraph::SceneGraph::from_scene(&scene);
+        let cull_bvh = crate::scenegraph::CullBvh::build(&scene_graph, 16);
+        let mesh_infos = scene
+            .meshes
+            .iter()
+            .map(|mesh| {
+                let mat = scene.materials.get(mesh.material_index);
+                let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+                MeshRenderInfo {
+                    first_index: 0,
+                    index_count: mesh.indices.len() as u32,
+                    texture_index: 0,
+                    material_index: mat.map(|_| mesh.material_index),
+                    alpha_mode: mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque),
+                    double_sided: mat.map(|m| m.double_sided).unwrap_or(false),
+                    material_diffuse: [diffuse[0], diffuse[1], diffuse[2], 0.0],
+                    alive: true,
+                    has_custom_buffers: false,
+                }
+            })
+            .collect();
+        self.backend
+            .borrow_mut()
+            .set_scene_bounds(scene_graph.compute_scene_bounds());
+        self.scene = scene;
+        *self.scene_graph.borrow_mut() = scene_graph;
+        *self.cull_bvh.borrow_mut() = cull_bvh;
+        self.mesh_infos = mesh_infos;
+        self.upload_scene()
+    }
+
+    /// Returns `true` if the underlying WebGPU device has been lost.
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        use crate::backend::RendererBackend;
+        self.backend.borrow().is_device_lost()
+    }
+
+    /// Register a callback invoked when the WebGPU device is lost.
+    pub fn set_device_lost_callback(&self, cb: crate::backend::webgpu::ErrorCallback) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_device_lost_callback(cb);
+    }
+
+    /// Register a callback invoked on uncaptured WebGPU errors.
+    pub fn set_uncaptured_error_callback(&self, cb: crate::backend::webgpu::ErrorCallback) {
+        use crate::backend::RendererBackend;
+        self.backend.borrow_mut().set_uncaptured_error_callback(cb);
+    }
+
+    /// Render a single frame to the configured canvas surface.
+    pub fn render_with_extent(
+        &self,
+        shader: &crate::shader::Shader,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderStats, RendererError> {
+        use crate::backend::RendererBackend;
+        let mut backend = self.backend.borrow_mut();
+        let mut graph = self.scene_graph.borrow_mut();
+        let mut bvh = self.cull_bvh.borrow_mut();
+        let stats = backend.render_frame(
+            width,
+            height,
+            shader,
+            camera,
+            &self.scene,
+            &mut graph,
+            &mut bvh,
+            &self.mesh_infos,
+        )?;
+        *self.last_stats.borrow_mut() = stats;
+        Ok(stats)
+    }
+
+    /// Stats recorded from the last rendered frame.
+    #[must_use]
+    pub fn last_stats(&self) -> RenderStats {
+        *self.last_stats.borrow()
     }
 }

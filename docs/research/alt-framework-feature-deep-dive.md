@@ -5,12 +5,10 @@
 > docs/source, VulkanSceneGraph (VSG) 1.1.x docs/releases and companion ecosystem (`vsgXchange`,
 > `vsgImGui`, `vsgGIS`/`vsgCs`), the Unity 6 "Render pipeline feature comparison", the Godot 4
 > features page, and the Bevy homepage.
-> The **quick-3d** column reflects `master` **post-Sprint S14** (after S11 glTF hierarchy,
-> animation playback, and skeletal skinning; S12 Forward+, CSM, local-light cube-array shadows,
-> prefiltered IBL, reflection probes, compositor, bloom/SSAO, POM, OIT, QEM LOD + Q3D3,
-> auto-instancing, and shader permutation cache; S13 teardown/FFI/modularization/111-export C ABI;
-> and S14 OIT descriptor & `post_composite` HDR ACES / `vulkan_rt.frag` parity, decompression
-> limits, CI gates, and 0 clippy/doc warnings).
+> The **quick-3d** column below reflects the **`master` post-Sprint S14** baseline, updated for
+> shipped **Sprint S18 WebGPU/WGSL** backend, **118-export C ABI**, and **25 GLSL / 6 MSL / 23 WGSL**
+> shader counts (see [`docs/rendering-features.md`](../rendering-features.md) and
+> [`docs/backends.md`](../backends.md) for complete S15–S18 API details).
 
 ## 1. Why OGRE, OGRE-Next, OpenSceneGraph, and VulkanSceneGraph are the right benchmarks for quick-3d
 
@@ -25,12 +23,12 @@ Key structural comparison:
 
 | Concern | OGRE 14 (≤14.6) | OGRE-Next 2.3 / 3.0 | OpenSceneGraph 3.6.5 | VulkanSceneGraph 1.1.x | quick-3d (post-S14) |
 |---|---|---|---|---|---|
-| Core language | C++ | C++ (data-oriented / SoA) | C++ (C++98/11; maintenance mode) | C++17 (custom `IntrusiveAllocator`, built-in GLSL math) | Rust (modular `src/{assets,backend/{vulkan,metal},ffi,platform,renderer,scene}/`) |
-| Primary API | Scene-oriented C++ classes | `OgreNext` (`SceneManager`, `Item`, `Hlms`, `AbiCookie` check in 3.0) | Scene-graph C++ (`osg::Group`, `StateSet`, `NodeVisitor`, `OpenThreads`) | Explicit Vulkan scene graph (`vsg::Node`, `RecordTraversal`, `RenderGraph`, `ViewDependentState`) | `Renderer` / `SceneGraph` / `Camera` + 111-export C ABI (`genbind`-generated [`quick3d.h`](../../quick3d.h), `catch_unwind` guarded) |
-| Scripting | Python (HighPy), Java, C# (SWIG) | C++ primarily | Legacy community SWIG bindings | C++ primarily | Python, Lua, Java, .NET (ctypes/SWIG/P-Invoke) — see [`ffi/c-abi-coverage.md`](../../ffi/c-abi-coverage.md) |
-| Backends | Vulkan (incl. MoltenVK on macOS, 14.6), D3D11, GL3+, GLES2/3 | Vulkan (2.3+), D3D11, GL3+, native Metal (UMA in 3.0) | OpenGL (≤4.6) / GLES 2.0–3.0 (Vulkan/Metal/WebGPU via 3rd-party `osgVerse` only) | Vulkan (incl. MoltenVK on Apple platforms) | Vulkan 1.2 (ray-query), native Metal (`objc2-metal`), WASM stub (`wasm_triangle` WebGL2 demo; full WebGPU planned S18) |
+| Core language | C++ | C++ (data-oriented / SoA) | C++ (C++98/11; maintenance mode) | C++17 (custom `IntrusiveAllocator`, built-in GLSL math) | Rust (modular `src/{assets,backend/{vulkan,metal,webgpu},ffi,platform,renderer,scene}/`) |
+| Primary API | Scene-oriented C++ classes | `OgreNext` (`SceneManager`, `Item`, `Hlms`, `AbiCookie` check in 3.0) | Scene-graph C++ (`osg::Group`, `StateSet`, `NodeVisitor`, `OpenThreads`) | Explicit Vulkan scene graph (`vsg::Node`, `RecordTraversal`, `RenderGraph`, `ViewDependentState`) | `Renderer` / `SceneGraph` / `Camera` + 118-export C ABI (`genbind`-generated [`quick3d.h`](../../quick3d.h), `catch_unwind` guarded) |
+| Scripting | Python (HighPy), Java, C# (SWIG) | C++ primarily | Legacy community SWIG bindings | C++ primarily | Python, Lua, Java, .NET, TypeScript `.d.ts` (ctypes/SWIG/P-Invoke/`wasm-bindgen`) — see [`ffi/c-abi-coverage.md`](../../ffi/c-abi-coverage.md) |
+| Backends | Vulkan (incl. MoltenVK on macOS, 14.6), D3D11, GL3+, GLES2/3 | Vulkan (2.3+), D3D11, GL3+, native Metal (UMA in 3.0) | OpenGL (≤4.6) / GLES 2.0–3.0 (Vulkan/Metal/WebGPU via 3rd-party `osgVerse` only) | Vulkan (incl. MoltenVK on Apple platforms) | Vulkan 1.2 (ray-query), native Metal (`objc2-metal`), opt-in WebGPU (`wgpu 31` + `naga 31`, native & browser `wasm32`) |
 | Asset pipeline | `.mesh` serializer + Blender exporter (legacy disabled by default in 14.6) | v2 `.mesh` + `MeshManager::createByImportingV1` | `osgDB` plugins (`.osgb`/`.osgt`/`.ive`, OBJ, FBX, DAE, OpenFlight) | Native `.vsgb`/`.vsgt` + `vsgXchange` (glTF 2.0, Assimp, `meshoptimizer`, HTTP) | OBJ/MTL, glTF (hierarchy, clips, playback, skinning), Q3D2/Q3D3 cache (with LODs), SQLite, STL/PLY/3MF export |
-| Shader authoring | RTSS (runtime shader synthesis) + material scripts | HLMS (High-Level Material System: PBS / Unlit) | Custom GLSL via `osg::Program`/`StateSet` + `osgUtil::ShaderGen` | Embedded `glslang` runtime compile + `#pragma(tic)` `vsg::ShaderSet` composition | Hand-written GLSL/MSL; [`build.rs`](../../build.rs) compiles `shaders/*.{vert,frag,comp}` → `$OUT_DIR/shaders/*.spv` at build time (zero tracked `.spv`) |
+| Shader authoring | RTSS (runtime shader synthesis) + material scripts | HLMS (High-Level Material System: PBS / Unlit) | Custom GLSL via `osg::Program`/`StateSet` + `osgUtil::ShaderGen` | Embedded `glslang` runtime compile + `#pragma(tic)` `vsg::ShaderSet` composition | Hand-written 25 GLSL (`build.rs` → `$OUT_DIR/shaders/*.spv`), 6 MSL, and 23/23 `naga`-validated non-RT WGSL (`shaders/wgsl/*.wgsl`) |
 
 The important architectural difference: **OGRE's RTSS, OGRE-Next's HLMS, and VSG's `#pragma(tic)`
 `ShaderSet` synthesize or compose shaders per material/feature state.** quick-3d's hand-written
@@ -50,14 +48,14 @@ Legend: ✅ supported · ◐ partial / backend-limited · ⬜ not supported · n
 | Feature | OGRE 14 (≤14.6) | OGRE-Next 2.3/3.0 | OSG 3.6.5 | VSG 1.1.x | quick-3d (post-S14) | Unity 6 (URP/HDRP) | Godot 4 | Bevy 0.16 |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Vulkan | ✅ (14.6 incl. MoltenVK) | ✅ (2.3+) | ⬜ (3rd-party `osgVerse`) | ✅ (incl. MoltenVK) | ✅ (1.2 + ray-query) | ✅ | ✅ | ◐ (wgpu) |
-| Direct3D 11/12 | ✅ (11) | ✅ (11) | ⬜ | ⬜ | ⬜ | ✅ | ✅ (12) | ◐ (wgpu) |
-| OpenGL / GLES | ✅ (GL3+/GLES2/3) | ✅ (GL3+) | ✅ (GL ≤4.6 / GLES 2–3) | ⬜ | ⬜ | ⬜ | ✅ | ◐ (wgpu GL) |
-| Native Metal | ◐ (MoltenVK) | ✅ (UMA in 3.0) | ⬜ | ◐ (MoltenVK) | ✅ (`objc2-metal`; parity sweep S17) | ✅ | ✅ | ◐ (wgpu) |
-| Web / WASM | ✅ (Emscripten, WebGL2) | ⬜ | ◐ (Emscripten WebGL2) | ⬜ (Vulkan-only) | ◐ (lib compiles; WebGL2 demo; WebGPU S18) | ✅ WebGPU | ✅ | ✅ (WebGL2/WebGPU) |
+| Direct3D 11/12 | ✅ (11) | ✅ (11) | ⬜ | ⬜ | ◐ (via opt-in `wgpu`) | ✅ | ✅ (12) | ◐ (wgpu) |
+| OpenGL / GLES | ✅ (GL3+/GLES2/3) | ✅ (GL3+) | ✅ (GL ≤4.6 / GLES 2–3) | ⬜ | ◐ (WebGL2 downlevel model; SSBO caveat) | ⬜ | ✅ | ◐ (wgpu GL) |
+| Native Metal | ◐ (MoltenVK) | ✅ (UMA in 3.0) | ⬜ | ◐ (MoltenVK) | ✅ (`objc2-metal`; parity sweep S17, macOS unverified on Windows) | ✅ | ✅ | ◐ (wgpu) |
+| Web / WASM | ✅ (Emscripten, WebGL2) | ⬜ | ◐ (Emscripten WebGL2) | ⬜ (Vulkan-only) | ✅ (opt-in `webgpu` + `wasm_scene` viewer; `wasm_triangle` smoke demo) | ✅ WebGPU | ✅ | ✅ (WebGL2/WebGPU) |
 | Android | ✅ (F-Droid sample) | ◐ | ✅ (GLES2/3) | ✅ | ✅ (NativeActivity) | ✅ | ✅ | ✅ |
 | HDR display output (scRGB / FP16 swapchain) | ✅ (14.6) | ◐ (FP16 RT) | ◐ (FP16 FBOs) | ◐ (Vulkan swapchain/FBO) | ◐ (FP16 offscreen + ACES; LDR swapchain) | ✅ HDRP | ◐ | ◐ |
 | Wayland | ✅ (14.3) | ◐ | ◐ (GLFW/Qt/SDL) | ✅ (native/XCB/`vsgQt`) | ✅ (winit) | ⬜ | ✅ | ✅ (winit) |
-| Device-loss recovery | ◐ | ✅ (2.3) | ⬜ | ⬜ | ⬜ | ◐ | ◐ | ⬜ |
+| Device-loss recovery | ◐ | ✅ (2.3) | ⬜ | ⬜ | ◐ (WebGPU hooks + `is_device_lost`) | ◐ | ◐ | ⬜ |
 
 ### 2.2 Lighting
 
@@ -183,28 +181,31 @@ These are differentiators worth protecting:
    SIMD frustum culling, incremental refits, and BVH ray-casting picking.
 4. **Procedural sky with domain-warped cumulus clouds** — out-of-the-box Rayleigh/Mie sky and
    clouds without authoring external dome textures.
-5. **Memory safety, panic-safe C ABI, and zero-drift codegen** — a 111-export C ABI generated by
-   `genbind` with `catch_unwind` guards (`B-104`, `B-113`, `B-115`), verified against Python,
-   .NET, Java, and Lua wrappers, avoids OGRE 14 / OSG C++ ABI breaks across minor versions and is
-   checked automatically by `cargo test --test ffi_abi_smoke`.
+5. **Memory safety, panic-safe C ABI, and zero-drift codegen** — a 118-export C ABI generated by
+   `genbind` with `catch_unwind` guards (`B-104`, `B-113`, `B-115`, `B-170`), verified against Python,
+   .NET, Java, and Lua wrappers (plus typed [`ffi/TypeScript/quick3d.d.ts`](../../ffi/TypeScript/quick3d.d.ts)),
+   avoids OGRE 14 / OSG C++ ABI breaks across minor versions and is checked automatically by
+   `cargo test --test ffi_abi_smoke`.
 6. **Clean build-time shader pipeline & validation discipline** — [`build.rs`](../../build.rs)
-   compiles all 14 GLSL sources (`shaders/*.{vert,frag,comp}`) into `$OUT_DIR/shaders/*.spv` with
-   zero tracked `.spv` files (`B-106`, `B-120`), 0 Vulkan validation runtime/teardown VUIDs
-   (`B-101`, `B-103`, `B-117`, `B-118`), and 0 `clippy` / `cargo doc --no-deps` warnings (`B-109`,
+   compiles all 25 GLSL sources (`shaders/*.{vert,frag,comp}`) into `$OUT_DIR/shaders/*.spv` with
+   zero tracked `.spv` files (`B-106`, `B-120`), 6 MSL libraries compile natively on macOS, and all
+   23/23 non-RT WGSL shaders (`shaders/wgsl/*.wgsl`) are validated with `naga` (`ValidationFlags::all()`,
+   `Capabilities::default()`), alongside 0 Vulkan validation runtime/teardown VUIDs
+   (`B-101`, `B-103`, `B-117`, `B-118`) and 0 `clippy` / `cargo doc --no-deps` warnings (`B-109`,
    `B-126`).
 7. **QEM mesh LODs baked into Q3D3** — automatic offline quadric edge collapse produces 2
    screen-size-selected LOD levels per mesh inside the binary cache (`B-094`).
 8. **Batteries-included rendering stack vs VSG** — while VSG excels at explicit low-level control,
    `PagedLOD` streaming, `#pragma(tic)` `ShaderSet` composition, and mesh shaders, quick-3d ships
-   Forward+, local-light cube-array shadows, prefiltered IBL, reflection probes, weighted blended
-   OIT, bloom, SSAO, ACES HDR tonemapping, and a planned WebGPU/WASM backend (S18) out of the box.
+   Forward3D, local-light cube-array shadows, prefiltered IBL, reflection probes, weighted blended
+   OIT, bloom, SSAO, ACES/AgX/Reinhard HDR tonemapping, and an opt-in WebGPU/WASM backend (S18,
+   `--features webgpu`, minus hardware ray tracing) out of the box.
 
 ### What to borrow from OSG & VSG
 
-- **From VSG**: `#pragma(tic)`-style composable shader snippets (reducing manual GLSL/WGSL
-  duplication as WebGPU lands in S18), `PercentageCloserSoftShadows` (PCSS) contact-hardening
-  penumbras, explicit `ShadowMapBias` (normal/slope offset controls), and native binary graph
-  serialization.
+- **From VSG**: `#pragma(tic)`-style composable shader snippets (reducing manual GLSL/MSL/WGSL
+  duplication), `PercentageCloserSoftShadows` (PCSS) contact-hardening penumbras, explicit
+  `ShadowMapBias` (normal/slope offset controls), and native binary graph serialization.
 - **From OSG / VSG**: asynchronous `PagedLOD` streaming and double-precision camera-relative origin
   support if quick-3d ever targets large geospatial / CAD worlds.
 
@@ -274,11 +275,22 @@ See [`sprint-s17.md`](../sprints/sprint-s17.md).
 | B-159 | P2 | S17 integration tests (GI SH, animation blending, morph targets, terrain LOD, particles) |
 | B-154 | P3 | Docs sync across `rendering-features.md`, `backends.md`, `heightfield.md`, and `README.md` |
 
+### Sprint S18 — WebGPU Backend (Shipped, `B-160`–`B-172`)
+
+See [`sprint-s18.md`](../sprints/sprint-s18.md) and [`docs/backends.md`](../backends.md#webgpu-backend-supported--opt-in---features-webgpu).
+
+| Area | Rows | Shipped outcome |
+|---|---|---|
+| Opt-in `wgpu 31` backend & modules | `B-160`, `B-162`–`B-166` | `src/backend/webgpu/` (9 modules), full S12–S17 parity minus hardware RT (`is_gi_rt_bounce_supported() == false`), device-loss hooks |
+| WGSL / `naga 31` shader pipeline | `B-161` | 23/23 non-RT shaders in `shaders/wgsl/*.wgsl`, validated with `ValidationFlags::all()` / `Capabilities::default()`, `@group(0..=3)` |
+| WebGL2 downlevel model & viewer | `B-167`, `B-169` | `BackendCapabilities`, `WebGpuBackendPreference`, `examples-wasm/src/scene.rs` (`wasm_scene`) + `viewer.html` (`wasm_triangle` preserved) |
+| CI, FFI/TypeScript & tests | `B-168`, `B-170`, `B-171` | `ci.yml` (`wgsl-validation`, `webgpu-check`), `wasm.yml` (`wasm_scene`, 25 MiB cap, `webgpu-browser-smoke`), 118 C ABI exports, `ffi/TypeScript/quick3d.d.ts`, `tests/webgpu_parity.rs` (6/6 default, 12/12 `webgpu`) |
+
 ### Explicitly not recommended
 
 - **D3D11/GL backends**: OGRE carries four render systems; the maintenance cost is high and
-  quick-3d's Vulkan + native Metal + planned WebGPU/WASM story (Sprint S18) already covers its
-  target platforms without maintaining separate native D3D11/OpenGL backends.
+  quick-3d's Vulkan + native Metal + opt-in WebGPU/WASM stack (Sprint S18, `wgpu 31`) already covers
+  its target platforms without maintaining separate native D3D11/OpenGL backends.
 - **Full game-engine features** (audio, physics, scripting VM): out of scope for a renderer
   library; let Studio or host applications own these.
 

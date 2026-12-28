@@ -1,6 +1,6 @@
-# C ABI Coverage Matrix & S15–S16 Runtime API Audit
+# C ABI Coverage Matrix & S15–S18 Runtime API Audit
 
-Last audited: 2026-12-28 (Sprint S16, Lane L2 / `B-146`)
+Last audited: 2026-12-28 (Sprint S18, Lane L2 / `B-170`)
 Header source of truth: [`quick3d.h`](../quick3d.h) (`genbind v0.2.2`, generated from `src/lib.rs` / `src/ffi/**` / `src/platform/camera.rs` / `src/renderer/shader.rs`)
 
 > **Scope & snapshot note:** This audit reflects the landed **post-S15** `src/**` snapshot (`B-129`–`B-138` complete). Sprint **S16** rows (`B-141`, `B-142`, `B-143`, `B-144`, `B-145`, `B-147`, `B-148`, `B-155`, `B-156`) are concurrently in progress or planned in `core`; **none** of their proposed C ABI exports exist in `quick3d.h` yet and all are explicitly marked `planned` / `in-progress (S16)`. Do not assume unlanded S16 symbols exist until their `core` PR lands and `quick3d.h` is regenerated.
@@ -20,18 +20,19 @@ This document covers:
 
 ## 1. Cross-Language Wrapper Parity (against current `quick3d.h`)
 
-[`quick3d.h`](../quick3d.h) currently declares **111** unique `extern` C functions and **149** `KeyCode` enum variants. Additionally, **19** feature-gated `gamepad_*` `extern "C"` exports exist in `src/` and remain undeclared in `quick3d.h`.
+[`quick3d.h`](../quick3d.h) currently declares **118** unique `extern` C functions (`111` pre-S18 + `7` S18 WebGPU/`BackendCapabilities` exports from `B-170`) and **149** `KeyCode` enum variants. Additionally, **19** feature-gated `gamepad_*` `extern "C"` exports exist in `src/` and remain undeclared in `quick3d.h`.
 
 | Binding | Location | Header Exports Covered | Drift / Exact Sync Gaps |
 | --- | --- | --- | --- |
-| **Header (`genbind`)** | [`quick3d.h`](../quick3d.h) | **111 / 111** | Source of truth (`149` `KeyCode` variants); 19 feature-gated `gamepad_*` exports in `src/` are undeclared. |
-| **SWIG interface** | [`quick3d.i`](../quick3d.i) | **111 / 111** (via `%include`) | Wraps `quick3d.h` in `extern "C"` with `<stdbool.h>` / `<stdint.h>` for C++ SWIG targets. |
-| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **111 / 111** | All 111 exports in `_FUNCTION_NAMES`, `_bind()`, and [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS`; `149` `_KEYCODE_NAMES`. **Gap:** `POST_PASS_*` constants omit `POST_PASS_FXAA = "fxaa"` (S15 `B-136`). |
-| **.NET P/Invoke (`NativeMethods`)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **111 / 111** | All 111 exports declared via `[LibraryImport]` (`EntryPoint` count = 111); [`KeyCode.cs`](DotNet/Quick3D/KeyCode.cs) has `149` variants; [`Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) asserts `externNames.Count == 111`. |
-| **.NET managed (`Wrappers.cs`)** | [`ffi/DotNet/Quick3D/Wrappers.cs`](DotNet/Quick3D/Wrappers.cs) | **78 / 111** | **Gap (33 missing):** All 33 S12/S13 exports listed below are declared in `NativeMethods.cs` but are **not** called/exposed by `Wrappers.cs`. |
-| **Java (`src/main/java/*.java`)** | [`ffi/Java/src/main/java/`](Java/src/main/java/) | **83 / 111** (`84 / 111` incl. tests) | `Renderer.java` directly references **48 / 111** (including all 33 S12/S13 exports). Other `main` files: `EventBuffer.java` (15), `Camera.java` (9), `Display.java` (5), `Shader.java` (5), `Example.java` (2), `Quick3DThread.java` (2). `thread_yield` is referenced only in [`Quick3DTests.java`](Java/src/test/java/Quick3DTests.java). **Gap (28 missing from `src/main/java/`):** see list below. |
-| **Lua / LuaJIT** | [`ffi/Lua/quick3d.lua`](Lua/quick3d.lua) | **35 / 111** (`46 / 111` incl. example/test) | LuaJIT mode calls `ffi.cdef()` on the full `quick3d.h`, so all 111 exports are callable directly via `wrapper.<fn>(...)`. High-level Lua table wraps only creation + `render`. |
-| **C examples / tests** | [`ffi/C/src/example.c`](C/src/example.c), [`ffi/C/src/test.c`](C/src/test.c) | **32 / 111** (referenced) | C callers include `quick3d.h` directly after `<stdbool.h>` and `<stdint.h>`, so all 111 exports are available. |
+| **Header (`genbind`)** | [`quick3d.h`](../quick3d.h) | **118 / 118** | Source of truth (`149` `KeyCode` variants); 19 feature-gated `gamepad_*` exports in `src/` are undeclared. |
+| **SWIG interface** | [`quick3d.i`](../quick3d.i) | **118 / 118** (via `%include`) | Wraps `quick3d.h` in `extern "C"` with `<stdbool.h>` / `<stdint.h>` for C++ SWIG targets. |
+| **Python (`ctypes` + SWIG)** | [`ffi/Python/quick3dwrapper.py`](Python/quick3dwrapper.py) | **118 / 118** | All 118 exports in `_FUNCTION_NAMES`, `_bind()`, and [`ffi/Python/test.py`](Python/test.py) `EXPECTED_EXPORTS`; `149` `_KEYCODE_NAMES`; includes `BACKEND_AUTO`/`VULKAN`/`METAL`/`WEBGPU` constants. **Gap:** `POST_PASS_*` constants omit `POST_PASS_FXAA = "fxaa"` (S15 `B-136`). |
+| **.NET P/Invoke (`NativeMethods`)** | [`ffi/DotNet/Quick3D/NativeMethods.cs`](DotNet/Quick3D/NativeMethods.cs) | **118 / 118** | All 118 exports declared via `[LibraryImport]` (`EntryPoint` count = 118); [`KeyCode.cs`](DotNet/Quick3D/KeyCode.cs) has `149` variants; [`Quick3D.Tests/Program.cs`](DotNet/Quick3D.Tests/Program.cs) asserts `externNames.Count == 118`. |
+| **.NET managed (`Wrappers.cs`)** | [`ffi/DotNet/Quick3D/Wrappers.cs`](DotNet/Quick3D/Wrappers.cs) | **85 / 118** | Includes all 7 S18 `B-170` backend/capability wrappers (`BackendKind`, `BackendCapabilities`, `Renderer.IsWebGpuAvailable`, `PreferredBackend`, `SetPreferredBackend`, `BackendKind`, `IsDownlevel`, `IsDeviceLost`, `GetCapabilities`). **Gap (33 missing):** All 33 S12/S13 exports listed below are declared in `NativeMethods.cs` but are **not** called/exposed by `Wrappers.cs`. |
+| **Java (`src/main/java/*.java`)** | [`ffi/Java/src/main/java/`](Java/src/main/java/) | **83 / 118** (`84 / 118` incl. tests) | `Renderer.java` directly references **48 / 118** (including all 33 S12/S13 exports). Other `main` files: `EventBuffer.java` (15), `Camera.java` (9), `Display.java` (5), `Shader.java` (5), `Example.java` (2), `Quick3DThread.java` (2). `thread_yield` is referenced only in [`Quick3DTests.java`](Java/src/test/java/Quick3DTests.java). **Gap (35 missing from `src/main/java/`):** 28 pre-S18 + 7 S18 `B-170` exports. |
+| **Lua / LuaJIT** | [`ffi/Lua/quick3d.lua`](Lua/quick3d.lua) | **35 / 118** (`46 / 118` incl. example/test) | LuaJIT mode calls `ffi.cdef()` on the full `quick3d.h`, so all 118 exports are callable directly via `wrapper.<fn>(...)`. High-level Lua table wraps only creation + `render`. |
+| **C examples / tests** | [`ffi/C/src/example.c`](C/src/example.c), [`ffi/C/src/test.c`](C/src/test.c) | **32 / 118** (referenced) | C callers include `quick3d.h` directly after `<stdbool.h>` and `<stdint.h>`, so all 118 exports are available. |
+| **TypeScript / WASM (`wasm-bindgen`)** | [`ffi/TypeScript/quick3d.d.ts`](TypeScript/quick3d.d.ts) | Browser target (N/A C ABI) | Typed `.d.ts` declarations for `WasmSceneViewer`, `WebGpuRendererContract`, `BackendCapabilities` / `BackendCapabilitiesJson`, `RenderStats` / `WasmFrameStatsJson`, `WebGpuBackendPreference`, `WebGpuConfig`, `TonemapMode`, `PostPassName`, and `wasm_triangle` exports. See [`ffi/TypeScript/README.md`](TypeScript/README.md). |
 
 ### Exact wrapper sync gaps
 
@@ -40,9 +41,10 @@ This document covers:
 - **.NET (`ffi/DotNet/Quick3D/Wrappers.cs`):**
   - Missing managed wrapper methods for all **33** S12/S13 `NativeMethods.*` exports:
     `renderer_set_local_lights_enabled`, `renderer_is_local_lights_enabled`, `renderer_add_point_light`, `renderer_add_spot_light`, `renderer_remove_light`, `renderer_set_light_transform`, `renderer_light_count`, `renderer_set_shadow_cascades`, `renderer_shadow_cascade_count`, `renderer_set_tonemapping_enabled`, `renderer_is_tonemapping_enabled`, `renderer_set_post_chain`, `renderer_set_post_pass_enabled`, `renderer_is_post_pass_enabled`, `renderer_post_pass_count`, `renderer_add_reflection_probe`, `renderer_remove_reflection_probe`, `renderer_bake_reflection_probes`, `renderer_reflection_probe_count`, `renderer_set_auto_instancing_enabled`, `renderer_is_auto_instancing_enabled`, `renderer_set_forward_plus_enabled`, `renderer_is_forward_plus_enabled`, `renderer_set_oit_enabled`, `renderer_is_oit_enabled`, `renderer_set_local_light_shadows_enabled`, `renderer_is_local_light_shadows_enabled`, `renderer_shader_permutation_cache_stats`, `renderer_set_mesh_skin_influences`, `renderer_clear_mesh_skin_influences`, `renderer_set_mesh_skin_index`, `renderer_set_skin_palette`, `renderer_clear_skin_palette`.
-  - *(Note: `Quick3D.Tests/Program.cs` was already updated to assert `externNames.Count == 111`.)*
+  - *(Note: `Quick3D.Tests/Program.cs` was updated to assert `externNames.Count == 118`.)*
 - **Java (`ffi/Java/src/main/java/`):**
-  - **28** exports not referenced in `src/main/java/`:
+  - **35** exports not referenced in `src/main/java/`:
+    - S18 `B-170` WebGPU/capability exports (7): `renderer_is_webgpu_available`, `renderer_set_preferred_backend`, `renderer_preferred_backend`, `renderer_backend_kind`, `renderer_is_downlevel`, `renderer_is_device_lost`, `renderer_get_capabilities`
     - Pre-S12 renderer/scene/material/mesh/overlay/pick/resize (17): `renderer_upload_texture`, `renderer_remove_texture`, `renderer_add_material`, `renderer_update_material`, `renderer_remove_material`, `renderer_material_id_by_name`, `renderer_set_mesh_material`, `renderer_mesh_id_by_name`, `renderer_set_mesh_transform`, `renderer_remove_mesh`, `renderer_set_mesh_instances`, `renderer_clear_mesh_instances`, `renderer_mesh_instance_count`, `renderer_clear_overlay`, `renderer_pick_ray`, `renderer_resize`, `renderer_render_with_extent`
     - Console (5): `create_console_reader`, `console_is_closed`, `read_console_buffer`, `free_console_buffer`, `wait_console_quit`
     - DB loader & conversion (5): `create_db_loader`, `free_db_loader`, `obj2sqlite`, `obj2bin`, `obj2compressed`
@@ -51,7 +53,25 @@ This document covers:
 
 ---
 
-## 2. Existing S12/S13 Runtime APIs Exposed in `quick3d.h`
+## 2. Existing S12/S13 & S18 Runtime APIs Exposed in `quick3d.h`
+
+### S18 (`B-170`): WebGPU Backend Selection, `BackendCapabilities`, and Device Status
+
+All 7 exports below live in [`src/ffi/renderer.rs`](../src/ffi/renderer.rs), are wrapped in `std::panic::catch_unwind`, are declared in [`quick3d.h`](../quick3d.h), and are bound in Python (`quick3dwrapper.py` + `test.py`) and .NET (`NativeMethods.cs` + `Wrappers.cs`). Backend integer codes: `0 = Auto`, `1 = Vulkan`, `2 = Metal`, `3 = WebGPU`.
+
+| C ABI Export (`quick3d.h`) | Rust Target | Notes |
+| --- | --- | --- |
+| `renderer_is_webgpu_available(void) -> bool` | `cfg!(feature = "webgpu")` | Returns `true` when compiled with `--features webgpu`. |
+| `renderer_set_preferred_backend(int backend) -> bool` | Thread-local `PREFERRED_BACKEND` | Used by `create_renderer_from_{obj,binary,compressed_binary,db_loader}`; rejects invalid/unavailable backends without changing state. |
+| `renderer_preferred_backend(void) -> int` | Thread-local `PREFERRED_BACKEND` | Returns current preference (`0`..`3`). |
+| `renderer_backend_kind(unsigned long long renderer) -> int` | `Renderer::backend_name` | Returns `1` (Vulkan), `2` (Metal), `3` (WebGPU), or `0` (unknown/invalid handle). |
+| `renderer_is_downlevel(unsigned long long renderer) -> bool` | `Renderer::capabilities().is_downlevel()` | Returns `false` for invalid handles. |
+| `renderer_is_device_lost(unsigned long long renderer) -> bool` | `Renderer::is_device_lost` | Returns `false` for invalid handles. |
+| `renderer_get_capabilities(renderer, out_compute, out_storage_buffers, out_float16, out_float32_filterable, out_multi_draw_indirect, out_draw_indirect_count, out_max_anisotropy, out_max_sample_count, out_max_storage_buffer_binding_size, out_max_storage_buffers_per_shader_stage, out_max_texture_dimension_2d, out_ray_tracing_supported, out_is_downlevel) -> bool` | `Renderer::capabilities()` | Flat nullable out-pointers (no C struct, LuaJIT-safe); returns `false` on invalid handle/panic without writing out-pointers. |
+
+*Browser TypeScript definitions:* [`ffi/TypeScript/quick3d.d.ts`](TypeScript/quick3d.d.ts) exposes matching types for `WasmSceneViewer`, `WebGpuRendererContract`, `BackendCapabilities` / `BackendCapabilitiesJson`, `RenderStats` / `WasmFrameStatsJson`, `WebGpuBackendPreference`, `WebGpuConfig`, `TonemapMode`, `PostPassName`, and `wasm_triangle` exports.
+
+### S12/S13 Runtime APIs
 
 All 33 exports below live in [`src/ffi/renderer.rs`](../src/ffi/renderer.rs), are declared in [`quick3d.h`](../quick3d.h), and are bound in Python (`quick3dwrapper.py`), .NET (`NativeMethods.cs` only), and Java (`Renderer.java`):
 
@@ -268,6 +288,6 @@ extern bool renderer_is_hiz_occlusion_enabled(unsigned long long renderer);
 - **Follow-on sync checklist whenever `src/ffi/**` exports change:**
   1. Regenerate `quick3d.h` via `cargo build` (`genbind`) and copy from `target/.../out/quick3d.h`.
   2. Update `ffi/Python/quick3dwrapper.py` (`_bind()`, `_FUNCTION_NAMES`, `POST_PASS_*`, wrappers) and `ffi/Python/test.py` (`EXPECTED_EXPORTS`).
-  3. Update `ffi/DotNet/Quick3D/NativeMethods.cs`, `Wrappers.cs`, and `Quick3D.Tests/Program.cs` (currently asserts `externNames.Count == 111`).
+  3. Update `ffi/DotNet/Quick3D/NativeMethods.cs`, `Wrappers.cs`, and `Quick3D.Tests/Program.cs` (currently asserts `externNames.Count == 118`).
   4. Update `ffi/Java/src/main/java/Renderer.java` (and `Camera.java`, etc. as applicable).
   5. Run `cargo test --test ffi_abi_smoke` (when no concurrent `core` edit is active).

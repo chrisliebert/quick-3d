@@ -393,7 +393,7 @@ pub(super) fn upload_cubemap_rgba(
     })
 }
 
-pub(super) fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Option<DecodedRgba>> {
+pub(crate) fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) -> Vec<Option<DecodedRgba>> {
     if images.is_empty() {
         return Vec::new();
     }
