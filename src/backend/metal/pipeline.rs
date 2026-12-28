@@ -1767,7 +1767,7 @@ impl MetalCommandPipeline {
 
                 // Forward+ per-object light list (B-086): one packed
                 // [count, idx0..] segment per draw in the shared ring buffer.
-                if let Some((ref light_ring, light_offsets)) = light_list_ring {
+                if let Some((ref light_ring, ref light_offsets)) = light_list_ring {
                     let base = light_offsets[i] as NSUInteger;
                     encoder.setFragmentBuffer_offset_atIndex(Some(light_ring), base, 6);
                 }

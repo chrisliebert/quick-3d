@@ -50,7 +50,12 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command glslc -ErrorAction SilentlyContinue) -and -not (Get-Command glslangValidator -ErrorAction SilentlyContinue)) {
-            choco install glslang --no-progress -y
+            $zip = Join-Path $env:RUNNER_TEMP 'glslang.zip'
+            $dest = Join-Path $env:RUNNER_TEMP 'glslang'
+            Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $bin = Join-Path $dest 'bin'
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
           }
 
       - name: Setup Rust toolchain (stable, Edition 2021)
@@ -261,7 +266,12 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command glslc -ErrorAction SilentlyContinue) -and -not (Get-Command glslangValidator -ErrorAction SilentlyContinue)) {
-            choco install glslang --no-progress -y
+            $zip = Join-Path $env:RUNNER_TEMP 'glslang.zip'
+            $dest = Join-Path $env:RUNNER_TEMP 'glslang'
+            Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $bin = Join-Path $dest 'bin'
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
           }
 
       - name: Install macOS shader compiler (shaderc)

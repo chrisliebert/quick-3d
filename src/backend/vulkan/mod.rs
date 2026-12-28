@@ -13,8 +13,6 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use crate::backend::{BackendKind, RendererBackend};
 use crate::camera::Camera;
 use crate::common::{generate_pbr_vertices, AlphaMode, BoundingSphere, Mesh, VertexPbr};
-#[cfg(feature = "sqlite")]
-use crate::dbloader::DBLoader;
 use crate::dbloader::{decode_image_blob, decode_image_bytes};
 use crate::display::{Display, DisplayRendererGuard};
 use crate::scene::Scene;

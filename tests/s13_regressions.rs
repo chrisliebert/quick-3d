@@ -726,7 +726,7 @@ fn ci_workflows_install_shader_compilers_and_gate_wasm32_build() {
         "ci.yml must install glslang-tools on Linux jobs"
     );
     assert!(
-        ci.contains("choco install glslang"),
+        ci.contains("glslang") && ci.contains("windows-x86_64-release.zip"),
         "ci.yml must install glslang on Windows"
     );
     assert!(

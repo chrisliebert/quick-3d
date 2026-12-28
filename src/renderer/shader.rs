@@ -1,8 +1,6 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
 use std::collections::{HashMap, VecDeque};
-#[cfg(feature = "sqlite")]
-use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::path::Path;

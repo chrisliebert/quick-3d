@@ -783,6 +783,7 @@ mod tests {
                 radius: 1.0,
                 center: [0.25, 0.25, 0.0],
                 matrix: RefCell::new(Mat4::IDENTITY),
+                lods: Vec::new(),
             }],
             images: vec![ImageBlob {
                 name: "albedo.png".to_string(),

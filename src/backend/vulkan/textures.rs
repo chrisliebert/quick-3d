@@ -56,7 +56,7 @@ pub(super) fn create_empty_cubemap(
     Ok((image, memory, view))
 }
 
-pub(super) fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
+pub(crate) fn try_load_skybox_dir(dir: &Path) -> Option<(u32, Vec<u8>)> {
     if !dir.is_dir() {
         return None;
     }

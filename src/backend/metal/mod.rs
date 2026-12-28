@@ -4,7 +4,7 @@ pub(crate) mod pipeline;
 pub(crate) mod shaders;
 
 #[cfg(target_os = "macos")]
-pub use self::pipeline::{MetalCommandPipeline, MetalCommandQueueOwner, MetalMeshSlot};
+pub use self::pipeline::MetalCommandPipeline;
 // Native Apple Metal surface integration (GH #23, B-034).
 //
 // This module provides the macOS-only window/surface plumbing for the Metal

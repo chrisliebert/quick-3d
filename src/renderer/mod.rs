@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 use std::io::{Error, ErrorKind};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 
 use glam::{Mat4, Vec3};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -9,8 +11,6 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use crate::backend::RendererBackend;
 use crate::camera::Camera;
 use crate::common::{calculate_bounding_sphere, AlphaMode, BoundingSphere, Mesh};
-#[cfg(feature = "sqlite")]
-use crate::dbloader::DBLoader;
 use crate::display::Display;
 use crate::heightfield::Heightfield;
 use crate::scene::Scene;
@@ -37,6 +37,7 @@ pub use ibl::*;
 pub use post::*;
 pub use types::*;
 
+#[cfg(not(target_os = "macos"))]
 use crate::backend::vulkan::VulkanState;
 
 /// 3D renderer owning the `Scene`, `SceneGraph`, BVH cull tree, and GPU backend
@@ -424,7 +425,9 @@ impl Renderer {
             });
         }
 
-        if let Some((size, pixels)) = try_load_skybox_dir(Path::new("textures/skybox")) {
+        if let Some((size, pixels)) =
+            crate::backend::vulkan::textures::try_load_skybox_dir(Path::new("textures/skybox"))
+        {
             surface.set_skybox_cubemap(size, &pixels)?;
         } else {
             surface.use_procedural_skybox();
