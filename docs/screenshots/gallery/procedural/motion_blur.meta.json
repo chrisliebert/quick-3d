@@ -1,0 +1,11 @@
+{
+  "pixel_sha256": "a65870538b619921a388143c5f47565cffe661537aa1ffa18c73eba2a2c758d6",
+  "width": 480,
+  "height": 270,
+  "backend": "vulkan",
+  "adapter_name": "NVIDIA GeForce RTX 3090 Ti",
+  "msaa_samples": 1,
+  "readback_format": "rgba8_srgb",
+  "scene_source": "test.bin.gz",
+  "git_sha": "296490f"
+}
