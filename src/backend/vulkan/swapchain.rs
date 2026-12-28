@@ -57,6 +57,68 @@ pub(super) fn pick_physical_device(
         .ok_or_else(|| RendererError::VulkanError("no suitable Vulkan GPU/queue found".to_string()))
 }
 
+pub(super) fn pick_physical_device_headless(
+    instance: &ash::Instance,
+    preference: crate::capture::HeadlessAdapter,
+) -> Result<(vk::PhysicalDevice, u32, String), RendererError> {
+    let devices = unsafe { instance.enumerate_physical_devices()? };
+    if devices.is_empty() {
+        return Err(RendererError::VulkanError(
+            "no Vulkan physical devices found".to_string(),
+        ));
+    }
+
+    let mut candidates: Vec<(i32, vk::PhysicalDevice, u32, String)> = Vec::new();
+    for dev in devices {
+        let props = unsafe { instance.get_physical_device_properties(dev) };
+        let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .to_string();
+        let qfams = unsafe { instance.get_physical_device_queue_family_properties(dev) };
+        let q_idx = qfams.iter().enumerate().position(|(_, q)| {
+            q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && q.queue_flags.contains(vk::QueueFlags::TRANSFER)
+        });
+        let q_idx = q_idx.or_else(|| {
+            qfams
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+        });
+        if let Some(idx) = q_idx {
+            let is_software = props.device_type == vk::PhysicalDeviceType::CPU
+                || name.to_ascii_lowercase().contains("llvmpipe")
+                || name.to_ascii_lowercase().contains("lavapipe")
+                || name.to_ascii_lowercase().contains("swiftshader");
+            let mut score = match (preference, props.device_type, is_software) {
+                (crate::capture::HeadlessAdapter::Software, _, true) => 2000,
+                (crate::capture::HeadlessAdapter::Software, vk::PhysicalDeviceType::VIRTUAL_GPU, _) => 1200,
+                (crate::capture::HeadlessAdapter::Software, vk::PhysicalDeviceType::INTEGRATED_GPU, _) => 400,
+                (crate::capture::HeadlessAdapter::Software, vk::PhysicalDeviceType::DISCRETE_GPU, _) => 300,
+                (_, vk::PhysicalDeviceType::DISCRETE_GPU, false) => 1000,
+                (_, vk::PhysicalDeviceType::INTEGRATED_GPU, false) => 500,
+                (_, vk::PhysicalDeviceType::VIRTUAL_GPU, _) => 200,
+                _ => 50,
+            };
+            if !matches!(preference, crate::capture::HeadlessAdapter::Software)
+                && name.contains("Direct3D12")
+            {
+                score -= 250;
+            }
+            candidates.push((score, dev, idx as u32, name));
+        }
+    }
+
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, dev, q, name)| (dev, q, name))
+        .ok_or_else(|| {
+            RendererError::VulkanError("no suitable headless Vulkan GPU/queue found".to_string())
+        })
+}
+
 pub(crate) fn find_memory_type(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -199,6 +261,21 @@ pub(super) fn choose_msaa_samples(props: &vk::PhysicalDeviceProperties) -> vk::S
     if counts.contains(vk::SampleCountFlags::TYPE_4) {
         vk::SampleCountFlags::TYPE_4
     } else if counts.contains(vk::SampleCountFlags::TYPE_2) {
+        vk::SampleCountFlags::TYPE_2
+    } else {
+        vk::SampleCountFlags::TYPE_1
+    }
+}
+
+pub(super) fn choose_msaa_samples_clamped(
+    props: &vk::PhysicalDeviceProperties,
+    requested: u32,
+) -> vk::SampleCountFlags {
+    let counts =
+        props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
+    if requested >= 4 && counts.contains(vk::SampleCountFlags::TYPE_4) {
+        vk::SampleCountFlags::TYPE_4
+    } else if requested >= 2 && counts.contains(vk::SampleCountFlags::TYPE_2) {
         vk::SampleCountFlags::TYPE_2
     } else {
         vk::SampleCountFlags::TYPE_1

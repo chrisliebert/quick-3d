@@ -123,6 +123,39 @@ cargo test
 
 *(If building with optional features: `cargo check --features sqlite`, `cargo check --features webgpu`, or `cargo test --test webgpu_parity --features webgpu`.)*
 
+### Headless & Agentic Visual Testing Pipeline
+
+`quick-3d` includes a surface-less, `winit`-free rendering and visual regression pipeline ([`src/renderer/capture.rs`](src/renderer/capture.rs), [`examples/headless_capture.rs`](examples/headless_capture.rs), [`tests/headless_capture_e2e.rs`](tests/headless_capture_e2e.rs)) built for parallel E2E testing, deterministic before/after regression checks, cross-backend parity verification, and autonomous agent workflows:
+
+1. **Offscreen Headless Backends (`Renderer::new_headless`, `Renderer::new_webgpu_headless_with_config`)**
+   - **Vulkan:** Surface-less `HeadlessTarget` (`R8G8B8A8_SRGB` / `B8G8R8A8_SRGB` blit target + persistent host-visible readback staging buffer), hardware or software adapter selection (`HeadlessAdapter::{Auto, Hardware, Software}`), optional `VK_EXT_debug_utils` validation error capture, and `fixed_dt` determinism.
+   - **WebGPU (`--features webgpu`):** Reuses cached offscreen `Rgba8UnormSrgb` color + readback staging buffers with `HeadlessAdapter::Software` mapping to `force_fallback_adapter`.
+   - **Apple Metal (macOS):** Headless unit/visual parity runs via [`tests/metal_visual_parity.rs`](tests/metal_visual_parity.rs) (`Renderer::capture_frame` integration tracked as Phase 5 of [#48](https://github.com/chrisliebert/quick-3d/issues/48)).
+2. **Deterministic Settling & Canonical Hashing (`SettlePolicy`, `CaptureOptions`)**
+   - Waits on GPU fences and multi-frame readiness (`RenderReadiness`: shadow maps, SSR history, motion-blur `prev_view_proj`, and Hi-Z pyramid) rather than fixed wall-clock sleeps, skipping CPU readback during warm-up frames.
+   - Enforces determinism via `fixed_dt` and `reset_temporal_state()`, and hashes decoded raw RGBA8 pixels with pure-Rust SHA-256 (`pixel_sha256` + sidecar `*.meta.json`) independent of PNG compression metadata.
+3. **Two-Tier Before/After Image Comparator (`compare_images`)**
+   - **`exact` tier:** Requires identical `pixel_sha256` (for same-GPU A/B regression checks and pinned software rasterizers).
+   - **`tolerant` tier:** Evaluates `SSIM`, `RMSE`, `MAE`, `PSNR`, `max_channel_diff`, and `bad_pixel_ratio` (with optional mask PNGs) for cross-driver or cross-backend comparisons, emitting `diff_heatmap.png`, `side_by_side.png`, and `compare_report.json` on diff.
+4. **OS-Aware Cross-Backend Parity & Agent Skills**
+   - **Windows / Linux:** Agents verify **WebGPU against Vulkan** via `headless_capture parity` and `tests/headless_capture_e2e.rs`.
+   - **macOS:** Agents verify **WebGPU against Apple Metal** via `tests/metal_visual_parity.rs` and WebGPU headless captures.
+   - **Windowed GUI fallback ([`.agents/skills/interactive-testing/SKILL.md`](.agents/skills/interactive-testing/SKILL.md)):** Reserved exclusively for testing `winit` lifecycle, swapchain resize, focus, or OS input routing (or driving `headless_capture script` over stdin without opening a window).
+
+```bash
+# Run parallel headless E2E tests (Vulkan + WebGPU determinism, multi-shot, and Vulkan-vs-WebGPU parity)
+cargo test --test headless_capture_e2e --features webgpu
+
+# Capture a deterministic PNG + metadata sidecar on Vulkan or WebGPU
+cargo run --example headless_capture --features webgpu -- shot --scene test.bin.gz --out target/e2e_captures/shot.png --meta target/e2e_captures/shot.meta.json --backend vulkan
+
+# Compare before/after images (use --tier exact for same-GPU, --tier tolerant for cross-backend)
+cargo run --example headless_capture --features webgpu -- compare before.png after.png --tier exact --diff-dir target/e2e_diffs/case
+
+# Run single-command Vulkan vs WebGPU cross-backend parity with diff heatmap & JSON report
+cargo run --example headless_capture --features webgpu -- parity --scene test.bin.gz --webgpu-adapter software --diff-dir target/e2e_diffs/parity
+```
+
 ### Android (`NativeActivity` + Vulkan)
 
 See [docs/android.md](docs/android.md) and the reference project under [docs/examples/android/](docs/examples/android/) for `cargo-ndk` setup, `winit 0.30` `AndroidApp` lifecycle integration, Vulkan validation layers, APK asset packaging (`test.bin.gz` / `.spv`), and `surface_alpha` notes.

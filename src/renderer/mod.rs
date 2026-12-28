@@ -22,6 +22,7 @@ pub mod post;
 pub mod types;
 
 pub use crate::backend::BackendCapabilities;
+pub use crate::capture::*;
 pub use crate::backend::vulkan::{
     fit_directional_shadow_matrix, plan_auto_batches, projected_screen_diameter,
     select_lod_range, AutoBatch, AUTO_BATCH_MIN_COUNT, LOD0_MAX_SCREEN_PX, LOD1_MAX_SCREEN_PX,
@@ -297,15 +298,86 @@ impl Renderer {
         height: u32,
         scene: Scene,
     ) -> Result<Self, RendererError> {
+        Self::new_webgpu_headless_with_config(width, height, scene, HeadlessConfig::default()).await
+    }
+
+    /// Create a headless offscreen WebGPU renderer configured with [`HeadlessConfig`].
+    #[cfg(feature = "webgpu")]
+    pub async fn new_webgpu_headless_with_config(
+        width: u32,
+        height: u32,
+        scene: Scene,
+        config: HeadlessConfig,
+    ) -> Result<Self, RendererError> {
         let scene_graph = SceneGraph::from_scene(&scene);
         let cull_bvh = CullBvh::build(&scene_graph, 16);
-        let backend = crate::backend::webgpu::WebGpuBackend::new_headless(
-            width,
-            height,
-            crate::backend::webgpu::WebGpuConfig::default(),
-        )
-        .await?;
+        let wgpu_cfg = crate::backend::webgpu::WebGpuConfig {
+            msaa_samples: config.msaa_samples,
+            force_fallback_adapter: matches!(config.adapter, HeadlessAdapter::Software),
+            ..crate::backend::webgpu::WebGpuConfig::default()
+        };
+        let mut backend =
+            crate::backend::webgpu::WebGpuBackend::new_headless(width, height, wgpu_cfg).await?;
+        backend.set_fixed_dt(config.fixed_dt);
         Self::build_with_webgpu_backend(backend, scene, scene_graph, cull_bvh)
+    }
+
+    /// Create a headless offscreen renderer (no window required) using the default
+    /// platform backend (Vulkan on Windows/Linux).
+    pub fn new_headless(width: u32, height: u32, scene: Scene) -> Result<Self, RendererError> {
+        Self::new_headless_with_config(width, height, scene, HeadlessConfig::default())
+    }
+
+    /// Create a headless offscreen renderer configured with [`HeadlessConfig`].
+    pub fn new_headless_with_config(
+        width: u32,
+        height: u32,
+        scene: Scene,
+        config: HeadlessConfig,
+    ) -> Result<Self, RendererError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let shader = Shader::default_vulkan()?;
+            let scene_graph = SceneGraph::from_scene(&scene);
+            let cull_bvh = CullBvh::build(&scene_graph, 16);
+            let (mut vulkan, init) =
+                VulkanState::new_headless(width, height, &scene, &shader, &config)?;
+            let mesh_infos = init.mesh_infos;
+            let mesh_slots = SlotTable::new(mesh_infos.len());
+            let texture_slots = SlotTable::new(vulkan.textures.len());
+            let texture_names = init.texture_names;
+            let material_slots = MaterialTable::from_initial(build_initial_material_records(
+                &scene.materials,
+                &init.texture_by_key,
+                &texture_slots,
+            ));
+            vulkan.cached_scene_bounds = scene_graph.compute_scene_bounds();
+            let msaa_raw = vulkan.msaa_samples.as_raw();
+            let initial_stats = RenderStats {
+                total_objects: mesh_slots.alive_count(),
+                msaa_samples: msaa_raw,
+                ..Default::default()
+            };
+            Ok(Self {
+                scene,
+                scene_graph: RefCell::new(scene_graph),
+                cull_bvh: RefCell::new(cull_bvh),
+                mesh_infos,
+                mesh_slots,
+                texture_slots,
+                texture_names,
+                material_slots,
+                backend: RefCell::new(Box::new(vulkan)),
+                last_stats: RefCell::new(initial_stats),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (width, height, scene, config);
+            Err(RendererError::VulkanError(
+                "headless Metal renderer is tracked in Phase 5 follow-on (GH #48)".to_string(),
+            ))
+        }
     }
 
     /// Shared macOS Metal backend initialization for `Renderer::new` and
@@ -2089,6 +2161,190 @@ impl Renderer {
     ) -> Result<(), RendererError> {
         let (width, height) = display.inner_size();
         self.render_with_extent(shader, camera, width, height)
+    }
+
+    /// Active adapter/device name reported by the GPU driver.
+    pub fn adapter_name(&self) -> String {
+        self.backend.borrow().adapter_name()
+    }
+
+    /// Snapshot of multi-frame rendering readiness (shadows, SSR, motion blur, Hi-Z).
+    pub fn readiness_state(&self) -> RenderReadiness {
+        self.backend.borrow().readiness_state()
+    }
+
+    /// Override frame delta time in seconds for deterministic captures (`None` uses wall clock).
+    pub fn set_fixed_dt(&self, dt: Option<f32>) {
+        self.backend.borrow_mut().set_fixed_dt(dt);
+    }
+
+    /// Reset temporal/history state so repeated canonical captures start identically.
+    pub fn reset_temporal_state(&self) {
+        self.backend.borrow_mut().reset_temporal_state();
+    }
+
+    /// Render according to `options.settle` and read back the settled frame as RGBA8.
+    pub fn capture_frame(
+        &self,
+        shader: &Shader,
+        camera: &Camera,
+        options: &CaptureOptions,
+    ) -> Result<(CapturedImage, RenderStats, u32), RendererError> {
+        let (width, height) = self.backend.borrow().extent();
+        let width = width.max(1);
+        let height = height.max(1);
+
+        let settle = &options.settle;
+        let shadows_on = self.is_shadows_enabled();
+        let reflections_on = self.is_reflections_enabled();
+        let motion_blur_on = self.motion_blur_config().enabled;
+        let hiz_on = self.is_hiz_culling_enabled();
+
+        if settle.reset_temporal_state {
+            self.backend.borrow_mut().reset_temporal_state();
+        }
+        if settle.fixed_dt.is_some() {
+            self.backend.borrow_mut().set_fixed_dt(settle.fixed_dt);
+        }
+
+        let warmup = settle.warmup_frames.max(1);
+        let mut max_frames = warmup.max(settle.max_history_frames);
+        if let Some(ref cc) = settle.wait_for_content {
+            max_frames = max_frames.max(cc.max_frames);
+        }
+
+        let mut prev_img: Option<CapturedImage> = None;
+        let mut frames_rendered: u32 = 0;
+
+        loop {
+            frames_rendered += 1;
+            let history_ready = !settle.wait_for_history
+                || self
+                    .backend
+                    .borrow()
+                    .readiness_state()
+                    .is_ready(shadows_on, reflections_on, motion_blur_on, hiz_on);
+
+            let want_readback = !settle.readback_only_on_last
+                || settle.wait_for_content.is_some()
+                || (frames_rendered >= warmup && history_ready)
+                || frames_rendered >= max_frames;
+
+            if !want_readback {
+                let mut backend = self.backend.borrow_mut();
+                let mut graph = self.scene_graph.borrow_mut();
+                let mut bvh = self.cull_bvh.borrow_mut();
+                let stats = backend.render_frame(
+                    width,
+                    height,
+                    shader,
+                    camera,
+                    &self.scene,
+                    &mut graph,
+                    &mut bvh,
+                    &self.mesh_infos,
+                )?;
+                *self.last_stats.borrow_mut() = stats;
+                continue;
+            }
+
+            let (img, stats) = {
+                let mut backend = self.backend.borrow_mut();
+                let mut graph = self.scene_graph.borrow_mut();
+                let mut bvh = self.cull_bvh.borrow_mut();
+                backend.render_and_readback(
+                    width,
+                    height,
+                    shader,
+                    camera,
+                    &self.scene,
+                    &mut graph,
+                    &mut bvh,
+                    &self.mesh_infos,
+                    options.readback_format,
+                )?
+            };
+            *self.last_stats.borrow_mut() = stats.clone();
+
+            let history_ready_after = !settle.wait_for_history
+                || self
+                    .backend
+                    .borrow()
+                    .readiness_state()
+                    .is_ready(shadows_on, reflections_on, motion_blur_on, hiz_on);
+
+            if frames_rendered >= warmup && history_ready_after {
+                let content_ok = match settle.wait_for_content {
+                    None => true,
+                    Some(ref cc) => {
+                        let non_clear = img.non_clear_ratio(cc.clear_color, cc.clear_tolerance);
+                        let ratio_ok = non_clear >= cc.min_non_clear_ratio;
+                        let delta_ok = match (cc.max_interframe_mean_diff, prev_img.as_ref()) {
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                            (Some(max_d), Some(prev)) => prev.mean_abs_diff(&img) <= max_d,
+                        };
+                        ratio_ok && delta_ok
+                    }
+                };
+                if content_ok {
+                    return Ok((img, stats, frames_rendered));
+                }
+            }
+
+            if frames_rendered >= max_frames {
+                if let Some(ref cc) = settle.wait_for_content {
+                    let non_clear = img.non_clear_ratio(cc.clear_color, cc.clear_tolerance);
+                    if non_clear < cc.min_non_clear_ratio {
+                        return Err(RendererError::VulkanError(format!(
+                            "capture settle timed out after {frames_rendered} frames: non_clear_ratio={non_clear:.4} < {:.4}",
+                            cc.min_non_clear_ratio
+                        )));
+                    }
+                }
+                return Ok((img, stats, frames_rendered));
+            }
+            prev_img = Some(img);
+        }
+    }
+
+    /// Capture a settled frame and save it as a PNG file.
+    pub fn capture_png(
+        &self,
+        shader: &Shader,
+        camera: &Camera,
+        path: impl AsRef<std::path::Path>,
+        options: &CaptureOptions,
+    ) -> Result<(String, RenderStats, u32), RendererError> {
+        let (img, stats, frames) = self.capture_frame(shader, camera, options)?;
+        let sha = img.pixel_sha256();
+        img.save_png(path)?;
+        Ok((sha, stats, frames))
+    }
+
+    /// Capture multiple named shots sharing this renderer instance.
+    pub fn capture_shots(
+        &self,
+        shader: &Shader,
+        shots: &[ShotSpec],
+    ) -> Result<Vec<ShotResult>, RendererError> {
+        let mut results = Vec::with_capacity(shots.len());
+        for shot in shots {
+            let (img, stats, frames_rendered) =
+                self.capture_frame(shader, &shot.camera, &shot.options)?;
+            let pixel_sha256 = img.pixel_sha256();
+            img.save_png(&shot.output_path)?;
+            results.push(ShotResult {
+                name: shot.name.clone(),
+                output_path: shot.output_path.clone(),
+                width: img.width,
+                height: img.height,
+                pixel_sha256,
+                frames_rendered,
+                stats,
+            });
+        }
+        Ok(results)
     }
 
     /// Render the scene using an explicit physical pixel extent `(width, height)`,

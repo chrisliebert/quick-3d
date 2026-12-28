@@ -28,7 +28,8 @@ DO NOT TOUCH:
 
 VERIFY BEFORE CLOSING:
 - <lane-specific verification commands, e.g. `cargo check`, `cargo test`, `python scripts\backlog.py check`>
-- Do NOT run interactive-testing unless explicitly granted exclusive GUI window access.
+- For rendering/shader/backend changes, prefer headless E2E (`cargo test --test headless_capture_e2e --features webgpu` + before/after `headless_capture compare`) and verify cross-backend parity: **WebGPU vs Vulkan** on Windows/Linux, or **WebGPU vs Metal** on macOS. Use unique output dirs under `target/`.
+- Do NOT run windowed `interactive-testing` unless explicitly granted exclusive GUI window access.
 
 FINAL REPORT:
 Include lane ID, agent name, closed/released row IDs, modified files, exact verification commands with pass/fail counts, any newly discovered follow-on work (filed via `backlog.py add` if needed), and confirmation that your reservation is released.

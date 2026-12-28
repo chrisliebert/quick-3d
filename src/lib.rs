@@ -28,6 +28,8 @@ pub use platform::camera;
 pub use platform::{display, input};
 #[cfg(feature = "gamepad")]
 pub use platform::gamepad;
+#[path = "renderer/capture.rs"]
+pub mod capture;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "renderer/forward_plus.rs"]
 pub mod forward_plus;
