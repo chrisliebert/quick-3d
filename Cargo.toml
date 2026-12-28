@@ -158,7 +158,7 @@ tobj = "4.0"
 rusqlite = { version = "0.43", optional = true }
 
 # Optional pure-Rust 3D model / scene formats
-gltf = { version = "1.4", optional = true, features = ["KHR_materials_unlit", "KHR_materials_emissive_strength"] }
+gltf = { version = "1.4", optional = true, features = ["KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "extensions"] }
 fbxcel = { version = "0.9", optional = true }
 dae-parser = { version = "0.11", optional = true }
 openusd = { version = "0.6", optional = true }

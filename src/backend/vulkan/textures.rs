@@ -472,13 +472,14 @@ pub(crate) const LOCAL_SHADOW_BINDING: u32 = 7;
 pub(crate) const HEIGHT_TEXTURE_BINDING: u32 = 8;
 pub(crate) const EMISSIVE_TEXTURE_BINDING: u32 = 9;
 pub(crate) const AO_TEXTURE_BINDING: u32 = 10;
+pub(crate) const CLEARCOAT_NORMAL_TEXTURE_BINDING: u32 = 11;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_pbr_descriptor_sets(
     device: &ash::Device,
     descriptor_sets: &[vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
     shared_sampler: vk::Sampler,
-    shadow_view: vk::ImageView,
+    shadow_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     shadow_sampler: vk::Sampler,
     albedo_view: vk::ImageView,
     normal_view: vk::ImageView,
@@ -487,19 +488,16 @@ pub(super) fn write_pbr_descriptor_sets(
     height_view: vk::ImageView,
     emissive_view: vk::ImageView,
     ao_view: vk::ImageView,
+    clearcoat_normal_view: vk::ImageView,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     material_ubo: vk::Buffer,
-    local_shadow_view: vk::ImageView,
+    local_shadow_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     local_shadow_sampler: vk::Sampler,
 ) {
     let albedo_info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(albedo_view)
         .sampler(shared_sampler)];
-    let shadow_info = [vk::DescriptorImageInfo::default()
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(shadow_view)
-        .sampler(shadow_sampler)];
     let normal_info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(normal_view)
@@ -524,16 +522,24 @@ pub(super) fn write_pbr_descriptor_sets(
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(ao_view)
         .sampler(shared_sampler)];
+    let clearcoat_normal_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(clearcoat_normal_view)
+        .sampler(shared_sampler)];
     let mat_ubo_info = [vk::DescriptorBufferInfo::default()
         .buffer(material_ubo)
         .offset(0)
         .range(std::mem::size_of::<MaterialUniforms>() as vk::DeviceSize)];
-    let local_shadow_info = [vk::DescriptorImageInfo::default()
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(local_shadow_view)
-        .sampler(local_shadow_sampler)];
 
     for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let shadow_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(shadow_views[i])
+            .sampler(shadow_sampler)];
+        let local_shadow_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(local_shadow_views[i])
+            .sampler(local_shadow_sampler)];
         let ubo_info = [vk::DescriptorBufferInfo::default()
             .buffer(frame_ubo_buffers[i])
             .offset(0)
@@ -594,6 +600,11 @@ pub(super) fn write_pbr_descriptor_sets(
                 .dst_binding(AO_TEXTURE_BINDING)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&ao_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(CLEARCOAT_NORMAL_TEXTURE_BINDING)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&clearcoat_normal_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
     }
@@ -688,12 +699,12 @@ pub(super) fn upload_rgba_textures_batch(
     descriptor_pool: vk::DescriptorPool,
     descriptor_set_layout: vk::DescriptorSetLayout,
     shared_sampler: vk::Sampler,
-    shadow_view: vk::ImageView,
+    shadow_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     shadow_sampler: vk::Sampler,
     default_normal_view: vk::ImageView,
     default_material_ubo: vk::Buffer,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
-    local_shadow_view: vk::ImageView,
+    local_shadow_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     local_shadow_sampler: vk::Sampler,
     inputs: &[DecodedRgba],
     color_spaces: &[TextureColorSpace],
@@ -847,7 +858,7 @@ pub(super) fn upload_rgba_textures_batch(
             device,
             &descriptor_sets,
             shared_sampler,
-            shadow_view,
+            shadow_views,
             shadow_sampler,
             view,
             default_normal_view,
@@ -856,9 +867,10 @@ pub(super) fn upload_rgba_textures_batch(
             view,
             view,
             view,
+            default_normal_view,
             frame_ubo_buffers,
             default_material_ubo,
-            local_shadow_view,
+            local_shadow_views,
             local_shadow_sampler,
         );
 

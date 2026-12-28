@@ -744,6 +744,13 @@ unsafe fn build_material_desc_from_ffi(
         emissive_texture: None,
         ao_texture: None,
         unlit: false,
+        clearcoat_factor: 0.0,
+        clearcoat_roughness: 0.0,
+        clearcoat_normal_texture: None,
+        sheen_color: [0.0, 0.0, 0.0],
+        sheen_roughness: 0.0,
+        transmission_factor: 0.0,
+        ior: crate::common::DEFAULT_IOR,
     }
 }
 

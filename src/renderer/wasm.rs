@@ -442,6 +442,7 @@ pub struct ResolvedMaterial {
     pub height_slot: Option<usize>,
     pub emissive_slot: Option<usize>,
     pub ao_slot: Option<usize>,
+    pub clearcoat_normal_slot: Option<usize>,
     pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
@@ -452,6 +453,12 @@ pub struct ResolvedMaterial {
     pub uv_offset: [f32; 2],
     pub emissive_factor: [f32; 3],
     pub unlit: bool,
+    pub clearcoat_factor: f32,
+    pub clearcoat_roughness: f32,
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
+    pub transmission_factor: f32,
+    pub ior: f32,
 }
 
 /// HDR-to-LDR tonemapping curve selector (WASM parity mirror of `renderer::post::TonemapMode`).

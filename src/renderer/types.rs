@@ -170,16 +170,16 @@ pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
 pub const LOCAL_SHADOW_MAP_SIZE: u32 = 1024;
 /// Maximum number of directional shadow cascades (B-085).
 pub const MAX_SHADOW_CASCADES: usize = 3;
+/// Maximum number of local lights that cast cube/spot shadows in `FrameUniforms`.
+/// Separate from [`MAX_LIGHTS`] so the UBO stays well under Vulkan's 16 KiB minimum.
+pub const MAX_LOCAL_SHADOW_LIGHTS: usize = 16;
 /// Maximum number of cube-array layers in the local shadow atlas
-/// (`MAX_LIGHTS * 6`; only the rounded capacity is actually allocated).
-pub const MAX_LOCAL_SHADOW_LAYERS: usize = MAX_LIGHTS * 6;
+/// (`MAX_LOCAL_SHADOW_LIGHTS * 6`; only the rounded capacity is actually allocated).
+pub const MAX_LOCAL_SHADOW_LAYERS: usize = MAX_LOCAL_SHADOW_LIGHTS * 6;
 pub(crate) const MIN_DESCRIPTOR_TEXTURES: u32 = 1024;
-/// Ring depth for per-frame history (`reflection_history_color/depth`) and
-/// deferred GPU resource retirement. Command submissions are deliberately
-/// serialized at the frame boundary (waiting on `in_flight_fences` before
-/// recording) because the large GPU-only render targets (HDR color, 4x MSAA,
-/// D32 depth, cascade shadow map, local shadow cube atlas, bloom, SSAO, OIT,
-/// and scratch images) are shared across slots rather than doubled in VRAM.
+/// Number of frames allowed in flight simultaneously with true CPU/GPU overlap
+/// (B-145). All per-frame render, depth, MSAA, shadow, local-shadow, post,
+/// reflection history, GPU cull, and Hi-Z resources are double-buffered.
 pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 #[inline]
@@ -208,7 +208,6 @@ pub(crate) struct FrameUniforms {
     /// x = local lights enabled, y = active light count, z = ACES tonemap enabled,
     /// w = prefiltered skybox IBL mip count (0 when there is no cubemap, B-090)
     pub(crate) light_params: [f32; 4],
-    pub(crate) lights: [LightUniforms; MAX_LIGHTS],
     /// Light-space matrix per cascade (cascade 0 equals `light_space_matrix`).
     pub(crate) cascade_light_space: [[[f32; 4]; 4]; MAX_SHADOW_CASCADES],
     /// xyz = cascade split end distances from the camera, w = cascade count
@@ -216,7 +215,7 @@ pub(crate) struct FrameUniforms {
     /// xyz = probe position, w = probe radius (0 when no baked probe)
     pub(crate) probe_position: [f32; 4],
     /// Per-light local shadow data (position, cube layers, spot/cube matrices).
-    pub(crate) local_shadows: [LocalShadowUniforms; MAX_LIGHTS],
+    pub(crate) local_shadows: [LocalShadowUniforms; MAX_LOCAL_SHADOW_LIGHTS],
     /// x = active directional light count, y = primary shadow-casting packed index, zw = reserved
     pub(crate) dir_light_params: [f32; 4],
     /// Active directional lights (slot 0 seeded with default sun).
@@ -225,6 +224,12 @@ pub(crate) struct FrameUniforms {
     pub(crate) probe_box_min: [f32; 4],
     /// xyz = active reflection probe proxy AABB max, w = reserved (B-137)
     pub(crate) probe_box_max: [f32; 4],
+    /// Forward3D logarithmic Z slice params (B-147):
+    /// x = near, y = far, z = Z_SLICES (0 disables clustered lookup), w = Z_SLICES / ln(far / near)
+    pub(crate) cluster_params: [f32; 4],
+    /// Clustered screen-space decal params (B-156):
+    /// x = active decal count, y = max decals per cluster, z = decals enabled (0/1), w = reserved
+    pub(crate) decal_params: [f32; 4],
 }
 
 /// Maximum number of dynamic directional lights supported by the lit shaders.
@@ -465,10 +470,21 @@ pub struct LocalShadowUniforms {
     pub(crate) face_matrices: [[[f32; 4]; 4]; 6],
 }
 
-/// Maximum number of point/spot lights supported by the lit shader.
-pub const MAX_LIGHTS: usize = 16;
+/// Default initial capacity for the dynamic GPU light storage buffer (B-141).
+pub const DEFAULT_LIGHT_CAPACITY: usize = 128;
+
+/// Maximum number of point/spot lights supported by the dynamic light storage buffer.
+pub const MAX_LIGHTS: usize = 1024;
 
 /// One entry of the fixed-capacity light array uploaded to the lit shader (64 bytes).
+///
+/// Encoding by light type (`direction[3]`):
+/// - `0.0` = `Point`
+/// - `1.0` = `Spot` (`spot[0]` = `cos(inner_cone)`, `spot[1]` = `cos(outer_cone)`)
+/// - `2.0` = `Rect` (`direction[0..3]` = emitting normal, `spot[0]` = `half_width`,
+///   `spot[1]` = `half_height`, `spot[2..4]` = octahedral-encoded unit `right` axis)
+/// - `3.0` = `Tube` (`direction[0..3]` = unit tube axis, `spot[0]` = `half_length`,
+///   `spot[1]` = `radius`)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct LightUniforms {
@@ -476,9 +492,9 @@ pub struct LightUniforms {
     pub position: [f32; 4],
     /// rgb = linear color, w = intensity
     pub color: [f32; 4],
-    /// xyz = spot direction, w = type (0 = point, 1 = spot)
+    /// xyz = direction / rect normal / tube axis, w = type (0=point, 1=spot, 2=rect, 3=tube)
     pub direction: [f32; 4],
-    /// x = cos(inner cone), y = cos(outer cone)
+    /// Type-specific parameters (spot cone cosines, rect half-extents + oct right, tube half-len + radius)
     pub spot: [f32; 4],
 }
 
@@ -487,9 +503,170 @@ pub struct LightUniforms {
 pub enum LightType {
     Point,
     Spot,
+    /// Rectangular area light (emits along `direction`, spanned by `right` and `up = direction × right`).
+    Rect,
+    /// Cylindrical/capsule tube area light (segment along `direction` with `half_length` and `radius`).
+    Tube,
 }
 
-/// A point or spot light in the renderer's fixed-capacity light array.
+/// Encode a unit 3D direction into 2D octahedral coordinates in `[-1, 1]^2` (Cigolle et al. 2014).
+#[must_use]
+pub fn encode_octahedral_dir(v: Vec3) -> [f32; 2] {
+    let n = v.normalize_or_zero();
+    if n == Vec3::ZERO {
+        return [1.0, 0.0];
+    }
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    let mut ox = n.x / l1;
+    let mut oy = n.y / l1;
+    if n.z < 0.0 {
+        let old_x = ox;
+        let old_y = oy;
+        ox = (1.0 - old_y.abs()) * if old_x >= 0.0 { 1.0 } else { -1.0 };
+        oy = (1.0 - old_x.abs()) * if old_y >= 0.0 { 1.0 } else { -1.0 };
+    }
+    [ox, oy]
+}
+
+/// Decode 2D octahedral coordinates in `[-1, 1]^2` back into a unit 3D direction.
+#[must_use]
+pub fn decode_octahedral_dir(oct: [f32; 2]) -> Vec3 {
+    let mut x = oct[0];
+    let mut y = oct[1];
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        let old_x = x;
+        let old_y = y;
+        x = (1.0 - old_y.abs()) * if old_x >= 0.0 { 1.0 } else { -1.0 };
+        y = (1.0 - old_x.abs()) * if old_y >= 0.0 { 1.0 } else { -1.0 };
+    }
+    Vec3::new(x, y, z).normalize_or_zero()
+}
+
+/// Returns the orthonormal `(normal, right, up)` basis for a rect area light.
+#[must_use]
+pub fn rect_light_basis(normal: Vec3, right_hint: Vec3) -> (Vec3, Vec3, Vec3) {
+    let n = if normal.length_squared() > 1e-12 {
+        normal.normalize()
+    } else {
+        Vec3::NEG_Y
+    };
+    let mut r = right_hint - n * right_hint.dot(n);
+    if r.length_squared() <= 1e-12 {
+        let fallback = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+        r = fallback - n * fallback.dot(n);
+    }
+    let r = r.normalize_or_zero();
+    let u = n.cross(r).normalize_or_zero();
+    (n, r, u)
+}
+
+/// Conservative world-space bounding sphere radius used by Forward3D / Forward+ culling.
+/// Returns `0.0` when `range <= 0.0` (disabled slot).
+#[must_use]
+pub fn light_culling_radius(light: &LightUniforms) -> f32 {
+    let range = light.position[3];
+    if range <= 0.0 {
+        return 0.0;
+    }
+    let kind = light.direction[3];
+    if kind > 2.5 {
+        // Tube: range + half_length + radius
+        range + light.spot[0].max(0.0) + light.spot[1].max(0.0)
+    } else if kind > 1.5 {
+        // Rect: range + half-diagonal
+        let hw = light.spot[0].max(0.0);
+        let hh = light.spot[1].max(0.0);
+        range + hw.hypot(hh)
+    } else {
+        range
+    }
+}
+
+/// Representative closest point on a rectangular area light to `world_pos`, plus
+/// the specular representative point along reflection ray `reflect_dir` (Karis 2013).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn rect_light_representative_points(
+    center: Vec3,
+    normal: Vec3,
+    right: Vec3,
+    half_width: f32,
+    half_height: f32,
+    world_pos: Vec3,
+    reflect_dir: Vec3,
+) -> (Vec3, Vec3) {
+    let (n, r, u) = rect_light_basis(normal, right);
+    let hw = half_width.max(0.0);
+    let hh = half_height.max(0.0);
+    let d = world_pos - center;
+    let du = d.dot(r).clamp(-hw, hw);
+    let dv = d.dot(u).clamp(-hh, hh);
+    let closest_diffuse = center + r * du + u * dv;
+
+    let r_dot_ln = reflect_dir.dot(n);
+    let spec_pt = if r_dot_ln.abs() > 1e-4 {
+        let t = (center - world_pos).dot(n) / r_dot_ln;
+        if t > 0.0 {
+            let hit = world_pos + reflect_dir * t - center;
+            let hu = hit.dot(r).clamp(-hw, hw);
+            let hv = hit.dot(u).clamp(-hh, hh);
+            center + r * hu + u * hv
+        } else {
+            closest_diffuse
+        }
+    } else {
+        closest_diffuse
+    };
+    (closest_diffuse, spec_pt)
+}
+
+/// Closest point on a tube light's central line segment to `world_pos`, plus
+/// Karis (2013) sphere-expanded specular representative point along `reflect_dir`.
+#[must_use]
+pub fn tube_light_representative_points(
+    center: Vec3,
+    axis: Vec3,
+    half_length: f32,
+    radius: f32,
+    world_pos: Vec3,
+    reflect_dir: Vec3,
+) -> (Vec3, Vec3) {
+    let dir = if axis.length_squared() > 1e-12 {
+        axis.normalize()
+    } else {
+        Vec3::X
+    };
+    let hl = half_length.max(0.0);
+    let rad = radius.max(0.0);
+    let p0 = center - dir * hl;
+    let p1 = center + dir * hl;
+    let seg = p1 - p0;
+    let seg_len_sq = seg.length_squared();
+    let t_diff = if seg_len_sq > 1e-12 {
+        ((world_pos - p0).dot(seg) / seg_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let closest_diffuse = p0 + seg * t_diff;
+
+    let l0 = p0 - world_pos;
+    let ld = seg;
+    let r_dir = reflect_dir.normalize_or_zero();
+    let r_dot_l0 = r_dir.dot(l0);
+    let r_dot_ld = r_dir.dot(ld);
+    let l0_dot_ld = l0.dot(ld);
+    let denom = (ld.dot(ld) - r_dot_ld * r_dot_ld).max(1e-6);
+    let t_spec = ((r_dot_l0 * r_dot_ld - l0_dot_ld) / denom).clamp(0.0, 1.0);
+    let closest_on_seg = l0 + ld * t_spec;
+    let center_to_ray = closest_on_seg.dot(r_dir) * r_dir - closest_on_seg;
+    let c2r_len = center_to_ray.length();
+    let spec_offset = center_to_ray * (rad / c2r_len.max(1e-4)).clamp(0.0, 1.0);
+    let spec_pt = world_pos + closest_on_seg + spec_offset;
+    (closest_diffuse, spec_pt)
+}
+
+/// A point, spot, rect area, or tube area light in the renderer's dynamic light buffer.
 #[derive(Copy, Clone, Debug)]
 pub struct Light {
     pub kind: LightType,
@@ -498,10 +675,20 @@ pub struct Light {
     pub intensity: f32,
     pub range: f32,
     pub direction: Vec3,
-    /// Half-angle of the fully lit cone, in radians.
+    /// Half-angle of the fully lit cone, in radians (Spot).
     pub inner_cone: f32,
-    /// Half-angle of the falloff edge, in radians.
+    /// Half-angle of the falloff edge, in radians (Spot).
     pub outer_cone: f32,
+    /// Local right axis for rectangular area lights (orthogonalized against `direction`).
+    pub right: Vec3,
+    /// Half-width along `right` for `LightType::Rect`.
+    pub half_width: f32,
+    /// Half-height along `up = direction × right` for `LightType::Rect`.
+    pub half_height: f32,
+    /// Half-length along `direction` for `LightType::Tube`.
+    pub half_length: f32,
+    /// Tube radius for `LightType::Tube`.
+    pub radius: f32,
 }
 
 impl Default for Light {
@@ -515,6 +702,11 @@ impl Default for Light {
             direction: Vec3::new(0.0, -1.0, 0.0),
             inner_cone: 0.785,
             outer_cone: 1.047,
+            right: Vec3::X,
+            half_width: 1.0,
+            half_height: 1.0,
+            half_length: 1.0,
+            radius: 0.1,
         }
     }
 }
@@ -551,6 +743,67 @@ impl Light {
             direction,
             inner_cone,
             outer_cone,
+            ..Self::default()
+        }
+    }
+
+    /// Rectangular area light centered at `position`, emitting along `normal`,
+    /// spanned horizontally by `right` (`width × height` total dimensions).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect(
+        position: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        normal: Vec3,
+        right: Vec3,
+        width: f32,
+        height: f32,
+    ) -> Self {
+        let (n, r, _) = rect_light_basis(normal, right);
+        Self {
+            kind: LightType::Rect,
+            position,
+            color,
+            intensity,
+            range,
+            direction: n,
+            right: r,
+            half_width: (width * 0.5).max(0.01),
+            half_height: (height * 0.5).max(0.01),
+            ..Self::default()
+        }
+    }
+
+    /// Cylindrical/capsule tube area light centered at `position`, oriented along
+    /// `axis` with total `length` and cross-section `radius`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn tube(
+        position: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        axis: Vec3,
+        length: f32,
+        radius: f32,
+    ) -> Self {
+        let dir = if axis.length_squared() > 1e-12 {
+            axis.normalize()
+        } else {
+            Vec3::X
+        };
+        Self {
+            kind: LightType::Tube,
+            position,
+            color,
+            intensity,
+            range,
+            direction: dir,
+            half_length: (length * 0.5).max(0.0),
+            radius: radius.max(0.01),
+            ..Self::default()
         }
     }
 
@@ -561,6 +814,27 @@ impl Light {
         } else {
             Vec3::new(0.0, -1.0, 0.0)
         };
+        let (type_id, spot) = match self.kind {
+            LightType::Point => (0.0, [self.inner_cone.cos(), self.outer_cone.cos(), 0.0, 0.0]),
+            LightType::Spot => (1.0, [self.inner_cone.cos(), self.outer_cone.cos(), 0.0, 0.0]),
+            LightType::Rect => {
+                let (_, r, _) = rect_light_basis(dir, self.right);
+                let oct = encode_octahedral_dir(r);
+                (
+                    2.0,
+                    [
+                        self.half_width.max(0.0),
+                        self.half_height.max(0.0),
+                        oct[0],
+                        oct[1],
+                    ],
+                )
+            }
+            LightType::Tube => (
+                3.0,
+                [self.half_length.max(0.0), self.radius.max(0.0), 0.0, 0.0],
+            ),
+        };
         LightUniforms {
             position: [
                 self.position.x,
@@ -569,22 +843,13 @@ impl Light {
                 self.range,
             ],
             color: [self.color[0], self.color[1], self.color[2], self.intensity],
-            direction: [
-                dir.x,
-                dir.y,
-                dir.z,
-                if self.kind == LightType::Spot {
-                    1.0
-                } else {
-                    0.0
-                },
-            ],
-            spot: [self.inner_cone.cos(), self.outer_cone.cos(), 0.0, 0.0],
+            direction: [dir.x, dir.y, dir.z, type_id],
+            spot,
         }
     }
 }
 
-/// CPU-side bookkeeping for the fixed-capacity light array.
+/// CPU-side bookkeeping for the dynamic light storage buffer.
 #[derive(Debug, Default)]
 pub struct LightTable {
     pub(crate) lights: Vec<Option<Light>>,
@@ -660,6 +925,333 @@ impl LightTable {
     }
 }
 
+/// Default initial capacity for the dynamic GPU decal storage buffer (B-156).
+pub const DEFAULT_DECAL_CAPACITY: usize = 64;
+
+/// Maximum number of oriented box decals supported by the dynamic decal SSBO (B-156).
+pub const MAX_DECALS: usize = 256;
+
+/// Opaque handle to a screen-space decal registered in [`DecalTable`] / [`crate::renderer::Renderer`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DecalId(pub usize);
+
+impl DecalId {
+    /// Raw slot index in the decal table.
+    #[inline]
+    #[must_use]
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Blending mode applied when compositing a screen-space decal onto the surface (B-156).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecalBlendMode {
+    /// Standard linear alpha blend (`mix(surface, decal, weight)`).
+    #[default]
+    Alpha,
+    /// Multiplicative tint (`mix(surface, surface * decal, weight)`).
+    Multiply,
+    /// Additive glow/scorch highlight (`surface + decal * weight`).
+    Additive,
+}
+
+impl DecalBlendMode {
+    /// Numeric shader identifier matching `shaders/vulkan.frag`.
+    #[inline]
+    #[must_use]
+    pub fn as_shader_id(self) -> f32 {
+        match self {
+            DecalBlendMode::Alpha => 0.0,
+            DecalBlendMode::Multiply => 1.0,
+            DecalBlendMode::Additive => 2.0,
+        }
+    }
+}
+
+/// GPU-ready oriented box decal record uploaded to the dynamic `DecalBuffer` SSBO (176 bytes, std430).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct DecalUniforms {
+    /// Maps world space into decal local unit-cube space `[-0.5, 0.5]^3`.
+    pub inv_model: [[f32; 4]; 4],
+    /// Maps decal local unit-cube space into world space.
+    pub model: [[f32; 4]; 4],
+    /// Linear RGBA albedo tint and base opacity.
+    pub albedo: [f32; 4],
+    /// x = target roughness, y = roughness blend `[0, 1]`, z = normal strength `[0, 1]`, w = blend mode id
+    pub params: [f32; 4],
+    /// xyz = world center, w = world bounding sphere radius (`<= 0` disables slot)
+    pub bounds: [f32; 4],
+    /// x = edge fade width `[0, 0.5]`, yzw = reserved
+    pub extra: [f32; 4],
+}
+
+/// CPU-side description of an oriented box screen-space decal (B-156).
+///
+/// The decal occupies the transformed unit cube `[-0.5, 0.5]^3`, projects along
+/// local `-Z` (matching surfaces whose normal faces local `+Z`), and maps UV
+/// coordinates linearly from `local.xy + 0.5`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DecalDesc {
+    /// World transform of the decal box (position, rotation, and scale = box dimensions).
+    pub transform: Mat4,
+    /// Linear RGB color tint and alpha opacity (`a` in `[0, 1]`).
+    pub albedo: [f32; 4],
+    /// Target surface roughness in `[0.04, 1.0]`.
+    pub roughness: f32,
+    /// Blend weight for roughness override in `[0, 1]` (`0` leaves surface unchanged).
+    pub roughness_blend: f32,
+    /// Blend weight for normal orientation toward the decal projection face in `[0, 1]`.
+    pub normal_strength: f32,
+    /// Albedo blending mode.
+    pub blend_mode: DecalBlendMode,
+    /// Smooth border falloff width near the unit-cube edge (`[0, 0.5]`).
+    pub edge_fade: f32,
+    /// Enables or disables this decal without removing its slot.
+    pub enabled: bool,
+}
+
+impl Default for DecalDesc {
+    fn default() -> Self {
+        Self {
+            transform: Mat4::IDENTITY,
+            albedo: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.85,
+            roughness_blend: 0.0,
+            normal_strength: 0.0,
+            blend_mode: DecalBlendMode::Alpha,
+            edge_fade: 0.1,
+            enabled: true,
+        }
+    }
+}
+
+impl DecalDesc {
+    /// Construct a default alpha-blended decal at `transform` with linear RGBA `albedo`.
+    #[must_use]
+    pub fn new(transform: Mat4, albedo: [f32; 4]) -> Self {
+        Self {
+            transform,
+            albedo,
+            ..Self::default()
+        }
+    }
+
+    /// World-space bounding sphere `(center, radius)` enclosing the oriented box.
+    #[must_use]
+    pub fn bounding_sphere(&self) -> (Vec3, f32) {
+        let center = self.transform.w_axis.truncate();
+        let ex = self.transform.x_axis.truncate().length_squared();
+        let ey = self.transform.y_axis.truncate().length_squared();
+        let ez = self.transform.z_axis.truncate().length_squared();
+        let radius = 0.5 * (ex + ey + ez).sqrt();
+        (center, if radius.is_finite() { radius } else { 0.0 })
+    }
+
+    /// Pack into GPU-ready [`DecalUniforms`]. Disabled or singular boxes get `bounds[3] = 0.0`.
+    #[must_use]
+    pub fn uniforms(&self) -> DecalUniforms {
+        let (center, radius) = self.bounding_sphere();
+        let det = self.transform.determinant();
+        if !self.enabled || det.abs() <= 1e-10 || radius <= 1e-6 {
+            return DecalUniforms::default();
+        }
+        let inv = self.transform.inverse();
+        DecalUniforms {
+            inv_model: inv.to_cols_array_2d(),
+            model: self.transform.to_cols_array_2d(),
+            albedo: [
+                self.albedo[0].max(0.0),
+                self.albedo[1].max(0.0),
+                self.albedo[2].max(0.0),
+                self.albedo[3].clamp(0.0, 1.0),
+            ],
+            params: [
+                self.roughness.clamp(0.04, 1.0),
+                self.roughness_blend.clamp(0.0, 1.0),
+                self.normal_strength.clamp(0.0, 1.0),
+                self.blend_mode.as_shader_id(),
+            ],
+            bounds: [center.x, center.y, center.z, radius],
+            extra: [self.edge_fade.clamp(0.0, 0.5), 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Projects a world-space point into decal UV space `[0, 1]^2` if it lies inside
+/// the oriented unit cube `[-0.5, 0.5]^3`. Returns `None` outside the box.
+#[must_use]
+pub fn project_point_to_decal(world_pos: Vec3, inv_model: &Mat4) -> Option<[f32; 2]> {
+    let local = inv_model.transform_point3(world_pos);
+    if !local.is_finite()
+        || local.x.abs() > 0.5
+        || local.y.abs() > 0.5
+        || local.z.abs() > 0.5
+    {
+        return None;
+    }
+    Some([local.x + 0.5, local.y + 0.5])
+}
+
+/// Pure CPU reference for `applyDecals` in `shaders/vulkan.frag`.
+/// Returns `(blended_albedo, blended_roughness, effective_weight)`.
+#[must_use]
+pub fn evaluate_decal_blend(
+    surface_albedo: [f32; 3],
+    surface_roughness: f32,
+    desc: &DecalDesc,
+    world_pos: Vec3,
+    surface_normal: Vec3,
+) -> ([f32; 3], f32, f32) {
+    if !desc.enabled || desc.transform.determinant().abs() <= 1e-10 {
+        return (surface_albedo, surface_roughness, 0.0);
+    }
+    let inv = desc.transform.inverse();
+    let local = inv.transform_point3(world_pos);
+    if !local.is_finite()
+        || local.x.abs() > 0.5
+        || local.y.abs() > 0.5
+        || local.z.abs() > 0.5
+    {
+        return (surface_albedo, surface_roughness, 0.0);
+    }
+    let max_coord = local.x.abs().max(local.y.abs()).max(local.z.abs());
+    let edge_dist = (0.5 - max_coord).max(0.0);
+    let fade_w = desc.edge_fade.clamp(0.0, 0.5);
+    let edge_alpha = if fade_w > 1e-5 {
+        let t = (edge_dist / fade_w).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+    let decal_fwd = desc.transform.z_axis.truncate().normalize_or_zero();
+    let n_dot = surface_normal.normalize_or_zero().dot(decal_fwd);
+    let angle_fade = if n_dot <= 0.0 {
+        0.0
+    } else {
+        let t = (n_dot / 0.25).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let w = (desc.albedo[3].clamp(0.0, 1.0) * edge_alpha * angle_fade).clamp(0.0, 1.0);
+    let out_albedo = match desc.blend_mode {
+        DecalBlendMode::Alpha => [
+            surface_albedo[0] * (1.0 - w) + desc.albedo[0].max(0.0) * w,
+            surface_albedo[1] * (1.0 - w) + desc.albedo[1].max(0.0) * w,
+            surface_albedo[2] * (1.0 - w) + desc.albedo[2].max(0.0) * w,
+        ],
+        DecalBlendMode::Multiply => [
+            surface_albedo[0] * (1.0 - w + desc.albedo[0].max(0.0) * w),
+            surface_albedo[1] * (1.0 - w + desc.albedo[1].max(0.0) * w),
+            surface_albedo[2] * (1.0 - w + desc.albedo[2].max(0.0) * w),
+        ],
+        DecalBlendMode::Additive => [
+            surface_albedo[0] + desc.albedo[0].max(0.0) * w,
+            surface_albedo[1] + desc.albedo[1].max(0.0) * w,
+            surface_albedo[2] + desc.albedo[2].max(0.0) * w,
+        ],
+    };
+    let rw = (desc.roughness_blend.clamp(0.0, 1.0) * w).clamp(0.0, 1.0);
+    let out_roughness = (surface_roughness * (1.0 - rw) + desc.roughness.clamp(0.04, 1.0) * rw)
+        .clamp(0.04, 1.0);
+    (out_albedo, out_roughness, w)
+}
+
+/// CPU-side bookkeeping table for the dynamic clustered decal storage buffer (B-156).
+#[derive(Debug, Default)]
+pub struct DecalTable {
+    pub(crate) decals: Vec<Option<DecalDesc>>,
+    pub(crate) live: usize,
+}
+
+impl DecalTable {
+    /// Create a decal table with fixed slot capacity (clamped to at least `1`).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            decals: vec![None; capacity.max(1)],
+            live: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.decals.len()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// Add a decal, returning its stable [`DecalId`] or `None` when full.
+    pub fn add(&mut self, desc: DecalDesc) -> Option<DecalId> {
+        let slot = self.decals.iter().position(Option::is_none)?;
+        self.decals[slot] = Some(desc);
+        self.live += 1;
+        Some(DecalId(slot))
+    }
+
+    /// Remove a decal by id. Returns `true` if a live decal was removed.
+    pub fn remove(&mut self, id: DecalId) -> bool {
+        match self.decals.get_mut(id.0) {
+            Some(entry @ Some(_)) => {
+                *entry = None;
+                self.live -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Look up a live decal descriptor by id.
+    #[must_use]
+    pub fn get(&self, id: DecalId) -> Option<&DecalDesc> {
+        self.decals.get(id.0).and_then(Option::as_ref)
+    }
+
+    /// Update a live decal's world transform. Returns `true` if found.
+    pub fn set_transform(&mut self, id: DecalId, transform: Mat4) -> bool {
+        match self.decals.get_mut(id.0) {
+            Some(Some(d)) => {
+                d.transform = transform;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Replace a live decal's full descriptor. Returns `true` if found.
+    pub fn set_desc(&mut self, id: DecalId, desc: DecalDesc) -> bool {
+        match self.decals.get_mut(id.0) {
+            Some(Some(d)) => {
+                *d = desc;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Pack live decals densely into `out` and return the packed count.
+    pub fn pack(&self, out: &mut [DecalUniforms]) -> usize {
+        out.fill(DecalUniforms::default());
+        let mut n = 0;
+        for decal in self.decals.iter().flatten() {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = decal.uniforms();
+            n += 1;
+        }
+        n
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct MaterialUniforms {
@@ -675,6 +1267,12 @@ pub(crate) struct MaterialUniforms {
     pub(crate) emissive_params: [f32; 4],
     // x = hasAo, y = aoStrength, zw = reserved
     pub(crate) ao_params: [f32; 4],
+    // x = clearcoatFactor, y = clearcoatRoughness, z = hasClearcoatNormal, w = reserved (B-142)
+    pub(crate) clearcoat_params: [f32; 4],
+    // rgb = sheenColor, w = sheenRoughness (B-142)
+    pub(crate) sheen_params: [f32; 4],
+    // x = transmissionFactor, y = ior (default 1.5), zw = reserved (B-142)
+    pub(crate) transmission_params: [f32; 4],
 }
 
 impl Default for MaterialUniforms {
@@ -686,6 +1284,9 @@ impl Default for MaterialUniforms {
             parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
             emissive_params: [0.0, 0.0, 0.0, 0.0],
             ao_params: [0.0, 1.0, 0.0, 0.0],
+            clearcoat_params: [0.0, 0.0, 0.0, 0.0],
+            sheen_params: [0.0, 0.0, 0.0, 0.0],
+            transmission_params: [0.0, crate::common::DEFAULT_IOR, 0.0, 0.0],
         }
     }
 }
@@ -983,6 +1584,20 @@ pub struct MaterialDesc {
     pub ao_texture: Option<TextureId>,
     /// Render material unlit (`albedo + emissive`) (B-135).
     pub unlit: bool,
+    /// Dielectric clear coat layer weight in `[0.0, 1.0]` (B-142).
+    pub clearcoat_factor: f32,
+    /// Clear coat lobe roughness in `[0.0, 1.0]` (B-142).
+    pub clearcoat_roughness: f32,
+    /// Optional tangent-space clear coat normal map (`TextureColorSpace::Linear`) (B-142).
+    pub clearcoat_normal_texture: Option<TextureId>,
+    /// Microfiber sheen RGB tint color (B-142).
+    pub sheen_color: [f32; 3],
+    /// Microfiber sheen roughness in `[0.0, 1.0]` (B-142).
+    pub sheen_roughness: f32,
+    /// Dielectric transmission / refraction weight in `[0.0, 1.0]` (B-142).
+    pub transmission_factor: f32,
+    /// Index of refraction (default `1.5`) (B-142).
+    pub ior: f32,
 }
 
 impl Default for MaterialDesc {
@@ -1007,6 +1622,13 @@ impl Default for MaterialDesc {
             emissive_texture: None,
             ao_texture: None,
             unlit: false,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_normal_texture: None,
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.0,
+            transmission_factor: 0.0,
+            ior: crate::common::DEFAULT_IOR,
         }
     }
 }
@@ -1022,6 +1644,7 @@ pub(crate) struct ResolvedMaterial {
     pub height_slot: Option<usize>,
     pub emissive_slot: Option<usize>,
     pub ao_slot: Option<usize>,
+    pub clearcoat_normal_slot: Option<usize>,
     pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
@@ -1032,6 +1655,12 @@ pub(crate) struct ResolvedMaterial {
     pub uv_offset: [f32; 2],
     pub emissive_factor: [f32; 3],
     pub unlit: bool,
+    pub clearcoat_factor: f32,
+    pub clearcoat_roughness: f32,
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
+    pub transmission_factor: f32,
+    pub ior: f32,
 }
 
 impl ResolvedMaterial {
@@ -1089,6 +1718,32 @@ impl ResolvedMaterial {
                 if self.unlit { 1.0 } else { 0.0 },
             ],
             ao_params: [if self.ao_slot.is_some() { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+            clearcoat_params: [
+                self.clearcoat_factor.clamp(0.0, 1.0),
+                self.clearcoat_roughness.clamp(0.0, 1.0),
+                if self.clearcoat_normal_slot.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+            sheen_params: [
+                self.sheen_color[0].max(0.0),
+                self.sheen_color[1].max(0.0),
+                self.sheen_color[2].max(0.0),
+                self.sheen_roughness.clamp(0.0, 1.0),
+            ],
+            transmission_params: [
+                self.transmission_factor.clamp(0.0, 1.0),
+                if self.ior.is_finite() && self.ior > 0.0 {
+                    self.ior.clamp(1.0, 3.0)
+                } else {
+                    crate::common::DEFAULT_IOR
+                },
+                0.0,
+                0.0,
+            ],
         }
     }
 
@@ -1424,6 +2079,7 @@ pub(crate) fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> Has
         mark(&mat.height_texname, TextureColorSpace::Linear);
         mark(&mat.emissive_texname, TextureColorSpace::Srgb);
         mark(&mat.ao_texname, TextureColorSpace::Linear);
+        mark(&mat.clearcoat_normal_texname, TextureColorSpace::Linear);
     }
     usage
 }
@@ -1543,6 +2199,16 @@ pub(crate) fn build_initial_material_records(
                 emissive_texture: lookup_id(&mat.emissive_texname, TextureColorSpace::Srgb),
                 ao_texture: lookup_id(&mat.ao_texname, TextureColorSpace::Linear),
                 unlit: mat.unlit,
+                clearcoat_factor: mat.clearcoat_factor,
+                clearcoat_roughness: mat.clearcoat_roughness,
+                clearcoat_normal_texture: lookup_id(
+                    &mat.clearcoat_normal_texname,
+                    TextureColorSpace::Linear,
+                ),
+                sheen_color: mat.sheen_color,
+                sheen_roughness: mat.sheen_roughness,
+                transmission_factor: mat.transmission_factor,
+                ior: mat.ior,
             })
         })
         .collect()

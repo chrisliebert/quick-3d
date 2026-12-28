@@ -24,7 +24,6 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     vec4 viewport;
     mat4 invViewProj;
     vec4 lightParams;
-    vec4 lights[16 * 4];
     mat4 cascadeLightSpace[3];
     vec4 cascadeSplits;
     vec4 probePosition;

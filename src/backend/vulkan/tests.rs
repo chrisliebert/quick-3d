@@ -213,7 +213,7 @@ fn test_overlay_batch_and_spirv_valid() {
 
 #[test]
 fn test_pbr_uniforms_and_camera_pos_extraction() {
-    assert_eq!(std::mem::size_of::<MaterialUniforms>(), 96);
+    assert_eq!(std::mem::size_of::<MaterialUniforms>(), 144);
     assert_eq!(std::mem::size_of::<LightUniforms>(), 64);
     assert_eq!(
         std::mem::size_of::<LocalShadowUniforms>(),
@@ -225,10 +225,14 @@ fn test_pbr_uniforms_and_camera_pos_extraction() {
     );
     assert_eq!(
         std::mem::size_of::<FrameUniforms>(),
-        336 + 64 * MAX_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 + 16
-            + (32 + 64 + 6 * 64) * MAX_LIGHTS
+        336 + 64 * MAX_SHADOW_CASCADES + 16 + 16
+            + (32 + 64 + 6 * 64) * MAX_LOCAL_SHADOW_LIGHTS
             + 16 + 32 * MAX_DIRECTIONAL_LIGHTS
-            + 32
+            + 32 + 16 + 16
+    );
+    assert!(
+        std::mem::size_of::<FrameUniforms>() < 16384,
+        "FrameUniforms must remain under Vulkan's 16 KiB minimum maxUniformBufferRange"
     );
     let camera =
         crate::camera::Camera::look_at(1280.0, 720.0, Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO);
@@ -320,7 +324,7 @@ fn test_light_table_bookkeeping_and_uniform_layout() {
     let moved = table.get(c).unwrap();
     assert_eq!(moved.position, Vec3::new(4.0, 5.0, 6.0));
 
-    // Fill to capacity; the 17th light is rejected.
+    // Fill to capacity; the next light beyond MAX_LIGHTS is rejected.
     while table.len() < MAX_LIGHTS {
         assert!(table.add(Light::default()).is_some());
     }
@@ -328,7 +332,7 @@ fn test_light_table_bookkeeping_and_uniform_layout() {
     assert_eq!(table.len(), MAX_LIGHTS);
 
     // Packing writes live lights densely and zero-fills the rest.
-    let mut out = [LightUniforms::default(); MAX_LIGHTS];
+    let mut out = vec![LightUniforms::default(); MAX_LIGHTS];
     assert_eq!(table.pack(&mut out), MAX_LIGHTS);
     assert!(out.iter().all(|l| l.position[3] > 0.0));
     table.remove(b);
@@ -354,6 +358,186 @@ fn test_light_table_bookkeeping_and_uniform_layout() {
     assert!((spot.spot[1] - 0.8f32.cos()).abs() < 1e-6);
     let point = Light::point(Vec3::ZERO, [1.0; 3], 1.0, 10.0).uniforms();
     assert_eq!(point.direction[3], 0.0);
+}
+
+#[test]
+fn test_area_lights_rect_tube_encoding_and_culling() {
+    // Octahedral direction round-trip across cardinal and diagonal axes.
+    for v in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::new(1.0, 2.0, -3.0).normalize(),
+        Vec3::new(-0.5, -0.7, -0.2).normalize(),
+    ] {
+        let enc = encode_octahedral_dir(v);
+        let dec = decode_octahedral_dir(enc);
+        assert!((dec - v).length() < 1e-5, "oct round-trip failed for {v:?}: {dec:?}");
+    }
+
+    // Rect area light packing & culling radius expansion.
+    let rect = Light::rect(
+        Vec3::new(0.0, 4.0, 0.0),
+        [1.0, 0.9, 0.8],
+        6.0,
+        10.0,
+        Vec3::NEG_Y,
+        Vec3::X,
+        4.0,
+        2.0,
+    );
+    assert_eq!(rect.kind, LightType::Rect);
+    let ru = rect.uniforms();
+    assert_eq!(ru.direction[3], 2.0);
+    assert!((ru.spot[0] - 2.0).abs() < 1e-6);
+    assert!((ru.spot[1] - 1.0).abs() < 1e-6);
+    let decoded_r = decode_octahedral_dir([ru.spot[2], ru.spot[3]]);
+    assert!((decoded_r - Vec3::X).length() < 1e-5);
+    assert!((light_culling_radius(&ru) - (10.0 + 2.0f32.hypot(1.0))).abs() < 1e-5);
+
+    let (diff_pt, spec_pt) = rect_light_representative_points(
+        Vec3::new(0.0, 4.0, 0.0),
+        Vec3::NEG_Y,
+        Vec3::X,
+        2.0,
+        1.0,
+        Vec3::new(1.0, 0.0, 0.5),
+        Vec3::Y,
+    );
+    assert!((diff_pt - Vec3::new(1.0, 4.0, 0.5)).length() < 1e-5);
+    assert!((spec_pt - Vec3::new(1.0, 4.0, 0.5)).length() < 1e-5);
+
+    // Tube area light packing & culling radius expansion.
+    let tube = Light::tube(
+        Vec3::new(0.0, 2.0, 0.0),
+        [0.4, 0.8, 1.0],
+        5.0,
+        8.0,
+        Vec3::X,
+        6.0,
+        0.25,
+    );
+    assert_eq!(tube.kind, LightType::Tube);
+    let tu = tube.uniforms();
+    assert_eq!(tu.direction[3], 3.0);
+    assert!((tu.spot[0] - 3.0).abs() < 1e-6);
+    assert!((tu.spot[1] - 0.25).abs() < 1e-6);
+    assert!((light_culling_radius(&tu) - (8.0 + 3.0 + 0.25)).abs() < 1e-5);
+
+    let (t_diff, t_spec_exact) = tube_light_representative_points(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::X,
+        3.0,
+        0.25,
+        Vec3::new(1.5, 0.0, 0.0),
+        Vec3::Y,
+    );
+    assert!((t_diff - Vec3::new(1.5, 2.0, 0.0)).length() < 1e-5);
+    assert!((t_spec_exact - Vec3::new(1.5, 2.0, 0.0)).length() < 1e-5);
+    let (_, t_spec_off) = tube_light_representative_points(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::X,
+        3.0,
+        0.25,
+        Vec3::new(1.5, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.5).normalize(),
+    );
+    assert!(t_spec_off.z > 0.0 && (t_spec_off - Vec3::new(1.5, 2.0, 0.0)).length() <= 0.25 + 1e-4);
+}
+
+#[test]
+fn test_decals_table_projection_blending_and_froxel_culling() {
+    assert_eq!(std::mem::size_of::<DecalUniforms>(), 192);
+
+    let mut table = DecalTable::with_capacity(MAX_DECALS);
+    assert!(table.is_empty());
+
+    let xform = Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0))
+        * Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0));
+    let desc = DecalDesc {
+        transform: xform,
+        albedo: [1.0, 0.0, 0.0, 0.8],
+        roughness: 0.2,
+        roughness_blend: 1.0,
+        normal_strength: 0.5,
+        blend_mode: DecalBlendMode::Alpha,
+        edge_fade: 0.1,
+        enabled: true,
+    };
+    let id = table.add(desc).expect("add decal");
+    assert_eq!(table.len(), 1);
+
+    let u = desc.uniforms();
+    assert!((u.bounds[2] + 5.0).abs() < 1e-5);
+    assert!(u.bounds[3] > 1.0);
+
+    // Center projects to UV (0.5, 0.5); point outside unit cube returns None.
+    let inv = Mat4::from_cols_array_2d(&u.inv_model);
+    assert_eq!(
+        project_point_to_decal(Vec3::new(0.0, 0.0, -5.0), &inv),
+        Some([0.5, 0.5])
+    );
+    assert_eq!(
+        project_point_to_decal(Vec3::new(5.0, 0.0, -5.0), &inv),
+        None
+    );
+
+    // Alpha blend pulls surface toward decal red and target roughness.
+    let (alb, rgh, w) = evaluate_decal_blend(
+        [0.0, 1.0, 0.0],
+        0.9,
+        &desc,
+        Vec3::new(0.0, 0.0, -5.0),
+        Vec3::Z,
+    );
+    assert!((w - 0.8).abs() < 1e-4);
+    assert!((alb[0] - 0.8).abs() < 1e-4);
+    assert!((alb[1] - 0.2).abs() < 1e-4);
+    assert!((rgh - (0.9 * 0.2 + 0.2 * 0.8)).abs() < 1e-4);
+
+    // Back-facing surface receives zero weight.
+    let (_, _, w_back) = evaluate_decal_blend(
+        [0.0, 1.0, 0.0],
+        0.9,
+        &desc,
+        Vec3::new(0.0, 0.0, -5.0),
+        Vec3::NEG_Z,
+    );
+    assert_eq!(w_back, 0.0);
+
+    // Froxel culling places the decal only in its depth slice.
+    let camera = crate::camera::Camera::look_at(320.0, 180.0, Vec3::ZERO, Vec3::NEG_Z);
+    let inv_vp = reflection_inv_view_proj(&camera.projection_matrix, &camera.modelview_matrix)
+        .to_cols_array_2d();
+    let mut packed = vec![DecalUniforms::default(); 1];
+    let count = table.pack(&mut packed);
+    assert_eq!(count, 1);
+    let s_hit = crate::forward_plus::depth_to_cluster_slice(5.0, 0.1, 100.0, crate::forward_plus::Z_SLICES);
+    let s_miss = crate::forward_plus::depth_to_cluster_slice(60.0, 0.1, 100.0, crate::forward_plus::Z_SLICES);
+    let (cx, cy) = crate::forward_plus::tile_coord(160.0, 90.0);
+    assert_eq!(
+        crate::forward_plus::cull_froxel_decals(
+            cx, cy, s_hit, 320, 180, 0.1, 100.0, &camera.modelview_matrix, &inv_vp, &packed, count
+        ),
+        vec![0]
+    );
+    assert!(
+        crate::forward_plus::cull_froxel_decals(
+            cx, cy, s_miss, 320, 180, 0.1, 100.0, &camera.modelview_matrix, &inv_vp, &packed, count
+        )
+        .is_empty()
+    );
+
+    // Transform update and removal work cleanly.
+    let moved = Mat4::from_translation(Vec3::new(1.0, 2.0, -5.0));
+    assert!(table.set_transform(id, moved));
+    assert_eq!(table.get(id).unwrap().transform, moved);
+    assert!(table.remove(id));
+    assert!(!table.remove(id));
+    assert!(table.is_empty());
 }
 
 #[test]
@@ -638,6 +822,13 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         emissive_texture: None,
         ao_texture: None,
         unlit: false,
+        clearcoat_factor: 0.0,
+        clearcoat_roughness: 0.0,
+        clearcoat_normal_texture: None,
+        sheen_color: [0.0, 0.0, 0.0],
+        sheen_roughness: 0.0,
+        transmission_factor: 0.0,
+        ior: crate::common::DEFAULT_IOR,
     };
     let (idx, gen, reused) = table.alloc(desc.clone());
     assert_eq!((idx, gen, reused), (0, 0, false));
@@ -693,6 +884,7 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         height_slot: Some(5),
         emissive_slot: None,
         ao_slot: None,
+        clearcoat_normal_slot: None,
         parallax_enabled: true,
         metallic_factor: 1.0,
         roughness_factor: 0.35,
@@ -703,6 +895,12 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         uv_offset: [0.25, -0.5],
         emissive_factor: [0.0, 0.0, 0.0],
         unlit: false,
+        clearcoat_factor: 0.75,
+        clearcoat_roughness: 0.12,
+        sheen_color: [0.5, 0.25, 0.1],
+        sheen_roughness: 0.6,
+        transmission_factor: 0.4,
+        ior: 1.52,
     };
     let u = resolved.to_uniforms();
     assert_eq!(u.pbr_params, [1.0, 0.35, 0.9, 0.45]);
@@ -712,6 +910,9 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         u.parallax_params,
         [1.0, crate::common::DEFAULT_PARALLAX_SCALE, 1.0, 0.0]
     );
+    assert_eq!(u.clearcoat_params, [0.75, 0.12, 0.0, 0.0]);
+    assert_eq!(u.sheen_params, [0.5, 0.25, 0.1, 0.6]);
+    assert_eq!(u.transmission_params, [0.4, 1.52, 0.0, 0.0]);
     assert_eq!(resolved.to_material_diffuse(), [0.5, 0.6, 0.7, 0.0]);
 }
 
@@ -925,19 +1126,226 @@ fn test_ssao_extent_and_hemisphere_kernel() {
 }
 
 #[test]
+fn test_gpu_cull_layouts_and_indirect_command_packing() {
+    use crate::culling::*;
+
+    assert_eq!(std::mem::size_of::<DrawIndexedIndirectCommand>(), 20);
+    assert_eq!(std::mem::size_of::<GpuCullObject>(), 80);
+    assert_eq!(std::mem::size_of::<GpuCullUniforms>(), 192);
+
+    let cam = crate::camera::Camera::look_at(
+        1280.0,
+        720.0,
+        Vec3::new(0.0, 0.0, 5.0),
+        Vec3::ZERO,
+    );
+    let vp_gl = Mat4::from_cols_array_2d(&cam.projection_matrix)
+        * Mat4::from_cols_array_2d(&cam.modelview_matrix);
+    let planes = extract_frustum_planes_gl(&vp_gl);
+
+    let (min_in, max_in, c_in, r_in) =
+        compute_world_aabb_from_local_sphere(&Mat4::IDENTITY, Vec3::ZERO, 1.0);
+    let (min_out, max_out, c_out, r_out) = compute_world_aabb_from_local_sphere(
+        &Mat4::from_translation(Vec3::new(0.0, 0.0, 50.0)),
+        Vec3::ZERO,
+        1.0,
+    );
+    let objs = [
+        GpuCullObject {
+            sphere_center_radius: [c_in.x, c_in.y, c_in.z, r_in],
+            aabb_min: [min_in.x, min_in.y, min_in.z, 0.0],
+            aabb_max: [max_in.x, max_in.y, max_in.z, 0.0],
+            draw_cmd: pack_indirect_command(36, 1, 0, 0, 0),
+            batch_id: 0,
+            batch_offset: 0,
+            flags: 0,
+        },
+        GpuCullObject {
+            sphere_center_radius: [c_out.x, c_out.y, c_out.z, r_out],
+            aabb_min: [min_out.x, min_out.y, min_out.z, 0.0],
+            aabb_max: [max_out.x, max_out.y, max_out.z, 0.0],
+            draw_cmd: pack_indirect_command(36, 2, 36, 0, 1),
+            batch_id: 0,
+            batch_offset: 0,
+            flags: 0,
+        },
+    ];
+    let compacted = build_indirect_draw_commands(&objs, &planes);
+    assert_eq!(compacted.len(), 1);
+    assert_eq!(compacted[0], objs[0].draw_cmd);
+    let inplace = build_indirect_draw_commands_inplace(&objs, &planes);
+    assert_eq!(inplace.len(), 2);
+    assert_eq!(inplace[0].instance_count, 1);
+    assert_eq!(inplace[1].instance_count, 0);
+}
+
+#[test]
+fn test_hiz_pyramid_math_and_occlusion() {
+    use crate::culling::*;
+
+    // Non-power-of-two odd dimensions
+    assert_eq!(hiz_mip_dimensions(1280, 720, 0), (1280, 720));
+    assert_eq!(hiz_mip_dimensions(1280, 720, 1), (640, 360));
+    assert_eq!(hiz_mip_dimensions(5, 3, 1), (2, 1));
+    assert_eq!(hiz_mip_dimensions(5, 3, 2), (1, 1));
+    assert_eq!(hiz_mip_count(1, 1), 1);
+    assert_eq!(hiz_mip_count(5, 3), 3);
+    assert_eq!(hiz_mip_chain(5, 3), vec![(5, 3), (2, 1), (1, 1)]);
+
+    // Odd 3x3 depth buffer: MAX must include rightmost column (0.95) and bottom row (0.98)
+    let depth = vec![
+        0.1, 0.2, 0.95,
+        0.3, 0.4, 0.5,
+        0.6, 0.98, 0.7,
+    ];
+    let pyr = hiz_build_pyramid_cpu(&depth, 3, 3);
+    assert_eq!(pyr.len(), 2);
+    assert!((pyr[1][0] - 0.98).abs() < 1e-6);
+
+    // Occlusion test with standard Vulkan [0, 1] depth
+    let cam = crate::camera::Camera::look_at(
+        1280.0,
+        720.0,
+        Vec3::new(0.0, 0.0, 5.0),
+        Vec3::ZERO,
+    );
+    let vp_vk = vulkan_clip_matrix()
+        * Mat4::from_cols_array_2d(&cam.projection_matrix)
+        * Mat4::from_cols_array_2d(&cam.modelview_matrix);
+    let wall_pyr = hiz_build_pyramid_cpu(&vec![0.5; 16 * 16], 16, 16);
+    assert!(hiz_is_occluded(0.8, 0.5, HIZ_DEFAULT_DEPTH_BIAS));
+    assert!(!hiz_is_occluded(0.2, 0.5, HIZ_DEFAULT_DEPTH_BIAS));
+    assert!(!hiz_is_occluded(0.5, 0.5, HIZ_DEFAULT_DEPTH_BIAS));
+
+    // Far object behind depth 0.5 wall is culled; near object in front survives
+    let far_occluded = hiz_cull_aabb(
+        &vp_vk,
+        &wall_pyr,
+        16,
+        16,
+        Vec3::new(-0.5, -0.5, -5.0),
+        Vec3::new(0.5, 0.5, -4.0),
+        HIZ_DEFAULT_DEPTH_BIAS,
+    );
+    assert!(far_occluded);
+    let empty_pyr: Vec<Vec<f32>> = Vec::new();
+    assert!(!hiz_cull_aabb(
+        &vp_vk,
+        &empty_pyr,
+        16,
+        16,
+        Vec3::new(-0.5, -0.5, -5.0),
+        Vec3::new(0.5, 0.5, -4.0),
+        HIZ_DEFAULT_DEPTH_BIAS,
+    ));
+}
+
+#[test]
 fn test_post_shaders_spirv_valid() {
     for (name, bytes) in [
         ("bloom_downsample.comp", BLOOM_DOWNSAMPLE_SPV),
         ("bloom_blur.comp", BLOOM_BLUR_SPV),
         ("ssao.comp", SSAO_SPV),
         ("post_composite.comp", POST_COMPOSITE_SPV),
+        ("post_dof.comp", POST_DOF_SPV),
+        ("post_motion_blur.comp", POST_MOTION_BLUR_SPV),
+        ("post_lut.comp", POST_LUT_SPV),
         ("fxaa.comp", FXAA_SPV),
+        ("gpu_frustum_cull.comp", cull::GPU_FRUSTUM_CULL_SPV),
+        ("hiz_downsample.comp", cull::HIZ_DOWNSAMPLE_SPV),
         ("vulkan_oit.frag", VULKAN_OIT_FRAG_SPV),
     ] {
         assert!(!bytes.is_empty() && bytes.len() % 4 == 0, "{name} invalid size");
         let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         assert_eq!(magic, 0x0723_0203, "{name} missing SPIR-V magic");
     }
+}
+
+#[test]
+fn test_lut_dof_and_motion_blur_math() {
+    // PostPass parsing and planning (kept out of default_post_chain).
+    assert_eq!(PostPass::from_name("lut"), Some(PostPass::ColorGrading));
+    assert_eq!(PostPass::from_name("dof"), Some(PostPass::DepthOfField));
+    assert_eq!(
+        PostPass::from_name("motion_blur"),
+        Some(PostPass::MotionBlur)
+    );
+    assert!(is_post_pass_implemented(PostPass::ColorGrading));
+    assert!(is_post_pass_implemented(PostPass::DepthOfField));
+    assert!(is_post_pass_implemented(PostPass::MotionBlur));
+    assert!(!default_post_chain()
+        .iter()
+        .any(|n| matches!(
+            n.pass,
+            PostPass::ColorGrading | PostPass::DepthOfField | PostPass::MotionBlur
+        )));
+
+    let custom_chain = vec![
+        PassNode::new(PostPass::Lit),
+        PassNode::new(PostPass::DepthOfField),
+        PassNode::new(PostPass::MotionBlur),
+        PassNode::new(PostPass::ColorGrading),
+    ];
+    let hdr_plan = plan_post_passes(&custom_chain, true, true, true);
+    assert_eq!(
+        hdr_plan,
+        vec![
+            PostPass::Lit,
+            PostPass::DepthOfField,
+            PostPass::MotionBlur,
+            PostPass::ColorGrading
+        ]
+    );
+    let ldr_plan = plan_post_passes(&custom_chain, false, true, true);
+    assert_eq!(ldr_plan, vec![PostPass::Lit]);
+
+    // Identity 3D LUT preserves arbitrary RGB values accurately via trilinear interpolation.
+    let lut = generate_identity_lut_3d(8);
+    assert_eq!(lut.len(), 512);
+    for sample in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.33, 0.67, 0.12]] {
+        let out = sample_lut_3d(&lut, 8, sample);
+        assert!((out[0] - sample[0]).abs() < 1e-4);
+        assert!((out[1] - sample[1]).abs() < 1e-4);
+        assert!((out[2] - sample[2]).abs() < 1e-4);
+    }
+
+    // DoF circle of confusion is 0 inside focus band, negative near, positive far.
+    let dof = DepthOfFieldConfig {
+        enabled: true,
+        focus_distance: 10.0,
+        focus_range: 4.0,
+        max_blur_radius: 10.0,
+        near_blur_scale: 1.0,
+        far_blur_scale: 1.0,
+    };
+    assert_eq!(evaluate_circle_of_confusion(10.0, &dof), 0.0);
+    assert_eq!(evaluate_circle_of_confusion(8.5, &dof), 0.0);
+    assert_eq!(evaluate_circle_of_confusion(11.5, &dof), 0.0);
+    assert!(evaluate_circle_of_confusion(2.0, &dof) < -0.5);
+    assert!(evaluate_circle_of_confusion(25.0, &dof) > 0.5);
+    let mut dof_off = dof;
+    dof_off.enabled = false;
+    assert_eq!(evaluate_circle_of_confusion(2.0, &dof_off), 0.0);
+
+    // Camera motion blur velocity is zero for static camera and non-zero after translation.
+    let cam_a = crate::camera::Camera::look_at(320.0, 180.0, Vec3::ZERO, Vec3::NEG_Z);
+    let cam_b = crate::camera::Camera::look_at(
+        320.0,
+        180.0,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, -1.0),
+    );
+    let vp_a = vulkan_clip_matrix()
+        * Mat4::from_cols_array_2d(&cam_a.projection_matrix)
+        * Mat4::from_cols_array_2d(&cam_a.modelview_matrix);
+    let vp_b = vulkan_clip_matrix()
+        * Mat4::from_cols_array_2d(&cam_b.projection_matrix)
+        * Mat4::from_cols_array_2d(&cam_b.modelview_matrix);
+    let inv_a = vp_a.inverse();
+    let v_zero = compute_camera_velocity_uv([0.5, 0.5], 0.5, &inv_a, &vp_a);
+    assert!(v_zero[0].abs() < 1e-4 && v_zero[1].abs() < 1e-4);
+    let v_move = compute_camera_velocity_uv([0.5, 0.5], 0.5, &inv_a, &vp_b);
+    assert!(v_move[0].abs() > 1e-3);
 }
 
 #[test]

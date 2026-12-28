@@ -54,7 +54,6 @@ struct FrameUniforms {
     float4x4 invViewProj;
     // x = local lights enabled, y = active light count
     float4 lightParams;
-    LightUniforms lights[16];
     // xyz = probe position, w = probe radius (0 disables probe blending;
     // the Metal backend has no probe capture yet and always uploads 0)
     float4 probePosition;
@@ -68,7 +67,7 @@ struct DrawBlock {
     float4 diffuse;       // offset 128 (rgb = diffuse, a = hasCustomTexture)
 };
 
-// Mirrors renderer.rs `MaterialUniforms` (96 bytes).
+// Mirrors renderer.rs `MaterialUniforms` (144 bytes).
 struct MaterialUniforms {
     // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
     float4 pbrParams;
@@ -82,6 +81,12 @@ struct MaterialUniforms {
     float4 emissiveParams;
     // x = hasAo, y = aoStrength, zw = reserved
     float4 aoParams;
+    // x = clearcoatFactor, y = clearcoatRoughness, z = hasClearcoatNormal, w = reserved (B-142)
+    float4 clearcoatParams;
+    // rgb = sheenColor, w = sheenRoughness (B-142)
+    float4 sheenParams;
+    // x = transmissionFactor, y = ior (default 1.5), zw = reserved (B-142)
+    float4 transmissionParams;
 };
 
 struct VertexOut {
@@ -170,36 +175,142 @@ static float3 fresnelSchlick(float cosTheta, float3 F0) {
 // as the sun. Attenuation is inverse-square with a smooth range cutoff.
 // When Forward+ per-object culling is active (lightParams.w > 0.5) the shader
 // iterates only the light indices listed in the per-draw `lightList` buffer.
+static float3 decodeOctahedralDir(float2 oct) {
+    float2 p = oct;
+    float z = 1.0 - abs(p.x) - abs(p.y);
+    if (z < 0.0) {
+        float2 oldP = p;
+        p.x = (1.0 - abs(oldP.y)) * (oldP.x >= 0.0 ? 1.0 : -1.0);
+        p.y = (1.0 - abs(oldP.x)) * (oldP.y >= 0.0 ? 1.0 : -1.0);
+    }
+    float3 v = float3(p, z);
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-12) ? (v * rsqrt(lenSq)) : float3(1.0, 0.0, 0.0);
+}
+
+static float3 evaluateAreaLight(
+    device const LightUniforms& light, float3 N, float3 V, float3 albedo,
+    float roughness, float metallic, float3 worldPos, float3 F0, float range, float ltype)
+{
+    float3 center = light.position.xyz;
+    float3 axis = light.direction.xyz;
+    float aLenSq = dot(axis, axis);
+    axis = (aLenSq > 1e-12) ? (axis * rsqrt(aLenSq)) : float3(0.0, -1.0, 0.0);
+    float3 R = reflect(-V, N);
+    float alpha = max(roughness * roughness, 0.0016);
+    float3 diffusePt;
+    float3 specPt;
+    float effRadius;
+    float facing = 1.0;
+
+    if (ltype < 2.5) {
+        float hw = max(light.spot.x, 0.0);
+        float hh = max(light.spot.y, 0.0);
+        float3 right = decodeOctahedralDir(light.spot.zw);
+        right = right - axis * dot(right, axis);
+        float rLenSq = dot(right, right);
+        if (rLenSq <= 1e-12) {
+            float3 fb = (abs(axis.x) < 0.9) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+            right = fb - axis * dot(fb, axis);
+            rLenSq = dot(right, right);
+        }
+        right *= rsqrt(max(rLenSq, 1e-12));
+        float3 up = normalize(cross(axis, right));
+        float3 d = worldPos - center;
+        diffusePt = center + right * clamp(dot(d, right), -hw, hw) + up * clamp(dot(d, up), -hh, hh);
+        float rDotN = dot(R, axis);
+        if (abs(rDotN) > 1e-4) {
+            float t = dot(center - worldPos, axis) / rDotN;
+            if (t > 0.0) {
+                float3 hit = worldPos + R * t - center;
+                specPt = center + right * clamp(dot(hit, right), -hw, hw) + up * clamp(dot(hit, up), -hh, hh);
+            } else {
+                specPt = diffusePt;
+            }
+        } else {
+            specPt = diffusePt;
+        }
+        float3 toDiff = diffusePt - worldPos;
+        facing = smoothstep(0.0, 0.08, dot(axis, -toDiff / max(length(toDiff), 1e-4)));
+        effRadius = sqrt(max(hw * hh, 1e-6));
+    } else {
+        float hl = max(light.spot.x, 0.0);
+        float rad = max(light.spot.y, 0.0);
+        float3 p0 = center - axis * hl;
+        float3 seg = axis * (2.0 * hl);
+        float segLenSq = dot(seg, seg);
+        float tDiff = (segLenSq > 1e-12) ? clamp(dot(worldPos - p0, seg) / segLenSq, 0.0, 1.0) : 0.5;
+        diffusePt = p0 + seg * tDiff;
+        float3 L0 = p0 - worldPos;
+        float rDotLd = dot(R, seg);
+        float tSpec = clamp((dot(R, L0) * rDotLd - dot(L0, seg)) / max(segLenSq - rDotLd * rDotLd, 1e-6), 0.0, 1.0);
+        float3 closestOnSeg = L0 + seg * tSpec;
+        float3 centerToRay = dot(closestOnSeg, R) * R - closestOnSeg;
+        specPt = worldPos + closestOnSeg + centerToRay * clamp(rad / max(length(centerToRay), 1e-4), 0.0, 1.0);
+        effRadius = rad + 0.25 * hl;
+    }
+
+    float3 toDiff = diffusePt - worldPos;
+    float distDiff = max(length(toDiff), 1e-4);
+    float3 Ld = toDiff / distDiff;
+    float cutoff = saturate(1.0 - pow(distDiff / range, 4.0));
+    float attenuation = cutoff * cutoff / max(distDiff * distDiff, 1e-4);
+    if (attenuation <= 0.0 || facing <= 0.0) { return float3(0.0); }
+    float3 toSpec = specPt - worldPos;
+    float distSpec = max(length(toSpec), 1e-4);
+    float3 Ls = toSpec / distSpec;
+    float alphaPrime = clamp(alpha + effRadius / (2.0 * distSpec), 0.0, 1.0);
+    float normFactor = alpha / max(alphaPrime, 1e-4);
+    normFactor *= normFactor;
+    float3 Hs = normalize(V + Ls);
+    float NdotLd = max(dot(N, Ld), 0.0);
+    float NdotLs = max(dot(N, Ls), 0.0);
+    float NdotV = max(dot(N, V), 0.0);
+    float NDF = distributionGGX(N, Hs, roughness) * normFactor;
+    float G = geometrySmith(N, V, Ls, roughness);
+    float3 F = fresnelSchlick(max(dot(Hs, V), 0.0), F0);
+    float3 kD = (float3(1.0) - F) * (1.0 - metallic);
+    float3 specular = (NDF * G * F) / (4.0 * NdotV * NdotLs + 0.0001);
+    float3 radiance = light.color.rgb * light.color.w * attenuation * facing;
+    return (kD * albedo / PI * NdotLd + specular * NdotLs) * radiance;
+}
+
 static float3 localLights(
     float3 N, float3 V, float3 albedo, float roughness, float metallic,
     constant FrameUniforms& uniforms, float3 fragWorldPos,
-    device const uint* lightList)
+    device const uint* lightList,
+    device const LightUniforms* lights)
 {
     float3 acc = float3(0.0);
-    if (uniforms.lightParams.x < 0.5) { return acc; }
-    int count = min(int(uniforms.lightParams.y), 16);
+    if (uniforms.lightParams.x < 0.5 || lights == nullptr) { return acc; }
+    int count = min(int(uniforms.lightParams.y), 1024);
     float3 F0 = mix(float3(0.04), albedo, metallic);
-    // Forward+ per-object culling: when lightParams.w > 0.5 and a light list
-    // is bound, iterate only that list ([count, idx0, idx1, ...]); otherwise
-    // iterate every packed light slot.
+    // Forward+ per-object culling (B-086; Vulkan uses Forward3D clustered froxels, B-147):
+    // when lightParams.w > 0.5 and a light list is bound, iterate only that list
+    // ([count, idx0, idx1, ...]); otherwise iterate every packed light slot.
     uint limit = (uniforms.lightParams.w > 0.5 && lightList != nullptr)
-        ? min(lightList[0], (uint)16)
+        ? min(lightList[0], (uint)128)
         : (uint)count;
     for (uint t = 0u; t < limit; ++t) {
         int i = (uniforms.lightParams.w > 0.5 && lightList != nullptr)
             ? (int)lightList[1 + t]
             : (int)t;
-        if (i >= count) { continue; }
-        constant LightUniforms& light = uniforms.lights[i];
+        if (i < 0 || i >= count) { continue; }
+        device const LightUniforms& light = lights[i];
         float range = light.position.w;
         if (range <= 0.0) { continue; }
+        float ltype = light.direction.w;
+        if (ltype > 1.5) {
+            acc += evaluateAreaLight(light, N, V, albedo, roughness, metallic, fragWorldPos, F0, range, ltype);
+            continue;
+        }
         float3 toLight = light.position.xyz - fragWorldPos;
         float dist = max(length(toLight), 1e-4);
         float3 L = toLight / dist;
         float cutoff = saturate(1.0 - pow(dist / range, 4.0));
         float attenuation = cutoff * cutoff / max(dist * dist, 1e-4);
         float spotAtten = 1.0;
-        if (light.direction.w > 0.5) {
+        if (ltype > 0.5) {
             float cosAngle = dot(-L, light.direction.xyz);
             spotAtten = smoothstep(light.spot.y, light.spot.x, cosAngle);
         }
@@ -279,10 +390,12 @@ fragment half4 quick3d_lit_fragment(
     texture2d<float> sceneHistoryDepth [[texture(7)]],
     texture2d<float> emissiveTex [[texture(8)]],
     texture2d<float> aoTex [[texture(9)]],
+    texture2d<float> clearcoatNormalTex [[texture(10)]],
     sampler diffuseSampler [[sampler(0)]],
     sampler shadowSampler [[sampler(1)]],
     sampler skyboxSampler [[sampler(2)]],
-    device const uint* lightList [[buffer(6)]])
+    device const uint* lightList [[buffer(6)]],
+    device const LightUniforms* lights [[buffer(7)]])
 {
     float2 uv = in.uv * matUbo.uvTransform.xy + matUbo.uvTransform.zw;
     float3 matColor = draw.diffuse.rgb;
@@ -368,7 +481,7 @@ fragment half4 quick3d_lit_fragment(
 
     float3 sunRadiance = float3(2.45, 2.38, 2.25);
     float3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
-    Lo += localLights(N, V, albedo, roughness, metallic, uniforms, in.worldPos, lightList);
+    Lo += localLights(N, V, albedo, roughness, metallic, uniforms, in.worldPos, lightList, lights);
     float up = N.y * 0.5 + 0.5;
     float3 skyColor = float3(0.45, 0.62, 0.85);
     float3 groundColor = float3(0.28, 0.25, 0.21);
@@ -428,6 +541,42 @@ fragment half4 quick3d_lit_fragment(
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
     float3 color = (diffuseIBL + specIBL) * ao + Lo + emissive;
+    float clearcoat = clamp(matUbo.clearcoatParams.x, 0.0, 1.0);
+    float clearcoatRoughness = clamp(matUbo.clearcoatParams.y, 0.04, 1.0);
+    float3 sheenColor = max(matUbo.sheenParams.rgb, float3(0.0));
+    float transmission = clamp(matUbo.transmissionParams.x, 0.0, 1.0);
+    float ior = clamp(matUbo.transmissionParams.y, 1.0, 3.0);
+    if (transmission > 0.0) {
+        float3 refrDir = refract(-V, N, 1.0 / ior);
+        if (dot(refrDir, refrDir) < 1e-6) { refrDir = -V; }
+        float3 bgSample = (uniforms.reflectionParams.y > 0.5 && uniforms.reflectionParams.z > 0.5)
+            ? skyboxCubemap.sample(skyboxSampler, refrDir).rgb
+            : mix(groundColor, float3(0.65, 0.80, 0.98), clamp(refrDir.y * 0.5 + 0.5, 0.0, 1.0));
+        float3 transmitted = bgSample * albedo * (1.0 - F_ibl) * (1.0 - metallic) * transmission;
+        color = color * (1.0 - transmission) + transmitted;
+    }
+    if (max(sheenColor.r, max(sheenColor.g, sheenColor.b)) > 1e-4) {
+        float grazing = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.0);
+        color += sheenColor * irradiance * grazing * 0.5;
+    }
+    if (clearcoat > 0.0) {
+        float3 Nc = (nLenSq > 1e-12) ? (in.worldNormal * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+        if (matUbo.clearcoatParams.z > 0.5) {
+            float tLenSq = dot(in.worldTangent.xyz, in.worldTangent.xyz);
+            if (tLenSq > 1e-8) {
+                float3 T = normalize(in.worldTangent.xyz * rsqrt(tLenSq) - Nc * dot(Nc, in.worldTangent.xyz * rsqrt(tLenSq)));
+                float3 B = cross(Nc, T) * (in.worldTangent.w < 0.0 ? -1.0 : 1.0);
+                float3 ccMapN = clearcoatNormalTex.sample(diffuseSampler, uv).xyz * 2.0 - 1.0;
+                Nc = normalize(T * ccMapN.x + B * ccMapN.y + Nc * ccMapN.z);
+            }
+        }
+        float ccF = fresnelSchlick(max(dot(Nc, V), 0.0), float3(0.04)).x * clearcoat;
+        float ccNdotL = max(dot(Nc, L), 0.0);
+        float ccSpec = (distributionGGX(Nc, H, clearcoatRoughness) * geometrySmith(Nc, V, L, clearcoatRoughness) * fresnelSchlick(max(dot(H, V), 0.0), float3(0.04)).x)
+            / (4.0 * max(dot(Nc, V), 0.0) * ccNdotL + 0.0001);
+        float3 ccEnv = skyboxCubemap.sample(skyboxSampler, reflect(-V, Nc)).rgb;
+        color = color * (1.0 - ccF) + float3(ccSpec) * sunRadiance * ccNdotL * clearcoat * (1.0 - shadow) + ccEnv * ccF * (1.0 - clearcoatRoughness * 0.65);
+    }
     if (uniforms.lightParams.z > 0.5) {
         color = acesTonemap(color);
     }

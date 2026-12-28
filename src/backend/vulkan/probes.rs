@@ -148,15 +148,16 @@ impl VulkanState {
                     )
                     .to_cols_array_2d(),
                     light_params: [0.0, 0.0, 0.0, 0.0],
-                    lights: [LightUniforms::default(); MAX_LIGHTS],
                     cascade_light_space: [Mat4::IDENTITY.to_cols_array_2d(); MAX_SHADOW_CASCADES],
                     cascade_splits: [0.0, 0.0, 0.0, 1.0],
                     probe_position: [0.0; 4],
-                    local_shadows: [LocalShadowUniforms::default(); MAX_LIGHTS],
+                    local_shadows: [LocalShadowUniforms::default(); MAX_LOCAL_SHADOW_LIGHTS],
                     dir_light_params: [dir_light_count as f32, primary_dir_idx as f32, 0.0, 0.0],
                     dir_lights,
                     probe_box_min: [0.0; 4],
                     probe_box_max: [0.0; 4],
+                    cluster_params: [0.1, 1000.0, 0.0, 0.0],
+                    decal_params: [0.0; 4],
                 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(

@@ -22,6 +22,7 @@ use crate::scenegraph::{CullBvh, CullScratch, SceneGraph};
 use crate::shader::Shader;
 
 pub(crate) mod batching;
+pub(crate) mod cull;
 mod descriptors;
 mod hdr;
 mod overlay;
@@ -47,6 +48,8 @@ pub use self::batching::{
 };
 use self::descriptors::{
     create_reflection_descriptor_set_layout, create_skin_descriptor_resources,
+    write_cluster_bindings, write_decal_cluster_bindings, write_decal_ssbo_binding,
+    write_light_ssbo_binding,
 };
 pub(crate) use self::swapchain::{
     begin_single_time_commands, copy_buffer, end_single_time_commands, find_memory_type,
@@ -73,6 +76,10 @@ const SSAO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/ssao.c
 const POST_COMPOSITE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_composite.comp.spv"));
 const FXAA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/fxaa.comp.spv"));
+const POST_DOF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_dof.comp.spv"));
+const POST_MOTION_BLUR_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_motion_blur.comp.spv"));
+const POST_LUT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_lut.comp.spv"));
 const VULKAN_OIT_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_oit.frag.spv"));
 
@@ -103,9 +110,9 @@ pub(crate) struct VulkanState {
     /// is still the direct render target.
     hdr_target: bool,
     hdr_format: vk::Format,
-    hdr_color_image: vk::Image,
-    hdr_color_memory: vk::DeviceMemory,
-    hdr_color_view: vk::ImageView,
+    hdr_color_image: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    hdr_color_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    hdr_color_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     tonemapping_enabled: bool,
     tonemap_mode: TonemapMode,
     exposure: f32,
@@ -113,6 +120,11 @@ pub(crate) struct VulkanState {
     ssao_config: SsaoConfig,
     fog_config: FogConfig,
     fxaa_config: FxaaConfig,
+    lut_config: LutConfig,
+    dof_config: DepthOfFieldConfig,
+    motion_blur_config: MotionBlurConfig,
+    prev_view_proj: [Mat4; MAX_FRAMES_IN_FLIGHT],
+    prev_view_proj_valid: [bool; MAX_FRAMES_IN_FLIGHT],
     oit_enabled: bool,
     /// Ordered compositor pass chain (B-091, B-092).
     post_chain: Vec<PassNode>,
@@ -139,18 +151,27 @@ pub(crate) struct VulkanState {
     auto_instancing_enabled: bool,
     auto_instance_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
     auto_instance_capacity: usize,
+    /// GPU compute frustum culling & multi-draw indirect state (B-143).
+    draw_indirect_count_supported: bool,
+    multi_draw_indirect_supported: bool,
+    draw_indirect_first_instance_supported: bool,
+    gpu_culling_enabled: bool,
+    gpu_cull: Option<cull::GpuCullResources>,
+    hiz_culling_enabled: bool,
+    hiz: Option<cull::HizResources>,
+    gpu_cull_objects_scratch: Vec<crate::culling::GpuCullObject>,
     framebuffers: Vec<vk::Framebuffer>,
     overlay_framebuffers: Vec<vk::Framebuffer>,
 
     pub(crate) msaa_samples: vk::SampleCountFlags,
-    msaa_color_image: Option<vk::Image>,
-    msaa_color_memory: Option<vk::DeviceMemory>,
-    msaa_color_view: Option<vk::ImageView>,
+    msaa_color_image: [Option<vk::Image>; MAX_FRAMES_IN_FLIGHT],
+    msaa_color_memory: [Option<vk::DeviceMemory>; MAX_FRAMES_IN_FLIGHT],
+    msaa_color_view: [Option<vk::ImageView>; MAX_FRAMES_IN_FLIGHT],
 
     depth_format: vk::Format,
-    depth_image: vk::Image,
-    depth_memory: vk::DeviceMemory,
-    depth_view: vk::ImageView,
+    depth_image: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    depth_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    depth_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
 
     render_pass: vk::RenderPass,
     overlay_render_pass: vk::RenderPass,
@@ -171,6 +192,7 @@ pub(crate) struct VulkanState {
     image_available_semaphores: [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
     render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: [vk::Fence; MAX_FRAMES_IN_FLIGHT],
+    images_in_flight: Vec<vk::Fence>,
     current_frame: usize,
 
     vertex_buffer: vk::Buffer,
@@ -204,31 +226,31 @@ pub(crate) struct VulkanState {
     retired_textures: [Vec<RetiredTexture>; MAX_FRAMES_IN_FLIGHT],
     retired_materials: [Vec<RetiredMaterial>; MAX_FRAMES_IN_FLIGHT],
 
-    // Shadow resources
+    // Shadow resources (double-buffered for true MAX_FRAMES_IN_FLIGHT=2 overlap, B-145)
     shadow_depth_format: vk::Format,
     shadow_render_pass: vk::RenderPass,
-    shadow_depth_image: vk::Image,
-    shadow_depth_memory: vk::DeviceMemory,
-    shadow_depth_view: vk::ImageView,
-    /// Per-layer 2D views into the cascade array, one framebuffer each.
-    shadow_layer_views: [vk::ImageView; MAX_SHADOW_CASCADES],
+    shadow_depth_image: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    shadow_depth_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    shadow_depth_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    /// Per-layer 2D views into the cascade array, one framebuffer each per frame slot.
+    shadow_layer_views: [[vk::ImageView; MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT],
     shadow_sampler: vk::Sampler,
-    shadow_framebuffers: [vk::Framebuffer; MAX_SHADOW_CASCADES],
+    shadow_framebuffers: [[vk::Framebuffer; MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT],
     shadow_descriptor_set_layout: vk::DescriptorSetLayout,
     shadow_descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
     shadow_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
     shadow_pipeline_double_sided: vk::Pipeline,
 
-    // Local (point/spot) shadow cube-array atlas (B-089)
+    // Local (point/spot) shadow cube-array atlas (B-089, double-buffered for B-145)
     local_light_shadows_enabled: bool,
     local_shadow_depth_format: vk::Format,
-    local_shadow_image: vk::Image,
-    local_shadow_memory: vk::DeviceMemory,
-    local_shadow_cube_view: vk::ImageView,
-    local_shadow_layer_views: Vec<vk::ImageView>,
+    local_shadow_image: [vk::Image; MAX_FRAMES_IN_FLIGHT],
+    local_shadow_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    local_shadow_cube_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+    local_shadow_layer_views: [Vec<vk::ImageView>; MAX_FRAMES_IN_FLIGHT],
     local_shadow_sampler: vk::Sampler,
-    local_shadow_framebuffers: Vec<vk::Framebuffer>,
+    local_shadow_framebuffers: [Vec<vk::Framebuffer>; MAX_FRAMES_IN_FLIGHT],
     local_shadow_layer_capacity: u32,
 
     // Skybox resources
@@ -248,8 +270,8 @@ pub(crate) struct VulkanState {
     dir_light_table: DirectionalLightTable,
     /// Active directional shadow cascade count (1..=3).
     shadow_cascades: u32,
-    last_cascade_count: usize,
-    last_cascade_matrices: [Mat4; MAX_SHADOW_CASCADES],
+    last_cascade_count: [usize; MAX_FRAMES_IN_FLIGHT],
+    last_cascade_matrices: [[Mat4; MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT],
 
     // Hardware ray tracing (Vulkan ray query + BLAS/TLAS)
     ray_tracing: crate::raytracing::VulkanRayTracing,
@@ -270,21 +292,45 @@ pub(crate) struct VulkanState {
     reflection_history_depth_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
     reflection_history_depth_view: [vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     reflection_history_layout_ready: [bool; MAX_FRAMES_IN_FLIGHT],
-    ssr_depth_resolve_image: Option<vk::Image>,
-    ssr_depth_resolve_memory: Option<vk::DeviceMemory>,
-    ssr_depth_resolve_view: Option<vk::ImageView>,
+    ssr_depth_resolve_image: [Option<vk::Image>; MAX_FRAMES_IN_FLIGHT],
+    ssr_depth_resolve_memory: [Option<vk::DeviceMemory>; MAX_FRAMES_IN_FLIGHT],
+    ssr_depth_resolve_view: [Option<vk::ImageView>; MAX_FRAMES_IN_FLIGHT],
 
-    // Forward+ tiled light culling (16x16 screen tiles, GPU compute pass)
+    // Forward3D clustered light culling (16x16 tiles x Z_SLICES logarithmic froxels)
     forward_plus_enabled: bool,
     forward_plus_set_layout: vk::DescriptorSetLayout,
     forward_plus_pool: vk::DescriptorPool,
     forward_plus_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
     forward_plus_pipeline_layout: vk::PipelineLayout,
     forward_plus_pipeline: vk::Pipeline,
+    // Compact cluster grid buffer: uvec2(offset, count) per froxel (8 bytes/cell)
     forward_plus_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
     forward_plus_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
     forward_plus_capacity: [usize; MAX_FRAMES_IN_FLIGHT],
+    // Global cluster light index buffer: data[0] = atomic counter, data[1..] = light indices
+    cluster_indices_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
+    cluster_indices_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
     forward_plus_tiles: (u32, u32),
+
+    // Dynamic point/spot/area light storage buffer (B-141, B-155), bound at set=1 binding=4
+    // for all graphics pipelines and set=0 binding=2 for light culling compute.
+    light_ssbo_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
+    light_ssbo_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
+    light_ssbo_capacity: [usize; MAX_FRAMES_IN_FLIGHT],
+    light_pack_scratch: Vec<LightUniforms>,
+
+    // Deferred/clustered screen-space decals (B-156)
+    decals_enabled: bool,
+    decal_table: DecalTable,
+    decal_ssbo_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
+    decal_ssbo_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
+    decal_ssbo_capacity: [usize; MAX_FRAMES_IN_FLIGHT],
+    decal_grid_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
+    decal_grid_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
+    decal_grid_capacity: [usize; MAX_FRAMES_IN_FLIGHT],
+    decal_indices_buffers: [(vk::Buffer, vk::DeviceMemory); MAX_FRAMES_IN_FLIGHT],
+    decal_indices_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
+    decal_pack_scratch: Vec<DecalUniforms>,
 
     // 4-bone GPU skeletal skinning resources (B-096)
     skin_descriptor_set_layout: vk::DescriptorSetLayout,
@@ -315,10 +361,10 @@ pub(crate) struct VulkanState {
     selected_mesh_indices: Vec<usize>,
     overlay_scratch: Vec<OverlayVertex>,
 
-    shadow_dirty: bool,
+    shadow_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
     swapchain_dirty: bool,
-    last_light_pos: Vec3,
-    last_light_space_matrix: Mat4,
+    last_light_pos: [Vec3; MAX_FRAMES_IN_FLIGHT],
+    last_light_space_matrix: [Mat4; MAX_FRAMES_IN_FLIGHT],
     last_mesh_matrices: Vec<Mat4>,
     last_mesh_normal_cols: Vec<[[f32; 4]; 3]>,
     pub(crate) cached_scene_bounds: BoundingSphere,
@@ -458,12 +504,28 @@ impl VulkanState {
         let msaa_samples = choose_msaa_samples(&dev_props);
         let cube_array_supported = dev_features.image_cube_array == vk::TRUE;
         let independent_blend_supported = dev_features.independent_blend == vk::TRUE;
+        let multi_draw_indirect_supported = dev_features.multi_draw_indirect == vk::TRUE;
+        let draw_indirect_first_instance_supported =
+            dev_features.draw_indirect_first_instance == vk::TRUE;
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(anisotropy_enabled)
             .image_cube_array(cube_array_supported)
-            .independent_blend(independent_blend_supported);
+            .independent_blend(independent_blend_supported)
+            .multi_draw_indirect(multi_draw_indirect_supported)
+            .draw_indirect_first_instance(draw_indirect_first_instance_supported);
         let ray_tracing_supported =
             crate::raytracing::query_ray_tracing_support(&instance, physical_device);
+
+        let mut vulkan12_query = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features2_query =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut vulkan12_query);
+        if dev_props.api_version >= vk::API_VERSION_1_2 {
+            unsafe {
+                instance.get_physical_device_features2(physical_device, &mut features2_query);
+            }
+        }
+        let draw_indirect_count_supported = dev_props.api_version >= vk::API_VERSION_1_2
+            && vulkan12_query.draw_indirect_count == vk::TRUE;
 
         let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
         if ray_tracing_supported {
@@ -472,7 +534,8 @@ impl VulkanState {
             device_extensions.push(ash::khr::ray_query::NAME.as_ptr());
         }
         let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
-            .buffer_device_address(ray_tracing_supported);
+            .buffer_device_address(ray_tracing_supported)
+            .draw_indirect_count(draw_indirect_count_supported);
         let mut as_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure(ray_tracing_supported);
         let mut rq_features =
@@ -481,9 +544,11 @@ impl VulkanState {
             .queue_create_infos(&queue_create_info)
             .enabled_extension_names(&device_extensions)
             .enabled_features(&enabled_features);
+        if dev_props.api_version >= vk::API_VERSION_1_2 {
+            device_create_info = device_create_info.push_next(&mut vulkan12_features);
+        }
         if ray_tracing_supported {
             device_create_info = device_create_info
-                .push_next(&mut vulkan12_features)
                 .push_next(&mut as_features)
                 .push_next(&mut rq_features);
         }
@@ -514,22 +579,45 @@ impl VulkanState {
         let hdr_format = pick_hdr_color_format(&instance, physical_device);
         let hdr_target = hdr_format.is_some() && swapchain_transfer_dst;
         let color_format = hdr_format.unwrap_or(swapchain_format);
-        let (hdr_color_image, hdr_color_memory, hdr_color_view) = create_image_and_view(
-            &instance,
-            physical_device,
-            &device,
-            swapchain_extent,
-            color_format,
-            vk::SampleCountFlags::TYPE_1,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        let mut hdr_color_image = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut hdr_color_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut hdr_color_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut msaa_color_image = [None; MAX_FRAMES_IN_FLIGHT];
+        let mut msaa_color_memory = [None; MAX_FRAMES_IN_FLIGHT];
+        let mut msaa_color_view = [None; MAX_FRAMES_IN_FLIGHT];
+        let depth_format = find_depth_format(&instance, physical_device)?;
+        let mut depth_image = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut depth_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut depth_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut ssr_depth_resolve_image = [None; MAX_FRAMES_IN_FLIGHT];
+        let mut ssr_depth_resolve_memory = [None; MAX_FRAMES_IN_FLIGHT];
+        let mut ssr_depth_resolve_view = [None; MAX_FRAMES_IN_FLIGHT];
+        let depth_usage = if msaa_samples == vk::SampleCountFlags::TYPE_1 {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-        )?;
-        let (msaa_color_image, msaa_color_memory, msaa_color_view) =
+        } else {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        };
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (himg, hmem, hview) = create_image_and_view(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+                color_format,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            hdr_color_image[i] = himg;
+            hdr_color_memory[i] = hmem;
+            hdr_color_view[i] = hview;
             if msaa_samples != vk::SampleCountFlags::TYPE_1 {
-                let (img, mem, view) = create_image_and_view(
+                let (mimg, mmem, mview) = create_image_and_view(
                     &instance,
                     physical_device,
                     &device,
@@ -539,31 +627,24 @@ impl VulkanState {
                     vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     vk::ImageAspectFlags::COLOR,
                 )?;
-                (Some(img), Some(mem), Some(view))
-            } else {
-                (None, None, None)
-            };
-
-        let depth_format = find_depth_format(&instance, physical_device)?;
-        let (depth_image, depth_memory, depth_view) = create_depth_resources(
-            &instance,
-            physical_device,
-            &device,
-            swapchain_extent,
-            depth_format,
-            msaa_samples,
-            if msaa_samples == vk::SampleCountFlags::TYPE_1 {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-            } else {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            },
-        )?;
-
-        let (ssr_depth_resolve_image, ssr_depth_resolve_memory, ssr_depth_resolve_view) =
+                msaa_color_image[i] = Some(mimg);
+                msaa_color_memory[i] = Some(mmem);
+                msaa_color_view[i] = Some(mview);
+            }
+            let (dimg, dmem, dview) = create_depth_resources(
+                &instance,
+                physical_device,
+                &device,
+                swapchain_extent,
+                depth_format,
+                msaa_samples,
+                depth_usage,
+            )?;
+            depth_image[i] = dimg;
+            depth_memory[i] = dmem;
+            depth_view[i] = dview;
             if msaa_samples != vk::SampleCountFlags::TYPE_1 {
-                let (img, mem, view) = create_depth_resources(
+                let (rimg, rmem, rview) = create_depth_resources(
                     &instance,
                     physical_device,
                     &device,
@@ -574,40 +655,61 @@ impl VulkanState {
                         | vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_SRC,
                 )?;
-                (Some(img), Some(mem), Some(view))
-            } else {
-                (None, None, None)
-            };
+                ssr_depth_resolve_image[i] = Some(rimg);
+                ssr_depth_resolve_memory[i] = Some(rmem);
+                ssr_depth_resolve_view[i] = Some(rview);
+            }
+        }
 
         let render_pass =
             create_main_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
         let overlay_render_pass =
             create_overlay_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
-        // With an HDR target the scene resolves into one offscreen image that is
-        // blitted to the swapchain; otherwise each swapchain image is a target.
-        let color_views: Vec<vk::ImageView> = if hdr_target {
-            vec![hdr_color_view]
+        // With an HDR target each frame-in-flight slot owns its own offscreen
+        // target + framebuffer (B-145); otherwise each swapchain image is a target.
+        let mut framebuffers = Vec::new();
+        let mut overlay_framebuffers = Vec::new();
+        if hdr_target {
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                framebuffers.extend(create_framebuffers(
+                    &device,
+                    render_pass,
+                    &[hdr_color_view[i]],
+                    msaa_color_view[i],
+                    depth_view[i],
+                    ssr_depth_resolve_view[i],
+                    swapchain_extent,
+                )?);
+                overlay_framebuffers.extend(create_framebuffers(
+                    &device,
+                    overlay_render_pass,
+                    &[hdr_color_view[i]],
+                    msaa_color_view[i],
+                    depth_view[i],
+                    ssr_depth_resolve_view[i],
+                    swapchain_extent,
+                )?);
+            }
         } else {
-            swapchain_image_views.clone()
-        };
-        let framebuffers = create_framebuffers(
-            &device,
-            render_pass,
-            &color_views,
-            msaa_color_view,
-            depth_view,
-            ssr_depth_resolve_view,
-            swapchain_extent,
-        )?;
-        let overlay_framebuffers = create_framebuffers(
-            &device,
-            overlay_render_pass,
-            &color_views,
-            msaa_color_view,
-            depth_view,
-            ssr_depth_resolve_view,
-            swapchain_extent,
-        )?;
+            framebuffers = create_framebuffers(
+                &device,
+                render_pass,
+                &swapchain_image_views,
+                msaa_color_view[0],
+                depth_view[0],
+                ssr_depth_resolve_view[0],
+                swapchain_extent,
+            )?;
+            overlay_framebuffers = create_framebuffers(
+                &device,
+                overlay_render_pass,
+                &swapchain_image_views,
+                msaa_color_view[0],
+                depth_view[0],
+                ssr_depth_resolve_view[0],
+                swapchain_extent,
+            )?;
+        }
 
         let descriptor_set_layout = create_main_descriptor_set_layout(&device)?;
         let reflection_descriptor_set_layout = create_reflection_descriptor_set_layout(&device)?;
@@ -657,6 +759,7 @@ impl VulkanState {
         let in_flight_fences = [unsafe { device.create_fence(&fence_info, None)? }, unsafe {
             device.create_fence(&fence_info, None)?
         }];
+        let images_in_flight = vec![vk::Fence::null(); swapchain_images.len()];
         let mut render_finished_semaphores = Vec::with_capacity(swapchain_images.len());
         for _ in 0..swapchain_images.len() {
             render_finished_semaphores
@@ -689,17 +792,15 @@ impl VulkanState {
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((pool_texture_cap * 9 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 10 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(16 + MAX_FRAMES_IN_FLIGHT as u32 * 14),
         ];
         if ray_tracing_supported {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(16),
-            );
             pool_sizes.push(
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
@@ -731,22 +832,20 @@ impl VulkanState {
             .max_anisotropy(sampler_config.anisotropy);
         let shared_sampler = unsafe { device.create_sampler(&sampler_info, None)? };
 
-        // Shadow resources
+        // Shadow resources (double-buffered for B-145)
         let shadow_depth_format = depth_format;
         let shadow_render_pass = create_shadow_render_pass(&device, shadow_depth_format)?;
         let shadow_extent = vk::Extent2D {
             width: SHADOW_MAP_SIZE,
             height: SHADOW_MAP_SIZE,
         };
-        let (shadow_depth_image, shadow_depth_memory, shadow_depth_view, shadow_layer_views) =
-            create_shadow_cascade_resources(
-                &instance,
-                physical_device,
-                &device,
-                shadow_extent,
-                shadow_depth_format,
-                MAX_SHADOW_CASCADES as u32,
-            )?;
+        let mut shadow_depth_image = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut shadow_depth_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut shadow_depth_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut shadow_layer_views =
+            [[vk::ImageView::null(); MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT];
+        let mut shadow_framebuffers =
+            [[vk::Framebuffer::null(); MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT];
         let shadow_sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
             .min_filter(vk::Filter::NEAREST)
@@ -760,16 +859,29 @@ impl VulkanState {
             .max_anisotropy(1.0)
             .compare_enable(false);
         let shadow_sampler = unsafe { device.create_sampler(&shadow_sampler_info, None)? };
-        let mut shadow_framebuffers = [vk::Framebuffer::null(); MAX_SHADOW_CASCADES];
-        for (layer, fb) in shadow_framebuffers.iter_mut().enumerate() {
-            let shadow_attachments = [shadow_layer_views[layer]];
-            let shadow_fb_info = vk::FramebufferCreateInfo::default()
-                .render_pass(shadow_render_pass)
-                .attachments(&shadow_attachments)
-                .width(SHADOW_MAP_SIZE)
-                .height(SHADOW_MAP_SIZE)
-                .layers(1);
-            *fb = unsafe { device.create_framebuffer(&shadow_fb_info, None)? };
+        for f in 0..MAX_FRAMES_IN_FLIGHT {
+            let (simg, smem, sview, slayers) = create_shadow_cascade_resources(
+                &instance,
+                physical_device,
+                &device,
+                shadow_extent,
+                shadow_depth_format,
+                MAX_SHADOW_CASCADES as u32,
+            )?;
+            shadow_depth_image[f] = simg;
+            shadow_depth_memory[f] = smem;
+            shadow_depth_view[f] = sview;
+            shadow_layer_views[f] = slayers;
+            for (layer, fb) in shadow_framebuffers[f].iter_mut().enumerate() {
+                let shadow_attachments = [shadow_layer_views[f][layer]];
+                let shadow_fb_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(shadow_render_pass)
+                    .attachments(&shadow_attachments)
+                    .width(SHADOW_MAP_SIZE)
+                    .height(SHADOW_MAP_SIZE)
+                    .layers(1);
+                *fb = unsafe { device.create_framebuffer(&shadow_fb_info, None)? };
+            }
         }
 
         let (
@@ -805,13 +917,14 @@ impl VulkanState {
         let local_shadow_sampler =
             unsafe { device.create_sampler(&local_shadow_sampler_info, None)? };
         // Binding 7 must never hold a null image view (nullDescriptor is not enabled),
-        // so start with a tiny 1x1 cube placeholder that the lazy atlas replaces.
-        let (
-            local_shadow_image,
-            local_shadow_memory,
-            local_shadow_cube_view,
-            local_shadow_layer_views,
-        ) = create_local_shadow_resources(
+        // so start with tiny 1x1 cube placeholders that the lazy atlas replaces.
+        let mut local_shadow_image = [vk::Image::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut local_shadow_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut local_shadow_cube_view = [vk::ImageView::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut local_shadow_layer_views: [Vec<vk::ImageView>; MAX_FRAMES_IN_FLIGHT] =
+            [Vec::new(), Vec::new()];
+        for f in 0..MAX_FRAMES_IN_FLIGHT {
+            let (limg, lmem, lcview, llviews) = create_local_shadow_resources(
                 &instance,
                 physical_device,
                 &device,
@@ -822,6 +935,11 @@ impl VulkanState {
                 shadow_depth_format,
                 6,
             )?;
+            local_shadow_image[f] = limg;
+            local_shadow_memory[f] = lmem;
+            local_shadow_cube_view[f] = lcview;
+            local_shadow_layer_views[f] = llviews;
+        }
 
         // Skybox resources
         let (skybox_vertex_buffer, skybox_vertex_memory) = upload_device_local_buffer(
@@ -983,6 +1101,189 @@ impl VulkanState {
             skybox_cubemap.view,
             skybox_cubemap.sampler,
         );
+        // Eagerly allocate the dynamic light SSBOs (DEFAULT_LIGHT_CAPACITY = 128)
+        // so set=1 binding=4 and set=0 binding=2 are always valid before frame 0.
+        let mut light_ssbo_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut light_ssbo_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let light_ssbo_capacity = [DEFAULT_LIGHT_CAPACITY; MAX_FRAMES_IN_FLIGHT];
+        let init_light_bytes =
+            (DEFAULT_LIGHT_CAPACITY * std::mem::size_of::<LightUniforms>()) as vk::DeviceSize;
+        let mut cluster_indices_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut cluster_indices_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let mut forward_plus_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut forward_plus_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let init_grid_bytes = (64usize * 8) as vk::DeviceSize;
+        let init_idx_bytes =
+            ((1 + crate::forward_plus::MAX_CLUSTER_INDICES) * std::mem::size_of::<u32>())
+                as vk::DeviceSize;
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (lbuf, lmem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_light_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let lmapped = unsafe {
+                device.map_memory(lmem, 0, init_light_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(lmapped, 0, init_light_bytes as usize);
+            }
+            light_ssbo_buffers[i] = (lbuf, lmem);
+            light_ssbo_mapped[i] = lmapped;
+            write_light_ssbo_binding(
+                &device,
+                reflection_descriptor_sets[i],
+                forward_plus_sets[i],
+                lbuf,
+            );
+
+            let (gbuf, gmem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_grid_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let gmapped = unsafe {
+                device.map_memory(gmem, 0, init_grid_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(gmapped, 0, init_grid_bytes as usize);
+                // Sentinel: disabled until first Forward3D dispatch fills the grid.
+                let header = std::slice::from_raw_parts_mut(gmapped.cast::<u32>(), 2);
+                header[0] = 0;
+                header[1] = u32::MAX;
+            }
+            forward_plus_buffers[i] = (gbuf, gmem);
+            forward_plus_mapped[i] = gmapped;
+
+            let (ibuf, imem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_idx_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let imapped = unsafe {
+                device.map_memory(imem, 0, init_idx_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(imapped, 0, init_idx_bytes as usize);
+            }
+            cluster_indices_buffers[i] = (ibuf, imem);
+            cluster_indices_mapped[i] = imapped;
+
+            write_cluster_bindings(
+                &device,
+                reflection_descriptor_sets[i],
+                forward_plus_sets[i],
+                gbuf,
+                ibuf,
+            );
+            let ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(frame_ubo_buffers[i])
+                .offset(0)
+                .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
+            let ubo_write = [vk::WriteDescriptorSet::default()
+                .dst_set(forward_plus_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ubo_info)];
+            unsafe { device.update_descriptor_sets(&ubo_write, &[]) };
+        }
+        // Eagerly allocate double-buffered decal SSBOs and cluster buffers (B-156).
+        let mut decal_ssbo_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut decal_ssbo_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let decal_ssbo_capacity = [DEFAULT_DECAL_CAPACITY; MAX_FRAMES_IN_FLIGHT];
+        let init_decal_bytes =
+            (DEFAULT_DECAL_CAPACITY * std::mem::size_of::<DecalUniforms>()) as vk::DeviceSize;
+        let mut decal_grid_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut decal_grid_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let mut decal_indices_buffers =
+            [(vk::Buffer::null(), vk::DeviceMemory::null()); MAX_FRAMES_IN_FLIGHT];
+        let mut decal_indices_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        let init_decal_idx_bytes =
+            ((1 + crate::forward_plus::MAX_DECAL_CLUSTER_INDICES) * std::mem::size_of::<u32>())
+                as vk::DeviceSize;
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let (dbuf, dmem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_decal_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let dmapped = unsafe {
+                device.map_memory(dmem, 0, init_decal_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(dmapped, 0, init_decal_bytes as usize);
+            }
+            decal_ssbo_buffers[i] = (dbuf, dmem);
+            decal_ssbo_mapped[i] = dmapped;
+            write_decal_ssbo_binding(
+                &device,
+                reflection_descriptor_sets[i],
+                forward_plus_sets[i],
+                dbuf,
+            );
+
+            let (dgbuf, dgmem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_grid_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let dgmapped = unsafe {
+                device.map_memory(dgmem, 0, init_grid_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(dgmapped, 0, init_grid_bytes as usize);
+                let header = std::slice::from_raw_parts_mut(dgmapped.cast::<u32>(), 2);
+                header[0] = 0;
+                header[1] = u32::MAX;
+            }
+            decal_grid_buffers[i] = (dgbuf, dgmem);
+            decal_grid_mapped[i] = dgmapped;
+
+            let (dibuf, dimem) = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                init_decal_idx_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let dimapped = unsafe {
+                device.map_memory(dimem, 0, init_decal_idx_bytes, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(dimapped, 0, init_decal_idx_bytes as usize);
+            }
+            decal_indices_buffers[i] = (dibuf, dimem);
+            decal_indices_mapped[i] = dimapped;
+
+            write_decal_cluster_bindings(
+                &device,
+                reflection_descriptor_sets[i],
+                forward_plus_sets[i],
+                dgbuf,
+                dibuf,
+            );
+        }
         {
             let cmd = begin_single_time_commands(&device, command_pool)?;
             let mut barriers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * 2);
@@ -1146,12 +1447,12 @@ impl VulkanState {
             descriptor_pool,
             descriptor_set_layout,
             shared_sampler,
-            shadow_depth_view,
+            &shadow_depth_view,
             shadow_sampler,
             default_normal_view,
             default_material_ubo,
             &frame_ubo_buffers,
-            local_shadow_cube_view,
+            &local_shadow_cube_view,
             local_shadow_sampler,
             &texture_inputs,
             &texture_color_spaces,
@@ -1185,6 +1486,10 @@ impl VulkanState {
                 height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
                 emissive_slot: lookup(&mat.emissive_texname, TextureColorSpace::Srgb),
                 ao_slot: lookup(&mat.ao_texname, TextureColorSpace::Linear),
+                clearcoat_normal_slot: lookup(
+                    &mat.clearcoat_normal_texname,
+                    TextureColorSpace::Linear,
+                ),
                 parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
@@ -1195,6 +1500,12 @@ impl VulkanState {
                 uv_offset: mat.uv_offset,
                 emissive_factor: mat.emissive_factor,
                 unlit: mat.unlit,
+                clearcoat_factor: mat.clearcoat_factor,
+                clearcoat_roughness: mat.clearcoat_roughness,
+                sheen_color: mat.sheen_color,
+                sheen_roughness: mat.sheen_roughness,
+                transmission_factor: mat.transmission_factor,
+                ior: mat.ior,
             };
             let mat_uniforms = resolved.to_uniforms();
             let (ubo_buffer, ubo_memory) = upload_device_local_buffer(
@@ -1248,6 +1559,12 @@ impl VulkanState {
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(white_view);
+            let clearcoat_normal_view = resolved
+                .clearcoat_normal_slot
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(default_normal_view);
 
             let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
             let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -1259,7 +1576,7 @@ impl VulkanState {
                 &device,
                 &descriptor_sets,
                 shared_sampler,
-                shadow_depth_view,
+                &shadow_depth_view,
                 shadow_sampler,
                 albedo_view,
                 normal_view,
@@ -1268,9 +1585,10 @@ impl VulkanState {
                 height_view,
                 emissive_view,
                 ao_view,
+                clearcoat_normal_view,
                 &frame_ubo_buffers,
                 ubo_buffer,
-                local_shadow_cube_view,
+                &local_shadow_cube_view,
                 local_shadow_sampler,
             );
             materials.push(Some(VulkanMaterial {
@@ -1285,6 +1603,7 @@ impl VulkanState {
                     height_view,
                     emissive_view,
                     ao_view,
+                    clearcoat_normal_view,
                 ],
             }));
         }
@@ -1345,16 +1664,21 @@ impl VulkanState {
         let visible_meshes = Vec::with_capacity(scene.meshes.len());
 
         let post_resources = if hdr_target {
-            let depth_src_view = ssr_depth_resolve_view.unwrap_or(depth_view);
+            let depth_src_views = [
+                ssr_depth_resolve_view[0].unwrap_or(depth_view[0]),
+                ssr_depth_resolve_view[1].unwrap_or(depth_view[1]),
+            ];
             PostProcessResources::create(
                 &instance,
                 physical_device,
                 &device,
+                command_pool,
+                graphics_queue,
                 swapchain_extent,
                 color_format,
                 depth_format,
-                hdr_color_view,
-                depth_src_view,
+                &hdr_color_view,
+                &depth_src_views,
                 pipeline_layout,
                 &shader.vertex_spv,
             )
@@ -1362,6 +1686,27 @@ impl VulkanState {
         } else {
             None
         };
+
+        let gpu_cull = cull::GpuCullResources::create(
+            &instance,
+            physical_device,
+            &device,
+            command_pool,
+            graphics_queue,
+        )
+        .ok();
+        let hiz_depth_views = [
+            ssr_depth_resolve_view[0].unwrap_or(depth_view[0]),
+            ssr_depth_resolve_view[1].unwrap_or(depth_view[1]),
+        ];
+        let hiz = cull::HizResources::create(
+            &instance,
+            physical_device,
+            &device,
+            swapchain_extent,
+            &hiz_depth_views,
+        )
+        .ok();
 
         let initial_perm_key = crate::shader::ShaderPermutationKey::new(0, 1, false, true);
         let mut shader_permutation_cache =
@@ -1408,6 +1753,11 @@ impl VulkanState {
                 ssao_config: SsaoConfig::default(),
                 fog_config: FogConfig::default(),
                 fxaa_config: FxaaConfig::default(),
+                lut_config: LutConfig::default(),
+                dof_config: DepthOfFieldConfig::default(),
+                motion_blur_config: MotionBlurConfig::default(),
+                prev_view_proj: [Mat4::IDENTITY; MAX_FRAMES_IN_FLIGHT],
+                prev_view_proj_valid: [false; MAX_FRAMES_IN_FLIGHT],
                 oit_enabled: false,
                 post_chain: default_post_chain(),
                 post_resources,
@@ -1433,6 +1783,14 @@ impl VulkanState {
                     std::ptr::null_mut(),
                 ); MAX_FRAMES_IN_FLIGHT],
                 auto_instance_capacity: 0,
+                draw_indirect_count_supported,
+                multi_draw_indirect_supported,
+                draw_indirect_first_instance_supported,
+                gpu_culling_enabled: true,
+                gpu_cull,
+                hiz_culling_enabled: true,
+                hiz,
+                gpu_cull_objects_scratch: Vec::new(),
                 mesh_bounds: scene.meshes.iter().map(|m| (m.center, m.radius)).collect(),
                 mesh_lod_ranges: mesh_ranges
                     .iter()
@@ -1465,6 +1823,7 @@ impl VulkanState {
                 image_available_semaphores,
                 render_finished_semaphores,
                 in_flight_fences,
+                images_in_flight,
                 current_frame: 0,
                 vertex_buffer,
                 vertex_memory,
@@ -1506,8 +1865,8 @@ impl VulkanState {
                 light_table: LightTable::with_capacity(MAX_LIGHTS),
                 dir_light_table: DirectionalLightTable::with_default_sun(),
                 shadow_cascades: 3,
-                last_cascade_count: 0,
-                last_cascade_matrices: [Mat4::IDENTITY; MAX_SHADOW_CASCADES],
+                last_cascade_count: [0; MAX_FRAMES_IN_FLIGHT],
+                last_cascade_matrices: [[Mat4::IDENTITY; MAX_SHADOW_CASCADES]; MAX_FRAMES_IN_FLIGHT],
                 shadow_descriptor_set_layout,
                 shadow_descriptor_sets,
                 shadow_pipeline_layout,
@@ -1520,7 +1879,7 @@ impl VulkanState {
                 local_shadow_cube_view,
                 local_shadow_layer_views,
                 local_shadow_sampler,
-                local_shadow_framebuffers: Vec::new(),
+                local_shadow_framebuffers: [Vec::new(), Vec::new()],
                 local_shadow_layer_capacity: 0,
                 skybox_vertex_buffer,
                 skybox_vertex_memory,
@@ -1558,13 +1917,27 @@ impl VulkanState {
                 forward_plus_sets,
                 forward_plus_pipeline_layout,
                 forward_plus_pipeline,
-                forward_plus_buffers: [
-                    (vk::Buffer::null(), vk::DeviceMemory::null()),
-                    (vk::Buffer::null(), vk::DeviceMemory::null()),
-                ],
-                forward_plus_mapped: [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT],
-                forward_plus_capacity: [0; MAX_FRAMES_IN_FLIGHT],
+                forward_plus_buffers,
+                forward_plus_mapped,
+                forward_plus_capacity: [init_grid_bytes as usize; MAX_FRAMES_IN_FLIGHT],
+                cluster_indices_buffers,
+                cluster_indices_mapped,
                 forward_plus_tiles: (1, 1),
+                light_ssbo_buffers,
+                light_ssbo_mapped,
+                light_ssbo_capacity,
+                light_pack_scratch: Vec::with_capacity(DEFAULT_LIGHT_CAPACITY),
+                decals_enabled: true,
+                decal_table: DecalTable::with_capacity(MAX_DECALS),
+                decal_ssbo_buffers,
+                decal_ssbo_mapped,
+                decal_ssbo_capacity,
+                decal_grid_buffers,
+                decal_grid_mapped,
+                decal_grid_capacity: [init_grid_bytes as usize; MAX_FRAMES_IN_FLIGHT],
+                decal_indices_buffers,
+                decal_indices_mapped,
+                decal_pack_scratch: Vec::with_capacity(DEFAULT_DECAL_CAPACITY),
                 skin_descriptor_set_layout,
                 skin_descriptor_pool,
                 skin_descriptor_sets,
@@ -1590,10 +1963,10 @@ impl VulkanState {
                 overlay_batch: OverlayBatch::new(),
                 selected_mesh_indices: Vec::new(),
                 overlay_scratch: Vec::new(),
-                shadow_dirty: true,
+                shadow_dirty: [true; MAX_FRAMES_IN_FLIGHT],
                 swapchain_dirty: false,
-                last_light_pos: Vec3::ZERO,
-                last_light_space_matrix: Mat4::IDENTITY,
+                last_light_pos: [Vec3::ZERO; MAX_FRAMES_IN_FLIGHT],
+                last_light_space_matrix: [Mat4::IDENTITY; MAX_FRAMES_IN_FLIGHT],
                 last_mesh_matrices: initial_matrices,
                 last_mesh_normal_cols: initial_normal_cols,
                 cached_scene_bounds: BoundingSphere {
@@ -1634,26 +2007,28 @@ impl VulkanState {
             for &iv in &self.swapchain_image_views {
                 self.device.destroy_image_view(iv, None);
             }
-            if let Some(view) = self.msaa_color_view.take() {
-                self.device.destroy_image_view(view, None);
-            }
-            if let Some(img) = self.msaa_color_image.take() {
-                self.device.destroy_image(img, None);
-            }
-            if let Some(mem) = self.msaa_color_memory.take() {
-                self.device.free_memory(mem, None);
-            }
-            self.device.destroy_image_view(self.depth_view, None);
-            self.device.destroy_image(self.depth_image, None);
-            self.device.free_memory(self.depth_memory, None);
-            if let Some(view) = self.ssr_depth_resolve_view.take() {
-                self.device.destroy_image_view(view, None);
-            }
-            if let Some(img) = self.ssr_depth_resolve_image.take() {
-                self.device.destroy_image(img, None);
-            }
-            if let Some(mem) = self.ssr_depth_resolve_memory.take() {
-                self.device.free_memory(mem, None);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                if let Some(view) = self.msaa_color_view[i].take() {
+                    self.device.destroy_image_view(view, None);
+                }
+                if let Some(img) = self.msaa_color_image[i].take() {
+                    self.device.destroy_image(img, None);
+                }
+                if let Some(mem) = self.msaa_color_memory[i].take() {
+                    self.device.free_memory(mem, None);
+                }
+                self.device.destroy_image_view(self.depth_view[i], None);
+                self.device.destroy_image(self.depth_image[i], None);
+                self.device.free_memory(self.depth_memory[i], None);
+                if let Some(view) = self.ssr_depth_resolve_view[i].take() {
+                    self.device.destroy_image_view(view, None);
+                }
+                if let Some(img) = self.ssr_depth_resolve_image[i].take() {
+                    self.device.destroy_image(img, None);
+                }
+                if let Some(mem) = self.ssr_depth_resolve_memory[i].take() {
+                    self.device.free_memory(mem, None);
+                }
             }
         }
         self.destroy_reflection_history();
@@ -1690,6 +2065,7 @@ impl VulkanState {
         self.swapchain_format = format;
         self.swapchain_extent = extent;
         self.swapchain_image_layouts = vec![vk::ImageLayout::UNDEFINED; images.len()];
+        self.images_in_flight = vec![vk::Fence::null(); images.len()];
         self.swapchain_images = images;
         self.swapchain_transfer_src = transfer_src;
         // HDR targeting is decided once at surface creation; surface usage flags
@@ -1701,117 +2077,157 @@ impl VulkanState {
             &self.swapchain_images,
             self.swapchain_format,
         )?;
-        if self.hdr_target {
-            unsafe {
-                self.device.destroy_image_view(self.hdr_color_view, None);
-                self.device.destroy_image(self.hdr_color_image, None);
-                self.device.free_memory(self.hdr_color_memory, None);
-            }
-            let (img, mem, view) = create_image_and_view(
-                &self.instance,
-                self.physical_device,
-                &self.device,
-                self.swapchain_extent,
-                self.hdr_format,
-                vk::SampleCountFlags::TYPE_1,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::SAMPLED,
-                vk::ImageAspectFlags::COLOR,
-            )?;
-            self.hdr_color_image = img;
-            self.hdr_color_memory = mem;
-            self.hdr_color_view = view;
-        }
-
-        if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
-            let (img, mem, view) = create_image_and_view(
-                &self.instance,
-                self.physical_device,
-                &self.device,
-                self.swapchain_extent,
-                self.hdr_format,
-                self.msaa_samples,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                vk::ImageAspectFlags::COLOR,
-            )?;
-            self.msaa_color_image = Some(img);
-            self.msaa_color_memory = Some(mem);
-            self.msaa_color_view = Some(view);
-        }
-
-        let (depth_image, depth_memory, depth_view) = create_depth_resources(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            self.swapchain_extent,
-            self.depth_format,
-            self.msaa_samples,
-            if self.msaa_samples == vk::SampleCountFlags::TYPE_1 {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-            } else {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            },
-        )?;
-        self.depth_image = depth_image;
-        self.depth_memory = depth_memory;
-        self.depth_view = depth_view;
         self.destroy_reflection_history();
-        if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
-            let (img, mem, view) = create_depth_resources(
+        let depth_usage = if self.msaa_samples == vk::SampleCountFlags::TYPE_1 {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+        } else {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        };
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            if self.hdr_target {
+                unsafe {
+                    if self.hdr_color_view[i] != vk::ImageView::null() {
+                        self.device.destroy_image_view(self.hdr_color_view[i], None);
+                    }
+                    if self.hdr_color_image[i] != vk::Image::null() {
+                        self.device.destroy_image(self.hdr_color_image[i], None);
+                    }
+                    if self.hdr_color_memory[i] != vk::DeviceMemory::null() {
+                        self.device.free_memory(self.hdr_color_memory[i], None);
+                    }
+                }
+                let (img, mem, view) = create_image_and_view(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.swapchain_extent,
+                    self.hdr_format,
+                    vk::SampleCountFlags::TYPE_1,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                self.hdr_color_image[i] = img;
+                self.hdr_color_memory[i] = mem;
+                self.hdr_color_view[i] = view;
+            }
+            if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                let (img, mem, view) = create_image_and_view(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.swapchain_extent,
+                    self.hdr_format,
+                    self.msaa_samples,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                self.msaa_color_image[i] = Some(img);
+                self.msaa_color_memory[i] = Some(mem);
+                self.msaa_color_view[i] = Some(view);
+            }
+            let (dimg, dmem, dview) = create_depth_resources(
                 &self.instance,
                 self.physical_device,
                 &self.device,
                 self.swapchain_extent,
                 self.depth_format,
-                vk::SampleCountFlags::TYPE_1,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC,
+                self.msaa_samples,
+                depth_usage,
             )?;
-            self.ssr_depth_resolve_image = Some(img);
-            self.ssr_depth_resolve_memory = Some(mem);
-            self.ssr_depth_resolve_view = Some(view);
+            self.depth_image[i] = dimg;
+            self.depth_memory[i] = dmem;
+            self.depth_view[i] = dview;
+            if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                let (rimg, rmem, rview) = create_depth_resources(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.swapchain_extent,
+                    self.depth_format,
+                    vk::SampleCountFlags::TYPE_1,
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                self.ssr_depth_resolve_image[i] = Some(rimg);
+                self.ssr_depth_resolve_memory[i] = Some(rmem);
+                self.ssr_depth_resolve_view[i] = Some(rview);
+            }
         }
         self.create_reflection_history()?;
-        let color_views: Vec<vk::ImageView> = if self.hdr_target {
-            vec![self.hdr_color_view]
+        self.framebuffers.clear();
+        self.overlay_framebuffers.clear();
+        if self.hdr_target {
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                self.framebuffers.extend(create_framebuffers(
+                    &self.device,
+                    self.render_pass,
+                    &[self.hdr_color_view[i]],
+                    self.msaa_color_view[i],
+                    self.depth_view[i],
+                    self.ssr_depth_resolve_view[i],
+                    self.swapchain_extent,
+                )?);
+                self.overlay_framebuffers.extend(create_framebuffers(
+                    &self.device,
+                    self.overlay_render_pass,
+                    &[self.hdr_color_view[i]],
+                    self.msaa_color_view[i],
+                    self.depth_view[i],
+                    self.ssr_depth_resolve_view[i],
+                    self.swapchain_extent,
+                )?);
+            }
         } else {
-            self.swapchain_image_views.clone()
-        };
-        self.framebuffers = create_framebuffers(
-            &self.device,
-            self.render_pass,
-            &color_views,
-            self.msaa_color_view,
-            self.depth_view,
-            self.ssr_depth_resolve_view,
-            self.swapchain_extent,
-        )?;
-        self.overlay_framebuffers = create_framebuffers(
-            &self.device,
-            self.overlay_render_pass,
-            &color_views,
-            self.msaa_color_view,
-            self.depth_view,
-            self.ssr_depth_resolve_view,
-            self.swapchain_extent,
-        )?;
+            self.framebuffers = create_framebuffers(
+                &self.device,
+                self.render_pass,
+                &self.swapchain_image_views,
+                self.msaa_color_view[0],
+                self.depth_view[0],
+                self.ssr_depth_resolve_view[0],
+                self.swapchain_extent,
+            )?;
+            self.overlay_framebuffers = create_framebuffers(
+                &self.device,
+                self.overlay_render_pass,
+                &self.swapchain_image_views,
+                self.msaa_color_view[0],
+                self.depth_view[0],
+                self.ssr_depth_resolve_view[0],
+                self.swapchain_extent,
+            )?;
+        }
         self.write_reflection_descriptors();
         self.write_probe_descriptor();
+        let depth_src_views = [
+            self.ssr_depth_resolve_view[0].unwrap_or(self.depth_view[0]),
+            self.ssr_depth_resolve_view[1].unwrap_or(self.depth_view[1]),
+        ];
         if let Some(post) = self.post_resources.as_mut() {
-            let depth_src_view = self.ssr_depth_resolve_view.unwrap_or(self.depth_view);
             post.rebuild(
                 &self.instance,
                 self.physical_device,
                 &self.device,
                 self.swapchain_extent,
                 self.hdr_format,
-                self.hdr_color_view,
-                depth_src_view,
+                &self.hdr_color_view,
+                &depth_src_views,
             )?;
+        }
+        if let Some(hiz) = self.hiz.as_mut() {
+            let _ = hiz.rebuild(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.swapchain_extent,
+                &depth_src_views,
+            );
         }
 
         Ok(true)
@@ -1821,25 +2237,28 @@ impl VulkanState {
     /// frame; callers are expected to have waited for device idle).
     fn destroy_local_shadow_resources(&mut self) {
         unsafe {
-            for fb in self.local_shadow_framebuffers.drain(..) {
-                if fb != vk::Framebuffer::null() {
-                    self.device.destroy_framebuffer(fb, None);
+            for f in 0..MAX_FRAMES_IN_FLIGHT {
+                for fb in self.local_shadow_framebuffers[f].drain(..) {
+                    if fb != vk::Framebuffer::null() {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
                 }
-            }
-            for view in self.local_shadow_layer_views.drain(..) {
-                self.device.destroy_image_view(view, None);
-            }
-            if self.local_shadow_cube_view != vk::ImageView::null() {
-                self.device.destroy_image_view(self.local_shadow_cube_view, None);
-                self.local_shadow_cube_view = vk::ImageView::null();
-            }
-            if self.local_shadow_image != vk::Image::null() {
-                self.device.destroy_image(self.local_shadow_image, None);
-                self.local_shadow_image = vk::Image::null();
-            }
-            if self.local_shadow_memory != vk::DeviceMemory::null() {
-                self.device.free_memory(self.local_shadow_memory, None);
-                self.local_shadow_memory = vk::DeviceMemory::null();
+                for view in self.local_shadow_layer_views[f].drain(..) {
+                    self.device.destroy_image_view(view, None);
+                }
+                if self.local_shadow_cube_view[f] != vk::ImageView::null() {
+                    self.device
+                        .destroy_image_view(self.local_shadow_cube_view[f], None);
+                    self.local_shadow_cube_view[f] = vk::ImageView::null();
+                }
+                if self.local_shadow_image[f] != vk::Image::null() {
+                    self.device.destroy_image(self.local_shadow_image[f], None);
+                    self.local_shadow_image[f] = vk::Image::null();
+                }
+                if self.local_shadow_memory[f] != vk::DeviceMemory::null() {
+                    self.device.free_memory(self.local_shadow_memory[f], None);
+                    self.local_shadow_memory[f] = vk::DeviceMemory::null();
+                }
             }
         }
         self.local_shadow_layer_capacity = 0;
@@ -1857,52 +2276,71 @@ impl VulkanState {
             width: LOCAL_SHADOW_MAP_SIZE,
             height: LOCAL_SHADOW_MAP_SIZE,
         };
-        let (image, memory, cube_view, layer_views) = create_local_shadow_resources(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            extent,
-            self.local_shadow_depth_format,
-            layers,
-        )?;
-        self.local_shadow_image = image;
-        self.local_shadow_memory = memory;
-        self.local_shadow_cube_view = cube_view;
-        self.local_shadow_layer_views = layer_views;
-        self.local_shadow_layer_capacity = round_local_shadow_layers(layers);
-        for view in &self.local_shadow_layer_views {
-            let fb_info = vk::FramebufferCreateInfo::default()
-                .render_pass(self.shadow_render_pass)
-                .attachments(std::slice::from_ref(view))
-                .width(LOCAL_SHADOW_MAP_SIZE)
-                .height(LOCAL_SHADOW_MAP_SIZE)
-                .layers(1);
-            let fb = unsafe { self.device.create_framebuffer(&fb_info, None)? };
-            self.local_shadow_framebuffers.push(fb);
+        for f in 0..MAX_FRAMES_IN_FLIGHT {
+            let (image, memory, cube_view, layer_views) = create_local_shadow_resources(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                extent,
+                self.local_shadow_depth_format,
+                layers,
+            )?;
+            self.local_shadow_image[f] = image;
+            self.local_shadow_memory[f] = memory;
+            self.local_shadow_cube_view[f] = cube_view;
+            self.local_shadow_layer_views[f] = layer_views;
+            for view in &self.local_shadow_layer_views[f] {
+                let fb_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(self.shadow_render_pass)
+                    .attachments(std::slice::from_ref(view))
+                    .width(LOCAL_SHADOW_MAP_SIZE)
+                    .height(LOCAL_SHADOW_MAP_SIZE)
+                    .layers(1);
+                let fb = unsafe { self.device.create_framebuffer(&fb_info, None)? };
+                self.local_shadow_framebuffers[f].push(fb);
+            }
         }
+        self.local_shadow_layer_capacity = round_local_shadow_layers(layers);
         self.write_local_shadow_descriptors();
         Ok(())
     }
 
     /// Rewrites the `localShadowCube` binding (set 0, binding 7) on every live
-    /// material descriptor set with the current cube-array view + sampler.
+    /// material and texture descriptor set with the per-frame cube-array view + sampler.
     fn write_local_shadow_descriptors(&mut self) {
-        if self.local_shadow_cube_view == vk::ImageView::null() {
+        if self.local_shadow_cube_view[0] == vk::ImageView::null() {
             return;
         }
-        let info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(self.local_shadow_cube_view)
-            .sampler(self.local_shadow_sampler)];
+        let infos = [
+            [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(self.local_shadow_cube_view[0])
+                .sampler(self.local_shadow_sampler)],
+            [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(self.local_shadow_cube_view[1])
+                .sampler(self.local_shadow_sampler)],
+        ];
         let mut writes = Vec::new();
         for slot in self.materials.iter().flatten() {
-            for set in slot.descriptor_sets {
+            for (i, &set) in slot.descriptor_sets.iter().enumerate() {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
                         .dst_binding(LOCAL_SHADOW_BINDING)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&info),
+                        .image_info(&infos[i]),
+                );
+            }
+        }
+        for slot in self.textures.iter().flatten() {
+            for (i, &set) in slot.descriptor_sets.iter().enumerate() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(LOCAL_SHADOW_BINDING)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&infos[i]),
                 );
             }
         }
@@ -2062,7 +2500,7 @@ impl VulkanState {
             self.shadow_pipeline = shadow_pipeline;
             self.shadow_pipeline_double_sided = shadow_pipeline_double_sided;
             self.active_shadow_vert_hash = shadow_vert_hash;
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         }
         if !skybox_unchanged {
             unsafe {
@@ -2193,7 +2631,7 @@ impl VulkanState {
                 &self.device,
                 &tex.descriptor_sets,
                 self.shared_sampler,
-                self.shadow_depth_view,
+                &self.shadow_depth_view,
                 self.shadow_sampler,
                 tex.view,
                 self.default_normal_view,
@@ -2202,9 +2640,10 @@ impl VulkanState {
                 white_view,
                 white_view,
                 white_view,
+                self.default_normal_view,
                 &self.frame_ubo_buffers,
                 self.default_material_ubo,
-                self.local_shadow_cube_view,
+                &self.local_shadow_cube_view,
                 self.local_shadow_sampler,
             );
         }
@@ -2213,7 +2652,7 @@ impl VulkanState {
                 &self.device,
                 &mat.descriptor_sets,
                 self.shared_sampler,
-                self.shadow_depth_view,
+                &self.shadow_depth_view,
                 self.shadow_sampler,
                 mat.views[0],
                 mat.views[1],
@@ -2222,9 +2661,10 @@ impl VulkanState {
                 mat.views[4],
                 mat.views[5],
                 mat.views[6],
+                mat.views[7],
                 &self.frame_ubo_buffers,
                 mat.ubo_buffer,
-                self.local_shadow_cube_view,
+                &self.local_shadow_cube_view,
                 self.local_shadow_sampler,
             );
         }
@@ -2245,31 +2685,34 @@ impl VulkanState {
     }
 
 
-    /// Ensures the per-frame tile light list storage buffer exists and is
-    /// mapped, growing (and rebinding descriptor set `frame`) when the tile
-    /// count grows past the current allocation.
+    /// Ensures the per-frame Forward3D cluster grid storage buffer exists and is
+    /// mapped (`uvec2(offset, count)` = 8 bytes per froxel), growing and rebinding
+    /// both `forward_plus_sets[frame]` and `reflection_descriptor_sets[frame]`.
     fn ensure_forward_plus_buffer(
         &mut self,
         frame: usize,
-        tile_count: usize,
+        froxel_count: usize,
     ) -> Result<*mut u8, RendererError> {
-        let needed = (tile_count * crate::forward_plus::TILE_LIST_STRIDE * 4).max(4);
+        let needed = (froxel_count * 8).max(8);
         if self.forward_plus_capacity[frame] >= needed
             && self.forward_plus_buffers[frame].0 != vk::Buffer::null()
         {
             return Ok(self.forward_plus_mapped[frame]);
         }
         unsafe {
-            if self.forward_plus_buffers[frame].0 != vk::Buffer::null() {
-                self.device.unmap_memory(self.forward_plus_buffers[frame].1);
-                self.device
-                    .destroy_buffer(self.forward_plus_buffers[frame].0, None);
-                self.device
-                    .free_memory(self.forward_plus_buffers[frame].1, None);
+            let (old_buf, old_mem) = self.forward_plus_buffers[frame];
+            if old_buf != vk::Buffer::null() {
+                if !self.forward_plus_mapped[frame].is_null() {
+                    self.device.unmap_memory(old_mem);
+                }
+                self.retired_buffers[frame].push(RetiredBuffer {
+                    buffer: old_buf,
+                    memory: old_mem,
+                });
                 self.forward_plus_buffers[frame] = (vk::Buffer::null(), vk::DeviceMemory::null());
                 self.forward_plus_mapped[frame] = std::ptr::null_mut();
             }
-            let alloc_capacity = needed.max(4096);
+            let alloc_capacity = needed.max(4096).next_power_of_two();
             let (buffer, memory) = create_buffer(
                 &self.instance,
                 self.physical_device,
@@ -2286,30 +2729,193 @@ impl VulkanState {
             )?;
             self.forward_plus_buffers[frame] = (buffer, memory);
             self.forward_plus_mapped[frame] = mapped as *mut u8;
-            let buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(0)
-                .range(alloc_capacity as vk::DeviceSize)];
+            write_cluster_bindings(
+                &self.device,
+                self.reflection_descriptor_sets[frame],
+                self.forward_plus_sets[frame],
+                buffer,
+                self.cluster_indices_buffers[frame].0,
+            );
             let ubo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(self.frame_ubo_buffers[frame])
                 .offset(0)
                 .range(std::mem::size_of::<FrameUniforms>() as vk::DeviceSize)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.forward_plus_sets[frame])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&ubo_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.forward_plus_sets[frame])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffer_info),
-            ];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(self.forward_plus_sets[frame])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ubo_info)];
             self.device.update_descriptor_sets(&writes, &[]);
             self.forward_plus_capacity[frame] = alloc_capacity;
             Ok(self.forward_plus_mapped[frame])
         }
+    }
+
+    /// Ensures the per-frame dynamic light storage buffer fits at least
+    /// `required_lights` entries (starting at `DEFAULT_LIGHT_CAPACITY` and
+    /// growing to the next power of two up to `MAX_LIGHTS`), retiring any
+    /// replaced buffer via `retired_buffers[frame]`.
+    fn ensure_light_ssbo(
+        &mut self,
+        frame: usize,
+        required_lights: usize,
+    ) -> Result<*mut u8, RendererError> {
+        let clamped_req = required_lights.min(MAX_LIGHTS);
+        if self.light_ssbo_capacity[frame] >= clamped_req
+            && self.light_ssbo_buffers[frame].0 != vk::Buffer::null()
+        {
+            return Ok(self.light_ssbo_mapped[frame]);
+        }
+        let new_cap = clamped_req
+            .max(DEFAULT_LIGHT_CAPACITY)
+            .next_power_of_two()
+            .min(MAX_LIGHTS);
+        let new_bytes = (new_cap * std::mem::size_of::<LightUniforms>()) as vk::DeviceSize;
+        let (new_buf, new_mem) = create_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            new_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let new_ptr = unsafe {
+            self.device
+                .map_memory(new_mem, 0, new_bytes, vk::MemoryMapFlags::empty())?
+        } as *mut u8;
+        unsafe {
+            std::ptr::write_bytes(new_ptr, 0, new_bytes as usize);
+        }
+        let (old_buf, old_mem) = self.light_ssbo_buffers[frame];
+        let old_ptr = self.light_ssbo_mapped[frame];
+        if old_buf != vk::Buffer::null() {
+            if !old_ptr.is_null() {
+                unsafe { self.device.unmap_memory(old_mem) };
+            }
+            self.retired_buffers[frame].push(RetiredBuffer {
+                buffer: old_buf,
+                memory: old_mem,
+            });
+        }
+        self.light_ssbo_buffers[frame] = (new_buf, new_mem);
+        self.light_ssbo_mapped[frame] = new_ptr;
+        self.light_ssbo_capacity[frame] = new_cap;
+        write_light_ssbo_binding(
+            &self.device,
+            self.reflection_descriptor_sets[frame],
+            self.forward_plus_sets[frame],
+            new_buf,
+        );
+        Ok(new_ptr)
+    }
+
+    /// Ensures the per-frame clustered decal grid SSBO fits `froxel_count` cells (8B each).
+    fn ensure_decal_grid_buffer(
+        &mut self,
+        frame: usize,
+        froxel_count: usize,
+    ) -> Result<*mut u8, RendererError> {
+        let needed = (froxel_count * 8).max(8);
+        if self.decal_grid_capacity[frame] >= needed
+            && self.decal_grid_buffers[frame].0 != vk::Buffer::null()
+        {
+            return Ok(self.decal_grid_mapped[frame]);
+        }
+        unsafe {
+            let (old_buf, old_mem) = self.decal_grid_buffers[frame];
+            if old_buf != vk::Buffer::null() {
+                if !self.decal_grid_mapped[frame].is_null() {
+                    self.device.unmap_memory(old_mem);
+                }
+                self.retired_buffers[frame].push(RetiredBuffer {
+                    buffer: old_buf,
+                    memory: old_mem,
+                });
+                self.decal_grid_buffers[frame] = (vk::Buffer::null(), vk::DeviceMemory::null());
+                self.decal_grid_mapped[frame] = std::ptr::null_mut();
+            }
+            let alloc_capacity = needed.max(4096).next_power_of_two();
+            let (buffer, memory) = create_buffer(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                alloc_capacity as vk::DeviceSize,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mapped = self.device.map_memory(
+                memory,
+                0,
+                alloc_capacity as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            self.decal_grid_buffers[frame] = (buffer, memory);
+            self.decal_grid_mapped[frame] = mapped as *mut u8;
+            write_decal_cluster_bindings(
+                &self.device,
+                self.reflection_descriptor_sets[frame],
+                self.forward_plus_sets[frame],
+                buffer,
+                self.decal_indices_buffers[frame].0,
+            );
+            self.decal_grid_capacity[frame] = alloc_capacity;
+            Ok(self.decal_grid_mapped[frame])
+        }
+    }
+
+    /// Ensures the per-frame dynamic decal SSBO fits at least `required_decals` entries.
+    fn ensure_decal_ssbo(
+        &mut self,
+        frame: usize,
+        required_decals: usize,
+    ) -> Result<*mut u8, RendererError> {
+        let clamped_req = required_decals.min(MAX_DECALS);
+        if self.decal_ssbo_capacity[frame] >= clamped_req
+            && self.decal_ssbo_buffers[frame].0 != vk::Buffer::null()
+        {
+            return Ok(self.decal_ssbo_mapped[frame]);
+        }
+        let new_cap = clamped_req
+            .max(DEFAULT_DECAL_CAPACITY)
+            .next_power_of_two()
+            .min(MAX_DECALS);
+        let new_bytes = (new_cap * std::mem::size_of::<DecalUniforms>()) as vk::DeviceSize;
+        let (new_buf, new_mem) = create_buffer(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            new_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let new_ptr = unsafe {
+            self.device
+                .map_memory(new_mem, 0, new_bytes, vk::MemoryMapFlags::empty())?
+        } as *mut u8;
+        unsafe {
+            std::ptr::write_bytes(new_ptr, 0, new_bytes as usize);
+        }
+        let (old_buf, old_mem) = self.decal_ssbo_buffers[frame];
+        let old_ptr = self.decal_ssbo_mapped[frame];
+        if old_buf != vk::Buffer::null() {
+            if !old_ptr.is_null() {
+                unsafe { self.device.unmap_memory(old_mem) };
+            }
+            self.retired_buffers[frame].push(RetiredBuffer {
+                buffer: old_buf,
+                memory: old_mem,
+            });
+        }
+        self.decal_ssbo_buffers[frame] = (new_buf, new_mem);
+        self.decal_ssbo_mapped[frame] = new_ptr;
+        self.decal_ssbo_capacity[frame] = new_cap;
+        write_decal_ssbo_binding(
+            &self.device,
+            self.reflection_descriptor_sets[frame],
+            self.forward_plus_sets[frame],
+            new_buf,
+        );
+        Ok(new_ptr)
     }
 
     fn flush_retired_for_frame(&mut self, frame: usize) {
@@ -2397,6 +3003,12 @@ impl VulkanState {
             .and_then(|t| t.as_ref())
             .map(|t| t.view)
             .unwrap_or(white_view);
+        let clearcoat_normal_view = mat
+            .clearcoat_normal_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(self.default_normal_view);
 
         let ds_layouts = [self.descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -2417,7 +3029,7 @@ impl VulkanState {
             &self.device,
             &descriptor_sets,
             self.shared_sampler,
-            self.shadow_depth_view,
+            &self.shadow_depth_view,
             self.shadow_sampler,
             albedo_view,
             normal_view,
@@ -2426,9 +3038,10 @@ impl VulkanState {
             height_view,
             emissive_view,
             ao_view,
+            clearcoat_normal_view,
             &self.frame_ubo_buffers,
             ubo_buffer,
-            self.local_shadow_cube_view,
+            &self.local_shadow_cube_view,
             self.local_shadow_sampler,
         );
         Ok(VulkanMaterial {
@@ -2443,6 +3056,7 @@ impl VulkanState {
                 height_view,
                 emissive_view,
                 ao_view,
+                clearcoat_normal_view,
             ],
         })
     }
@@ -2593,12 +3207,12 @@ impl VulkanState {
             self.descriptor_pool,
             self.descriptor_set_layout,
             self.shared_sampler,
-            self.shadow_depth_view,
+            &self.shadow_depth_view,
             self.shadow_sampler,
             self.default_normal_view,
             self.default_material_ubo,
             &self.frame_ubo_buffers,
-            self.local_shadow_cube_view,
+            &self.local_shadow_cube_view,
             self.local_shadow_sampler,
             &[DecodedRgba {
                 width,
@@ -2624,7 +3238,7 @@ impl VulkanState {
         light_slots: &[usize],
         mesh_infos: &[MeshRenderInfo],
     ) {
-        if self.local_shadow_framebuffers.is_empty() {
+        if self.local_shadow_framebuffers[frame_idx].is_empty() {
             return;
         }
         let clear_values = [vk::ClearValue {
@@ -2686,12 +3300,12 @@ impl VulkanState {
             let base_layer = slot * 6;
             for face in 0..face_count {
                 let layer = base_layer + face;
-                if layer >= self.local_shadow_framebuffers.len() {
+                if layer >= self.local_shadow_framebuffers[frame_idx].len() {
                     continue;
                 }
                 let rp_begin = vk::RenderPassBeginInfo::default()
                     .render_pass(self.shadow_render_pass)
-                    .framebuffer(self.local_shadow_framebuffers[layer])
+                    .framebuffer(self.local_shadow_framebuffers[frame_idx][layer])
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D {
@@ -2854,7 +3468,7 @@ impl VulkanState {
         for cascade in 0..cascade_count {
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(self.shadow_render_pass)
-                .framebuffer(self.shadow_framebuffers[cascade])
+                .framebuffer(self.shadow_framebuffers[frame_idx][cascade])
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
@@ -3003,15 +3617,12 @@ impl VulkanState {
         self.ensure_shader(shader)?;
 
         let frame = self.current_frame;
-        // Intentionally serialize submissions across all slots so shared GPU-only
-        // targets (HDR, 4x MSAA, D32 depth, shadow maps, local shadow cube atlas,
-        // bloom, SSAO, OIT, scratch) cannot race without 2x VRAM duplication.
-        // `MAX_FRAMES_IN_FLIGHT = 2` still ping-pongs SSR reflection history and
-        // deferred GPU retirements. Measured on the 1.46M-tri beach scene:
-        // 385.5 FPS (2.59 ms total, 0.26 ms CPU) with 4x MSAA + full post chain.
+        // True MAX_FRAMES_IN_FLIGHT=2 overlap (B-145): every per-frame render,
+        // depth, MSAA, shadow, local-shadow, post, and Hi-Z target is double-buffered,
+        // so wait ONLY on the current frame slot's fence.
         unsafe {
             self.device
-                .wait_for_fences(&self.in_flight_fences, true, u64::MAX)?;
+                .wait_for_fences(&[self.in_flight_fences[frame]], true, u64::MAX)?;
         }
         self.flush_retired_for_frame(frame);
 
@@ -3069,9 +3680,20 @@ impl VulkanState {
             }
         };
 
-        // All `in_flight_fences` were already waited on above, so every
-        // swapchain image slot is guaranteed idle here without a redundant
-        // per-image fence wait.
+        // For direct-to-swapchain fallback (no HDR offscreen target), wait only
+        // if the acquired swapchain image is still referenced by an in-flight frame.
+        if !self.hdr_target {
+            if let Some(&fence) = self.images_in_flight.get(image_index as usize) {
+                if fence != vk::Fence::null() && fence != self.in_flight_fences[frame] {
+                    unsafe {
+                        self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+                    }
+                }
+            }
+        }
+        if let Some(slot) = self.images_in_flight.get_mut(image_index as usize) {
+            *slot = self.in_flight_fences[frame];
+        }
 
         let cpu_start = std::time::Instant::now();
 
@@ -3102,10 +3724,10 @@ impl VulkanState {
         if cull_bvh.is_dirty() {
             *cull_bvh = CullBvh::build(scene_graph, 16);
             self.cached_scene_bounds = scene_graph.compute_scene_bounds();
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         } else if meshes_moved {
             self.cached_scene_bounds = scene_graph.compute_scene_bounds();
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         }
 
         let scene_bounds = if self.cached_scene_bounds.radius > 0.0 {
@@ -3120,7 +3742,7 @@ impl VulkanState {
         let (dir_light_count, primary_dir_idx, primary_dir) =
             self.dir_light_table.pack(&mut dir_lights);
         let light_pos = primary_dir * 70.0;
-        let light_moved = self.last_light_pos.distance(light_pos) > 0.001;
+        let light_moved = self.last_light_pos[frame].distance(light_pos) > 0.001;
         let light_space_matrix = fit_directional_shadow_matrix(camera, &scene_bounds, light_pos);
         let cascade_count = (self.shadow_cascades as usize).clamp(1, MAX_SHADOW_CASCADES);
         let cascade_splits = shadow_cascade_splits(cascade_count);
@@ -3128,11 +3750,11 @@ impl VulkanState {
         for (i, split) in cascade_splits.iter().enumerate().take(cascade_count) {
             cascade_matrices[i] = fit_cascade_shadow_matrix(camera, split[0], split[1], light_pos);
         }
-        let cascade_changed = cascade_matrices != self.last_cascade_matrices
-            || cascade_count != self.last_cascade_count;
+        let cascade_changed = cascade_matrices != self.last_cascade_matrices[frame]
+            || cascade_count != self.last_cascade_count[frame];
         if cascade_changed {
-            self.last_cascade_matrices = cascade_matrices;
-            self.last_cascade_count = cascade_count;
+            self.last_cascade_matrices[frame] = cascade_matrices;
+            self.last_cascade_count[frame] = cascade_count;
         }
 
         let vw = self.swapchain_extent.width.max(1) as f32;
@@ -3169,12 +3791,15 @@ impl VulkanState {
         };
         let local_shadows_enabled =
             self.local_light_shadows_enabled && self.local_lights_enabled && shadow_slot_count > 0;
-        let mut local_shadows = [LocalShadowUniforms::default(); MAX_LIGHTS];
+        let mut local_shadows = [LocalShadowUniforms::default(); MAX_LOCAL_SHADOW_LIGHTS];
         if local_shadows_enabled {
             let near = 0.1f32;
             for (slot, light) in self.light_table.lights.iter().flatten().enumerate() {
-                if slot >= MAX_LIGHTS {
+                if slot >= MAX_LOCAL_SHADOW_LIGHTS {
                     break;
+                }
+                if matches!(light.kind, LightType::Rect | LightType::Tube) {
+                    continue;
                 }
                 let entry = &mut local_shadows[slot];
                 entry.position_far = [
@@ -3250,6 +3875,39 @@ impl VulkanState {
             && self.post_resources.is_some()
             && self.fxaa_config.enabled
             && fxaa_chain_allows;
+        let dof_chain_allows = self
+            .post_chain
+            .iter()
+            .find(|n| n.pass == PostPass::DepthOfField)
+            .map(|n| n.enabled)
+            .unwrap_or(true);
+        let dof_active = self.hdr_target
+            && self.post_resources.is_some()
+            && self.dof_config.enabled
+            && dof_chain_allows;
+        let mb_chain_allows = self
+            .post_chain
+            .iter()
+            .find(|n| n.pass == PostPass::MotionBlur)
+            .map(|n| n.enabled)
+            .unwrap_or(true);
+        let motion_blur_active = self.hdr_target
+            && self.post_resources.is_some()
+            && self.motion_blur_config.enabled
+            && mb_chain_allows;
+        let lut_chain_allows = self
+            .post_chain
+            .iter()
+            .find(|n| n.pass == PostPass::ColorGrading)
+            .map(|n| n.enabled)
+            .unwrap_or(true);
+        let lut_active = self.hdr_target
+            && self.post_resources.is_some()
+            && self.lut_config.enabled
+            && lut_chain_allows;
+        let curr_view_proj = vulkan_clip_matrix()
+            * Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * Mat4::from_cols_array_2d(&camera.modelview_matrix);
         let oit_enabled = self.oit_enabled && self.hdr_target && self.post_resources.is_some();
         let oit_active;
         let perm_key = crate::shader::ShaderPermutationKey::new(
@@ -3312,7 +3970,6 @@ impl VulkanState {
                     0.0
                 },
             ],
-            lights: [LightUniforms::default(); MAX_LIGHTS],
             cascade_light_space: cascade_matrices.map(|m| m.to_cols_array_2d()),
             cascade_splits: [
                 cascade_splits[0][1],
@@ -3326,26 +3983,65 @@ impl VulkanState {
             dir_lights,
             probe_box_min,
             probe_box_max,
+            cluster_params: crate::forward_plus::cluster_params(camera.near(), camera.far()),
+            decal_params: [0.0; 4],
         };
         let mut uniforms = uniforms;
         let light_count = if self.local_lights_enabled {
-            self.light_table.pack(&mut uniforms.lights)
+            let cap = self.light_table.len().min(MAX_LIGHTS);
+            self.light_pack_scratch.resize(cap.max(1), LightUniforms::default());
+            let packed = self.light_table.pack(&mut self.light_pack_scratch);
+            let light_ptr = self.ensure_light_ssbo(frame, packed)?;
+            let copy_count = packed.max(1);
+            let bytes = bytemuck::cast_slice::<LightUniforms, u8>(
+                &self.light_pack_scratch[..copy_count],
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), light_ptr, bytes.len());
+            }
+            packed
         } else {
             0
         };
         uniforms.light_params[1] = light_count as f32;
+        let decal_count = if self.decals_enabled && !self.decal_table.is_empty() {
+            let cap = self.decal_table.len().min(MAX_DECALS);
+            self.decal_pack_scratch.resize(cap.max(1), DecalUniforms::default());
+            let packed = self.decal_table.pack(&mut self.decal_pack_scratch);
+            let decal_ptr = self.ensure_decal_ssbo(frame, packed)?;
+            let copy_count = packed.max(1);
+            let bytes = bytemuck::cast_slice::<DecalUniforms, u8>(
+                &self.decal_pack_scratch[..copy_count],
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), decal_ptr, bytes.len());
+            }
+            packed
+        } else {
+            0
+        };
+        uniforms.decal_params = [
+            decal_count as f32,
+            crate::forward_plus::MAX_DECALS_PER_CLUSTER as f32,
+            if decal_count > 0 { 1.0 } else { 0.0 },
+            0.0,
+        ];
         let forward_plus_active = self.forward_plus_enabled
-            && self.local_lights_enabled
-            && light_count > 0;
+            && ((self.local_lights_enabled && light_count > 0) || decal_count > 0);
         let tile_dims = if forward_plus_active {
             crate::forward_plus::tile_grid(self.swapchain_extent.width, self.swapchain_extent.height)
         } else {
             (1, 1)
         };
         self.forward_plus_tiles = tile_dims;
-        let tile_total = (tile_dims.0 * tile_dims.1) as usize;
-        let forward_plus_mapped = self.ensure_forward_plus_buffer(frame, tile_total.max(1))?;
+        let froxel_total =
+            (tile_dims.0 as usize) * (tile_dims.1 as usize) * (crate::forward_plus::Z_SLICES as usize);
+        let forward_plus_mapped = self.ensure_forward_plus_buffer(frame, froxel_total.max(1))?;
+        let decal_grid_mapped = self.ensure_decal_grid_buffer(frame, froxel_total.max(1))?;
 
+        if !forward_plus_active {
+            uniforms.cluster_params[2] = 0.0;
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytemuck::bytes_of(&uniforms).as_ptr(),
@@ -3361,18 +4057,17 @@ impl VulkanState {
             self.rebuild_ray_tracing(scene, mesh_infos)?;
         }
         let rt_active = rt_wanted && self.ray_tracing.active();
-        let forward_plus_active = forward_plus_active && !rt_active;
 
         let need_shadow_pass = self.shadows_enabled
             && !rt_active
-            && (self.shadow_dirty
+            && (self.shadow_dirty[frame]
                 || light_moved
                 || cascade_changed
-                || self.last_light_space_matrix != light_space_matrix);
+                || self.last_light_space_matrix[frame] != light_space_matrix);
         if need_shadow_pass {
-            self.last_light_pos = light_pos;
-            self.last_light_space_matrix = light_space_matrix;
-            self.shadow_dirty = false;
+            self.last_light_pos[frame] = light_pos;
+            self.last_light_space_matrix[frame] = light_space_matrix;
+            self.shadow_dirty[frame] = false;
         }
 
         unsafe {
@@ -3416,7 +4111,7 @@ impl VulkanState {
             .render_pass(self.render_pass)
             .framebuffer(
                 self.framebuffers[if self.hdr_target {
-                    0
+                    frame
                 } else {
                     image_index as usize
                 }],
@@ -3467,7 +4162,315 @@ impl VulkanState {
         self.sync_skin_buffers(frame)?;
 
         let lod_selections = self.select_mesh_lods(camera);
-        let auto_batches_drawn;
+
+        // Plan automatic instancing batches before command recording so we can
+        // upload instance transforms and run GPU frustum culling (B-143) in one
+        // compute dispatch prior to the main render pass.
+        let batch_items: Vec<(usize, Option<usize>, (u32, u32))> = self
+            .visible_meshes
+            .iter()
+            .filter_map(|&mesh_idx| {
+                let info = mesh_infos.get(mesh_idx)?;
+                let (base, _) = self.mesh_lod_ranges.get(mesh_idx)?;
+                let lod = self
+                    .selected_lod_ranges
+                    .get(mesh_idx)
+                    .copied()
+                    .unwrap_or(*base);
+                (info.alive
+                    && info.index_count > 0
+                    && !info.has_custom_buffers
+                    && !self.is_mesh_skinned(mesh_idx)
+                    && info.alpha_mode != AlphaMode::Blend
+                    && info.material_index.is_some())
+                .then_some((mesh_idx, info.material_index, lod))
+            })
+            .collect();
+        let (auto_batches, batched_meshes) = if self.auto_instancing_enabled {
+            plan_auto_batches(&batch_items, AUTO_BATCH_MIN_COUNT)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let auto_batches_drawn = auto_batches.len();
+
+        let total_auto_members: usize = auto_batches
+            .iter()
+            .flat_map(|b| b.groups.iter().map(|g| g.2.len()))
+            .sum();
+        let auto_inst_ptr = if !auto_batches.is_empty() {
+            self.ensure_auto_instance_buffer(frame, total_auto_members)
+                .ok()
+        } else {
+            None
+        };
+        let mut auto_batch_slot_ranges: Vec<(usize, usize)> = Vec::with_capacity(auto_batches.len());
+        if let Some(dst) = auto_inst_ptr {
+            let mut slot = 0usize;
+            for batch in &auto_batches {
+                let start = slot;
+                for (_first, _count, members) in &batch.groups {
+                    for &mesh_idx in members {
+                        unsafe {
+                            *dst.add(slot) =
+                                InstanceData::from_mat4(self.last_mesh_matrices[mesh_idx]);
+                        }
+                        slot += 1;
+                    }
+                }
+                auto_batch_slot_ranges.push((start, slot - start));
+            }
+        }
+
+        // Build GPU cull objects for manual instanced meshes and auto-instanced batches (B-143).
+        let gpu_cull_active = self.gpu_culling_enabled && self.gpu_cull.is_some();
+        let mut manual_indirect_slots: Vec<(usize, u32, u32)> = Vec::new();
+        let mut auto_indirect_plans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut next_batch_id = 0u32;
+        self.gpu_cull_objects_scratch.clear();
+        if gpu_cull_active {
+            // 1. Manual instanced meshes.
+            for &mesh_idx in &self.visible_meshes {
+                if batched_meshes.binary_search(&mesh_idx).is_ok() {
+                    continue;
+                }
+                let Some(info) = mesh_infos.get(mesh_idx) else {
+                    continue;
+                };
+                if !info.alive || info.index_count == 0 || info.alpha_mode == AlphaMode::Blend {
+                    continue;
+                }
+                let Some(inst_buf) = self.instance_buffers.get(mesh_idx).and_then(|o| o.as_ref())
+                else {
+                    continue;
+                };
+                let (local_center, local_radius) = self
+                    .mesh_bounds
+                    .get(mesh_idx)
+                    .copied()
+                    .unwrap_or(([0.0; 3], 0.0));
+                let base_model = self.last_mesh_matrices[mesh_idx];
+                let (aabb_min, aabb_max, world_center, world_radius, flags) =
+                    if let Some(Some(inst_mats)) = self.mesh_instance_cpu.get(mesh_idx) {
+                        if inst_mats.is_empty() {
+                            let (mn, mx, c, r) =
+                                crate::culling::compute_world_aabb_from_local_sphere(
+                                    &base_model,
+                                    Vec3::from(local_center),
+                                    local_radius,
+                                );
+                            (mn, mx, c, r, 0u32)
+                        } else {
+                            let mut umin = Vec3::splat(f32::MAX);
+                            let mut umax = Vec3::splat(f32::MIN);
+                            for &inst_m in inst_mats {
+                                let world = base_model * inst_m;
+                                let (mn, mx, _, _) =
+                                    crate::culling::compute_world_aabb_from_local_sphere(
+                                        &world,
+                                        Vec3::from(local_center),
+                                        local_radius,
+                                    );
+                                umin = umin.min(mn);
+                                umax = umax.max(mx);
+                            }
+                            let c = (umin + umax) * 0.5;
+                            let r = (umax - c).length();
+                            (umin, umax, c, r, 0u32)
+                        }
+                    } else {
+                        (
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            0.0,
+                            crate::culling::GPU_CULL_FLAG_FORCE_VISIBLE,
+                        )
+                    };
+                let batch_id = next_batch_id;
+                next_batch_id += 1;
+                let batch_offset = self.gpu_cull_objects_scratch.len() as u32;
+                self.gpu_cull_objects_scratch
+                    .push(crate::culling::GpuCullObject {
+                        sphere_center_radius: [
+                            world_center.x,
+                            world_center.y,
+                            world_center.z,
+                            world_radius,
+                        ],
+                        aabb_min: [aabb_min.x, aabb_min.y, aabb_min.z, 0.0],
+                        aabb_max: [aabb_max.x, aabb_max.y, aabb_max.z, 0.0],
+                        draw_cmd: crate::culling::pack_indirect_command(
+                            info.index_count,
+                            inst_buf.count,
+                            info.first_index,
+                            0,
+                            0,
+                        ),
+                        batch_id,
+                        batch_offset,
+                        flags,
+                    });
+                manual_indirect_slots.push((mesh_idx, batch_id, batch_offset));
+            }
+
+            // 2. Automatic instancing batches (multi-draw indirect per material batch).
+            if auto_inst_ptr.is_some()
+                && self.multi_draw_indirect_supported
+                && self.draw_indirect_first_instance_supported
+            {
+                for (bi, batch) in auto_batches.iter().enumerate() {
+                    let batch_id = next_batch_id;
+                    next_batch_id += 1;
+                    let batch_offset = self.gpu_cull_objects_scratch.len() as u32;
+                    let mut slot = auto_batch_slot_ranges[bi].0 as u32;
+                    for (first, count, members) in &batch.groups {
+                        for &mesh_idx in members {
+                            let (local_center, local_radius) = self
+                                .mesh_bounds
+                                .get(mesh_idx)
+                                .copied()
+                                .unwrap_or(([0.0; 3], 0.0));
+                            let (aabb_min, aabb_max, world_center, world_radius) =
+                                crate::culling::compute_world_aabb_from_local_sphere(
+                                    &self.last_mesh_matrices[mesh_idx],
+                                    Vec3::from(local_center),
+                                    local_radius,
+                                );
+                            self.gpu_cull_objects_scratch.push(
+                                crate::culling::GpuCullObject {
+                                    sphere_center_radius: [
+                                        world_center.x,
+                                        world_center.y,
+                                        world_center.z,
+                                        world_radius,
+                                    ],
+                                    aabb_min: [aabb_min.x, aabb_min.y, aabb_min.z, 0.0],
+                                    aabb_max: [aabb_max.x, aabb_max.y, aabb_max.z, 0.0],
+                                    draw_cmd: crate::culling::pack_indirect_command(
+                                        *count, 1, *first, 0, slot,
+                                    ),
+                                    batch_id,
+                                    batch_offset,
+                                    flags: 0,
+                                },
+                            );
+                            slot += 1;
+                        }
+                    }
+                    let max_draws = self.gpu_cull_objects_scratch.len() as u32 - batch_offset;
+                    auto_indirect_plans.push((batch_id, batch_offset, max_draws));
+                }
+            }
+        }
+
+        // Grow GPU cull buffers if needed before recording commands.
+        let mut cull_indirect_buf = vk::Buffer::null();
+        let mut cull_count_buf = vk::Buffer::null();
+        let prev_frame = (frame + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT;
+        let curr_vp_vk = vulkan_clip_matrix()
+            * Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * Mat4::from_cols_array_2d(&camera.modelview_matrix);
+        if gpu_cull_active && !self.gpu_cull_objects_scratch.is_empty() {
+            let obj_count = self.gpu_cull_objects_scratch.len();
+            let batch_count = next_batch_id.max(1) as usize;
+            let hiz_prev_info = self
+                .hiz
+                .as_ref()
+                .filter(|_| self.hiz_culling_enabled)
+                .map(|h| {
+                    let pf = &h.frames[prev_frame];
+                    (
+                        pf.valid && pf.extent == self.swapchain_extent && pf.full_view != vk::ImageView::null(),
+                        pf.full_view,
+                        h.sampler,
+                        pf.extent,
+                        pf.mip_levels,
+                        pf.view_proj_vk,
+                    )
+                });
+            if let Some(cull) = self.gpu_cull.as_mut() {
+                let (use_hiz, hiz_view, hiz_sampler, hiz_ext, hiz_mips, hiz_vp) =
+                    match hiz_prev_info {
+                        Some((true, v, s, ext, mips, vp)) => (true, v, s, ext, mips, vp),
+                        _ => (
+                            false,
+                            cull.dummy_hiz_view,
+                            cull.dummy_hiz_sampler,
+                            vk::Extent2D {
+                                width: 1,
+                                height: 1,
+                            },
+                            1,
+                            curr_vp_vk,
+                        ),
+                    };
+                cull.ensure_capacity(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    frame,
+                    obj_count,
+                    batch_count,
+                    hiz_view,
+                    hiz_sampler,
+                    &mut self.retired_buffers[frame],
+                )?;
+                let fb = &cull.frames[frame];
+                // Bind either previous-frame Hi-Z pyramid or 1x1 dummy texture on binding 4.
+                let hiz_bind_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image_view(hiz_view)
+                    .sampler(hiz_sampler)];
+                let hiz_write = [vk::WriteDescriptorSet::default()
+                    .dst_set(fb.descriptor_set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hiz_bind_info)];
+                unsafe { self.device.update_descriptor_sets(&hiz_write, &[]) };
+
+                let vp_gl = Mat4::from_cols_array_2d(&camera.projection_matrix)
+                    * Mat4::from_cols_array_2d(&camera.modelview_matrix);
+                let planes = crate::culling::extract_frustum_planes_gl(&vp_gl);
+                let cull_ubo = crate::culling::GpuCullUniforms {
+                    view_proj: if use_hiz { hiz_vp } else { curr_vp_vk }.to_cols_array_2d(),
+                    frustum_planes: planes,
+                    hiz_params: [
+                        hiz_ext.width as f32,
+                        hiz_ext.height as f32,
+                        hiz_mips as f32,
+                        if use_hiz { 1.0 } else { 0.0 },
+                    ],
+                    object_params: [
+                        obj_count as u32,
+                        obj_count as u32,
+                        if self.draw_indirect_count_supported {
+                            1
+                        } else {
+                            0
+                        },
+                        0,
+                    ],
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytemuck::bytes_of(&cull_ubo).as_ptr(),
+                        fb.ubo_mapped,
+                        std::mem::size_of::<crate::culling::GpuCullUniforms>(),
+                    );
+                    let obj_bytes = bytemuck::cast_slice::<crate::culling::GpuCullObject, u8>(
+                        &self.gpu_cull_objects_scratch,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        obj_bytes.as_ptr(),
+                        fb.objects_mapped,
+                        obj_bytes.len(),
+                    );
+                    std::ptr::write_bytes(fb.count_mapped, 0, batch_count * std::mem::size_of::<u32>());
+                }
+                cull_indirect_buf = fb.indirect_buf;
+                cull_count_buf = fb.count_buf;
+            }
+        }
         unsafe {
             self.device.begin_command_buffer(cmd, &begin_info)?;
             if need_shadow_pass {
@@ -3476,14 +4479,18 @@ impl VulkanState {
             // B-089: local point/spot shadow pass into the cube-array atlas.
             let local_shadow_slots: Vec<usize> = if self.local_light_shadows_enabled
                 && self.local_lights_enabled
-                && !self.local_shadow_framebuffers.is_empty()
+                && !self.local_shadow_framebuffers[frame].is_empty()
             {
                 self.light_table
                     .lights
                     .iter()
                     .enumerate()
-                    .filter_map(|(slot, l)| l.as_ref().map(|_| slot))
-                    .take(MAX_LIGHTS)
+                    .filter_map(|(slot, l)| {
+                        l.as_ref()
+                            .filter(|lt| matches!(lt.kind, LightType::Point | LightType::Spot))
+                            .map(|_| slot)
+                    })
+                    .take(MAX_LOCAL_SHADOW_LIGHTS)
                     .collect()
             } else {
                 Vec::new()
@@ -3492,11 +4499,15 @@ impl VulkanState {
                 self.record_local_shadow_pass(cmd, frame, &local_shadow_slots, mesh_infos);
             }
             if forward_plus_active {
-                // `ensure_forward_plus_buffer` allocates tile_count * STRIDE u32 words
-                // (= * 4 bytes); slice by that word count, not the byte count.
-                let words = tile_total * crate::forward_plus::TILE_LIST_STRIDE;
-                let slice = std::slice::from_raw_parts_mut(forward_plus_mapped.cast::<u32>(), words);
-                slice.fill(0);
+                // Reset atomic index counters and sentinel cells before dispatching Forward3D.
+                *self.cluster_indices_mapped[frame].cast::<u32>() = 0;
+                *self.decal_indices_mapped[frame].cast::<u32>() = 0;
+                let header = std::slice::from_raw_parts_mut(forward_plus_mapped.cast::<u32>(), 2);
+                header[0] = 0;
+                header[1] = 0;
+                let d_header = std::slice::from_raw_parts_mut(decal_grid_mapped.cast::<u32>(), 2);
+                d_header[0] = 0;
+                d_header[1] = 0;
                 self.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -3510,33 +4521,113 @@ impl VulkanState {
                     &[self.forward_plus_sets[frame]],
                     &[],
                 );
+                let wg = crate::forward_plus::CLUSTER_WORKGROUP_DIM;
                 self.device.cmd_dispatch(
                     cmd,
-                    tile_dims.0,
-                    tile_dims.1,
-                    1,
+                    tile_dims.0.div_ceil(wg),
+                    tile_dims.1.div_ceil(wg),
+                    crate::forward_plus::Z_SLICES.div_ceil(wg),
                 );
-                let compute_barrier = vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(self.forward_plus_buffers[frame].0)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE);
+                let barriers = [
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(self.forward_plus_buffers[frame].0)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(self.cluster_indices_buffers[frame].0)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(self.decal_grid_buffers[frame].0)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(self.decal_indices_buffers[frame].0)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                ];
                 self.device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
-                    &[compute_barrier],
+                    &barriers,
                     &[],
                 );
             } else {
-                // Sentinel word 0 tells `localLights()` in vulkan.frag / vulkan_oit.frag
-                // to bypass tile lists and iterate active local lights directly.
-                *forward_plus_mapped.cast::<u32>() = u32::MAX;
+                // Sentinel cell[0].y = u32::MAX tells localLights() & applyDecals()
+                // to bypass Forward3D clusters and iterate active records directly.
+                let header = std::slice::from_raw_parts_mut(forward_plus_mapped.cast::<u32>(), 2);
+                header[0] = 0;
+                header[1] = u32::MAX;
+                let d_header = std::slice::from_raw_parts_mut(decal_grid_mapped.cast::<u32>(), 2);
+                d_header[0] = 0;
+                d_header[1] = u32::MAX;
+            }
+            if cull_indirect_buf != vk::Buffer::null() {
+                if let Some(cull) = self.gpu_cull.as_ref() {
+                    let fb = &cull.frames[frame];
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        cull.pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        cull.pipeline_layout,
+                        0,
+                        &[fb.descriptor_set],
+                        &[],
+                    );
+                    let obj_count = self.gpu_cull_objects_scratch.len() as u32;
+                    let groups = obj_count.div_ceil(crate::culling::GPU_CULL_WORKGROUP_SIZE);
+                    self.device.cmd_dispatch(cmd, groups, 1, 1);
+                    let cull_barriers = [
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(cull_indirect_buf)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE),
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(cull_count_buf)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE),
+                    ];
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::DRAW_INDIRECT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &cull_barriers,
+                        &[],
+                    );
+                }
             }
             self.device
                 .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
@@ -3596,35 +4687,9 @@ impl VulkanState {
 
             let mut last_bound_ds: Option<vk::DescriptorSet> = None;
             let tex_len = self.textures.len();
-
-            // Automatic instancing: visible shared-buffer opaque meshes that share a
-            // material (>= AUTO_BATCH_MIN_COUNT) are drawn in instanced batches below.
-            let batch_items: Vec<(usize, Option<usize>, (u32, u32))> = self
-                .visible_meshes
-                .iter()
-                .filter_map(|&mesh_idx| {
-                    let info = mesh_infos.get(mesh_idx)?;
-                    let (base, _) = self.mesh_lod_ranges.get(mesh_idx)?;
-                    let lod = self
-                        .selected_lod_ranges
-                        .get(mesh_idx)
-                        .copied()
-                        .unwrap_or(*base);
-                    (info.alive
-                        && info.index_count > 0
-                        && !info.has_custom_buffers
-                        && !self.is_mesh_skinned(mesh_idx)
-                        && info.alpha_mode != AlphaMode::Blend
-                        && info.material_index.is_some())
-                    .then_some((mesh_idx, info.material_index, lod))
-                })
-                .collect();
-            let (auto_batches, batched_meshes) = if self.auto_instancing_enabled {
-                plan_auto_batches(&batch_items, AUTO_BATCH_MIN_COUNT)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            auto_batches_drawn = auto_batches.len();
+            let mut manual_indirect_cursor = 0usize;
+            let indirect_stride =
+                std::mem::size_of::<crate::culling::DrawIndexedIndirectCommand>() as u32;
 
             let mut cur_double_sided = false;
             for &mesh_idx in &self.visible_meshes {
@@ -3762,17 +4827,48 @@ impl VulkanState {
                     .unwrap_or((self.default_instance_buffer, 1));
                 self.device
                     .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
-                self.device.cmd_draw_indexed(
-                    cmd,
-                    info.index_count,
-                    inst_count,
-                    info.first_index,
-                    0,
-                    0,
-                );
+                if let Some(&(_, batch_id, batch_offset)) = manual_indirect_slots
+                    .get(manual_indirect_cursor)
+                    .filter(|e| e.0 == mesh_idx)
+                {
+                    manual_indirect_cursor += 1;
+                    let cmd_offset =
+                        (batch_offset as vk::DeviceSize) * (indirect_stride as vk::DeviceSize);
+                    if self.draw_indirect_count_supported {
+                        let cnt_offset =
+                            (batch_id as vk::DeviceSize) * (std::mem::size_of::<u32>() as vk::DeviceSize);
+                        self.device.cmd_draw_indexed_indirect_count(
+                            cmd,
+                            cull_indirect_buf,
+                            cmd_offset,
+                            cull_count_buf,
+                            cnt_offset,
+                            1,
+                            indirect_stride,
+                        );
+                    } else {
+                        self.device.cmd_draw_indexed_indirect(
+                            cmd,
+                            cull_indirect_buf,
+                            cmd_offset,
+                            1,
+                            indirect_stride,
+                        );
+                    }
+                } else {
+                    self.device.cmd_draw_indexed(
+                        cmd,
+                        info.index_count,
+                        inst_count,
+                        info.first_index,
+                        0,
+                        0,
+                    );
+                }
             }
 
-            // Instanced batches: one descriptor bind per material, one draw per geometry group.
+            // Instanced batches: one descriptor bind per material, multi-draw indirect
+            // when GPU culling is active (B-143), otherwise one draw per geometry group.
             if !auto_batches.is_empty() {
                 if !using_shared_buffers {
                     self.device
@@ -3784,91 +4880,116 @@ impl VulkanState {
                         vk::IndexType::UINT32,
                     );
                 }
-                let total_members: usize = auto_batches
-                    .iter()
-                    .flat_map(|b| b.groups.iter().map(|g| g.2.len()))
-                    .sum();
-                match self.ensure_auto_instance_buffer(frame, total_members) {
-                    Ok(dst) => {
-                        let mut slot = 0usize;
-                        for batch in &auto_batches {
-                            let batch_ds = batch
-                                .groups
-                                .first()
-                                .and_then(|g| g.2.first())
-                                .and_then(|&mi| mesh_infos.get(mi))
-                                .map(|info| info.is_double_sided())
-                                .unwrap_or(false);
-                            if batch_ds != cur_double_sided {
-                                self.device.cmd_bind_pipeline(
+                if auto_inst_ptr.is_some() {
+                    let use_indirect = !auto_indirect_plans.is_empty()
+                        && cull_indirect_buf != vk::Buffer::null();
+                    let inst_buf = self.auto_instance_buffers[frame].0;
+                    for (bi, batch) in auto_batches.iter().enumerate() {
+                        let batch_ds = batch
+                            .groups
+                            .first()
+                            .and_then(|g| g.2.first())
+                            .and_then(|&mi| mesh_infos.get(mi))
+                            .map(|info| info.is_double_sided())
+                            .unwrap_or(false);
+                        if batch_ds != cur_double_sided {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                if batch_ds {
+                                    lit_pipeline_double_sided
+                                } else {
+                                    lit_pipeline
+                                },
+                            );
+                            cur_double_sided = batch_ds;
+                        }
+                        let ds = batch
+                            .material_index
+                            .and_then(|mi| self.materials.get(mi))
+                            .and_then(|m| m.as_ref())
+                            .map(|m| m.descriptor_sets[frame]);
+                        if let Some(ds) = ds {
+                            if rt_active {
+                                self.device.cmd_bind_descriptor_sets(
                                     cmd,
                                     vk::PipelineBindPoint::GRAPHICS,
-                                    if batch_ds {
-                                        lit_pipeline_double_sided
-                                    } else {
-                                        lit_pipeline
-                                    },
+                                    lit_layout,
+                                    0,
+                                    &[
+                                        ds,
+                                        self.reflection_descriptor_sets[frame],
+                                        self.ray_tracing.descriptor_set,
+                                    ],
+                                    &[],
                                 );
-                                cur_double_sided = batch_ds;
+                            } else {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    lit_layout,
+                                    0,
+                                    &[ds, self.reflection_descriptor_sets[frame]],
+                                    &[],
+                                );
                             }
-                            let ds = batch
+                        }
+                        let pc = PushConstants {
+                            model: Mat4::IDENTITY.to_cols_array_2d(),
+                            normal_cols: [
+                                [0.0, 0.0, 0.0, 0.0],
+                                [0.0, 0.0, 0.0, 0.0],
+                                [0.0, 0.0, 0.0, 0.0],
+                            ],
+                            material_diffuse: batch
                                 .material_index
-                                .and_then(|mi| self.materials.get(mi))
-                                .and_then(|m| m.as_ref())
-                                .map(|m| m.descriptor_sets[frame]);
-                            if let Some(ds) = ds {
-                                if rt_active {
-                                    self.device.cmd_bind_descriptor_sets(
-                                        cmd,
-                                        vk::PipelineBindPoint::GRAPHICS,
-                                        lit_layout,
-                                        0,
-                                        &[
-                                            ds,
-                                            self.reflection_descriptor_sets[frame],
-                                            self.ray_tracing.descriptor_set,
-                                        ],
-                                        &[],
-                                    );
-                                } else {
-                                    self.device.cmd_bind_descriptor_sets(
-                                        cmd,
-                                        vk::PipelineBindPoint::GRAPHICS,
-                                        lit_layout,
-                                        0,
-                                        &[ds, self.reflection_descriptor_sets[frame]],
-                                        &[],
-                                    );
-                                }
+                                .and_then(|mi| {
+                                    mesh_infos.iter().find(|i| i.material_index == Some(mi))
+                                })
+                                .map(|i| i.material_diffuse)
+                                .unwrap_or([1.0, 1.0, 1.0, 0.0]),
+                        };
+                        self.device.cmd_push_constants(
+                            cmd,
+                            lit_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&pc),
+                        );
+                        if use_indirect {
+                            let (batch_id, batch_offset, max_draws) = auto_indirect_plans[bi];
+                            self.device
+                                .cmd_bind_vertex_buffers(cmd, 1, &[inst_buf], &[0]);
+                            let cmd_offset = (batch_offset as vk::DeviceSize)
+                                * (indirect_stride as vk::DeviceSize);
+                            if self.draw_indirect_count_supported {
+                                let cnt_offset = (batch_id as vk::DeviceSize)
+                                    * (std::mem::size_of::<u32>() as vk::DeviceSize);
+                                self.device.cmd_draw_indexed_indirect_count(
+                                    cmd,
+                                    cull_indirect_buf,
+                                    cmd_offset,
+                                    cull_count_buf,
+                                    cnt_offset,
+                                    max_draws,
+                                    indirect_stride,
+                                );
+                            } else {
+                                self.device.cmd_draw_indexed_indirect(
+                                    cmd,
+                                    cull_indirect_buf,
+                                    cmd_offset,
+                                    max_draws,
+                                    indirect_stride,
+                                );
                             }
-                            let pc = PushConstants {
-                                model: Mat4::IDENTITY.to_cols_array_2d(),
-                                normal_cols: [
-                                    [0.0, 0.0, 0.0, 0.0],
-                                    [0.0, 0.0, 0.0, 0.0],
-                                    [0.0, 0.0, 0.0, 0.0],
-                                ],
-                                material_diffuse: batch
-                                    .material_index
-                                    .and_then(|mi| {
-                                        mesh_infos.iter().find(|i| i.material_index == Some(mi))
-                                    })
-                                    .map(|i| i.material_diffuse)
-                                    .unwrap_or([1.0, 1.0, 1.0, 0.0]),
-                            };
-                            self.device.cmd_push_constants(
-                                cmd,
-                                lit_layout,
-                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                                0,
-                                bytemuck::bytes_of(&pc),
-                            );
+                            draw_calls += 1;
+                            for (_first, count, members) in &batch.groups {
+                                visible_indices += (*count as usize) * members.len();
+                            }
+                        } else {
+                            let mut slot = auto_batch_slot_ranges[bi].0;
                             for (first, count, members) in &batch.groups {
-                                for (k, &mesh_idx) in members.iter().enumerate() {
-                                    *dst.add(slot + k) =
-                                        InstanceData::from_mat4(self.last_mesh_matrices[mesh_idx]);
-                                }
-                                let inst_buf = self.auto_instance_buffers[frame].0;
                                 self.device.cmd_bind_vertex_buffers(
                                     cmd,
                                     1,
@@ -3890,46 +5011,45 @@ impl VulkanState {
                             }
                         }
                     }
-                    Err(_) => {
-                        // Fall back to individual draws for every batched mesh.
-                        for &mesh_idx in &batched_meshes {
-                            if let Some(info) = mesh_infos.get(mesh_idx) {
-                                let want_ds = info.is_double_sided();
-                                if want_ds != cur_double_sided {
-                                    self.device.cmd_bind_pipeline(
-                                        cmd,
-                                        vk::PipelineBindPoint::GRAPHICS,
-                                        if want_ds {
-                                            lit_pipeline_double_sided
-                                        } else {
-                                            lit_pipeline
-                                        },
-                                    );
-                                    cur_double_sided = want_ds;
-                                }
-                                let (first, count) = self.selected_lod_ranges[mesh_idx];
-                                let pc = PushConstants {
-                                    model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
-                                    normal_cols: self.last_mesh_normal_cols[mesh_idx],
-                                    material_diffuse: info.material_diffuse,
-                                };
-                                self.device.cmd_push_constants(
+                } else {
+                    // Fall back to individual draws for every batched mesh.
+                    for &mesh_idx in &batched_meshes {
+                        if let Some(info) = mesh_infos.get(mesh_idx) {
+                            let want_ds = info.is_double_sided();
+                            if want_ds != cur_double_sided {
+                                self.device.cmd_bind_pipeline(
                                     cmd,
-                                    lit_layout,
-                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                                    0,
-                                    bytemuck::bytes_of(&pc),
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    if want_ds {
+                                        lit_pipeline_double_sided
+                                    } else {
+                                        lit_pipeline
+                                    },
                                 );
-                                self.device.cmd_bind_vertex_buffers(
-                                    cmd,
-                                    1,
-                                    &[self.default_instance_buffer],
-                                    &[0],
-                                );
-                                self.device.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
-                                draw_calls += 1;
-                                visible_indices += count as usize;
+                                cur_double_sided = want_ds;
                             }
+                            let (first, count) = self.selected_lod_ranges[mesh_idx];
+                            let pc = PushConstants {
+                                model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
+                                normal_cols: self.last_mesh_normal_cols[mesh_idx],
+                                material_diffuse: info.material_diffuse,
+                            };
+                            self.device.cmd_push_constants(
+                                cmd,
+                                lit_layout,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                0,
+                                bytemuck::bytes_of(&pc),
+                            );
+                            self.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                1,
+                                &[self.default_instance_buffer],
+                                &[0],
+                            );
+                            self.device.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
+                            draw_calls += 1;
+                            visible_indices += count as usize;
                         }
                     }
                 }
@@ -4143,6 +5263,14 @@ impl VulkanState {
             self.device.cmd_end_render_pass(cmd);
             self.capture_reflection_history(cmd, frame, image_index);
 
+            // Build current-frame Hi-Z depth pyramid for next frame's occlusion test (B-148).
+            if self.hiz_culling_enabled && self.gpu_culling_enabled {
+                let hiz_depth_img = self.ssr_depth_resolve_image[frame].unwrap_or(self.depth_image[frame]);
+                if let Some(hiz) = self.hiz.as_mut() {
+                    hiz.record_build(&self.device, cmd, frame, hiz_depth_img, curr_vp_vk);
+                }
+            }
+
             // Weighted blended OIT accumulation pass (B-097): draws transparent
             // meshes unsorted into accum (RGBA16F) + revealage (R16F) against the
             // read-only scene depth buffer.
@@ -4150,7 +5278,7 @@ impl VulkanState {
                 if let Some(post) = self.post_resources.as_ref() {
                     let oit_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(post.oit_render_pass)
-                        .framebuffer(post.oit_framebuffer)
+                        .framebuffer(post.frames[frame].oit_framebuffer)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: self.swapchain_extent,
@@ -4302,23 +5430,27 @@ impl VulkanState {
                 }
             }
 
-            // Compositor: bloom + half-res SSAO + OIT resolve + fog + exposure/tonemap + FXAA compute passes (B-092, B-097, B-118, B-133, B-134, B-136).
+            // Compositor: bloom + half-res SSAO + OIT resolve + fog + exposure/tonemap + DoF + motion blur + 3D LUT + FXAA compute passes.
             if bloom_active
                 || ssao_active
                 || oit_active
                 || fog_active
+                || dof_active
+                || motion_blur_active
+                || lut_active
                 || fxaa_active
                 || tonemap_active
                 || exposure_active
             {
                 let hdr_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                let depth_src_image = self.ssr_depth_resolve_image.unwrap_or(self.depth_image);
+                let depth_src_image =
+                    self.ssr_depth_resolve_image[frame].unwrap_or(self.depth_image[frame]);
                 if let Some(post) = self.post_resources.as_mut() {
                     post.record(
                         &self.device,
                         cmd,
                         frame,
-                        self.hdr_color_image,
+                        self.hdr_color_image[frame],
                         hdr_layout,
                         depth_src_image,
                         self.swapchain_extent,
@@ -4332,9 +5464,16 @@ impl VulkanState {
                         fog_active,
                         light_pos,
                         fxaa_active,
+                        dof_active,
+                        motion_blur_active,
+                        lut_active,
+                        self.prev_view_proj[frame],
+                        self.prev_view_proj_valid[frame],
                     );
                 }
             }
+            self.prev_view_proj[frame] = curr_view_proj;
+            self.prev_view_proj_valid[frame] = true;
             // Compositor: the UI node controls whether editor overlays draw (B-091).
             let ui_pass_enabled = self
                 .post_chain
@@ -4347,7 +5486,7 @@ impl VulkanState {
                     .render_pass(self.overlay_render_pass)
                     .framebuffer(
                         self.overlay_framebuffers[if self.hdr_target {
-                            0
+                            frame
                         } else {
                             image_index as usize
                         }],
@@ -4363,7 +5502,7 @@ impl VulkanState {
                 self.record_overlay_pass(cmd, frame, camera, scene, mesh_infos)?;
                 self.device.cmd_end_render_pass(cmd);
             }
-            self.blit_hdr_to_swapchain(cmd, image_index);
+            self.blit_hdr_to_swapchain(cmd, frame, image_index);
             self.device.end_command_buffer(cmd)?;
         }
 
@@ -4454,7 +5593,7 @@ impl VulkanState {
             },
             local_shadow_lights: if self.local_light_shadows_enabled
                 && self.local_lights_enabled
-                && !self.local_shadow_framebuffers.is_empty()
+                && !self.local_shadow_framebuffers[frame].is_empty()
             {
                 self.light_table.len()
             } else {
@@ -4481,13 +5620,18 @@ impl Drop for VulkanState {
                     self.frame_ubo_mapped[i] = std::ptr::null_mut();
                 }
             }
-            for fb in self.shadow_framebuffers {
-                if fb != vk::Framebuffer::null() {
-                    self.device.destroy_framebuffer(fb, None);
+            for f in 0..MAX_FRAMES_IN_FLIGHT {
+                for fb in self.shadow_framebuffers[f] {
+                    if fb != vk::Framebuffer::null() {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
                 }
-            }
-            for view in self.shadow_layer_views {
-                self.device.destroy_image_view(view, None);
+                for view in self.shadow_layer_views[f] {
+                    self.device.destroy_image_view(view, None);
+                }
+                self.device.destroy_image_view(self.shadow_depth_view[f], None);
+                self.device.destroy_image(self.shadow_depth_image[f], None);
+                self.device.free_memory(self.shadow_depth_memory[f], None);
             }
             self.device
                 .destroy_pipeline(self.shadow_pipeline_double_sided, None);
@@ -4497,9 +5641,6 @@ impl Drop for VulkanState {
             self.device
                 .destroy_descriptor_set_layout(self.shadow_descriptor_set_layout, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
-            self.device.destroy_image_view(self.shadow_depth_view, None);
-            self.device.destroy_image(self.shadow_depth_image, None);
-            self.device.free_memory(self.shadow_depth_memory, None);
             self.device
                 .destroy_render_pass(self.shadow_render_pass, None);
             self.destroy_local_shadow_resources();
@@ -4605,26 +5746,28 @@ impl Drop for VulkanState {
             for &iv in &self.swapchain_image_views {
                 self.device.destroy_image_view(iv, None);
             }
-            if let Some(view) = self.msaa_color_view.take() {
-                self.device.destroy_image_view(view, None);
-            }
-            if let Some(img) = self.msaa_color_image.take() {
-                self.device.destroy_image(img, None);
-            }
-            if let Some(mem) = self.msaa_color_memory.take() {
-                self.device.free_memory(mem, None);
-            }
-            self.device.destroy_image_view(self.depth_view, None);
-            self.device.destroy_image(self.depth_image, None);
-            self.device.free_memory(self.depth_memory, None);
-            if let Some(view) = self.ssr_depth_resolve_view.take() {
-                self.device.destroy_image_view(view, None);
-            }
-            if let Some(img) = self.ssr_depth_resolve_image.take() {
-                self.device.destroy_image(img, None);
-            }
-            if let Some(mem) = self.ssr_depth_resolve_memory.take() {
-                self.device.free_memory(mem, None);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                if let Some(view) = self.msaa_color_view[i].take() {
+                    self.device.destroy_image_view(view, None);
+                }
+                if let Some(img) = self.msaa_color_image[i].take() {
+                    self.device.destroy_image(img, None);
+                }
+                if let Some(mem) = self.msaa_color_memory[i].take() {
+                    self.device.free_memory(mem, None);
+                }
+                self.device.destroy_image_view(self.depth_view[i], None);
+                self.device.destroy_image(self.depth_image[i], None);
+                self.device.free_memory(self.depth_memory[i], None);
+                if let Some(view) = self.ssr_depth_resolve_view[i].take() {
+                    self.device.destroy_image_view(view, None);
+                }
+                if let Some(img) = self.ssr_depth_resolve_image[i].take() {
+                    self.device.destroy_image(img, None);
+                }
+                if let Some(mem) = self.ssr_depth_resolve_memory[i].take() {
+                    self.device.free_memory(mem, None);
+                }
             }
             if let Some(mut post) = self.post_resources.take() {
                 post.destroy(&self.device);
@@ -4633,6 +5776,51 @@ impl Drop for VulkanState {
             for (frame_idx, (buf, mem)) in self.forward_plus_buffers.iter().enumerate() {
                 if *buf != vk::Buffer::null() {
                     if !self.forward_plus_mapped[frame_idx].is_null() {
+                        self.device.unmap_memory(*mem);
+                    }
+                    self.device.destroy_buffer(*buf, None);
+                    self.device.free_memory(*mem, None);
+                }
+            }
+            for (frame_idx, (buf, mem)) in self.cluster_indices_buffers.iter().enumerate() {
+                if *buf != vk::Buffer::null() {
+                    if !self.cluster_indices_mapped[frame_idx].is_null() {
+                        self.device.unmap_memory(*mem);
+                    }
+                    self.device.destroy_buffer(*buf, None);
+                    self.device.free_memory(*mem, None);
+                }
+            }
+            for (frame_idx, (buf, mem)) in self.light_ssbo_buffers.iter().enumerate() {
+                if *buf != vk::Buffer::null() {
+                    if !self.light_ssbo_mapped[frame_idx].is_null() {
+                        self.device.unmap_memory(*mem);
+                    }
+                    self.device.destroy_buffer(*buf, None);
+                    self.device.free_memory(*mem, None);
+                }
+            }
+            for (frame_idx, (buf, mem)) in self.decal_grid_buffers.iter().enumerate() {
+                if *buf != vk::Buffer::null() {
+                    if !self.decal_grid_mapped[frame_idx].is_null() {
+                        self.device.unmap_memory(*mem);
+                    }
+                    self.device.destroy_buffer(*buf, None);
+                    self.device.free_memory(*mem, None);
+                }
+            }
+            for (frame_idx, (buf, mem)) in self.decal_indices_buffers.iter().enumerate() {
+                if *buf != vk::Buffer::null() {
+                    if !self.decal_indices_mapped[frame_idx].is_null() {
+                        self.device.unmap_memory(*mem);
+                    }
+                    self.device.destroy_buffer(*buf, None);
+                    self.device.free_memory(*mem, None);
+                }
+            }
+            for (frame_idx, (buf, mem)) in self.decal_ssbo_buffers.iter().enumerate() {
+                if *buf != vk::Buffer::null() {
+                    if !self.decal_ssbo_mapped[frame_idx].is_null() {
                         self.device.unmap_memory(*mem);
                     }
                     self.device.destroy_buffer(*buf, None);
@@ -4669,6 +5857,12 @@ impl Drop for VulkanState {
                 .destroy_descriptor_pool(self.skin_descriptor_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.skin_descriptor_set_layout, None);
+            if let Some(mut hiz) = self.hiz.take() {
+                hiz.destroy(&self.device);
+            }
+            if let Some(mut cull) = self.gpu_cull.take() {
+                cull.destroy(&self.device);
+            }
             for (buf, mem, ptr) in self.auto_instance_buffers {
                 if buf != vk::Buffer::null() {
                     if !ptr.is_null() {
@@ -4826,7 +6020,7 @@ impl RendererBackend for VulkanState {
     }
 
     fn mark_shadow_dirty(&mut self) {
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
     }
 
     fn set_skybox_enabled(&mut self, enabled: bool) {
@@ -4841,7 +6035,7 @@ impl RendererBackend for VulkanState {
         if self.shadows_enabled != enabled {
             self.shadows_enabled = enabled;
             if enabled {
-                self.shadow_dirty = true;
+                self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
             }
         }
     }
@@ -4862,7 +6056,7 @@ impl RendererBackend for VulkanState {
         let cascades = cascades.clamp(1, MAX_SHADOW_CASCADES as u32);
         if self.shadow_cascades != cascades {
             self.shadow_cascades = cascades;
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         }
     }
 
@@ -4883,6 +6077,26 @@ impl RendererBackend for VulkanState {
 
     fn is_auto_instancing_enabled(&self) -> bool {
         self.auto_instancing_enabled
+    }
+
+    fn set_gpu_culling_enabled(&mut self, enabled: bool) {
+        self.gpu_culling_enabled = enabled;
+    }
+
+    fn is_gpu_culling_enabled(&self) -> bool {
+        self.gpu_culling_enabled
+    }
+
+    fn draw_indirect_count_supported(&self) -> bool {
+        self.draw_indirect_count_supported
+    }
+
+    fn set_hiz_culling_enabled(&mut self, enabled: bool) {
+        self.hiz_culling_enabled = enabled;
+    }
+
+    fn is_hiz_culling_enabled(&self) -> bool {
+        self.hiz_culling_enabled
     }
 
     fn is_tonemapping_enabled(&self) -> bool {
@@ -4956,6 +6170,55 @@ impl RendererBackend for VulkanState {
 
     fn fxaa_config(&self) -> FxaaConfig {
         self.fxaa_config
+    }
+
+    fn set_lut_config(&mut self, config: LutConfig) {
+        self.lut_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.lut_config = config;
+        }
+    }
+
+    fn lut_config(&self) -> LutConfig {
+        self.lut_config
+    }
+
+    fn set_lut_data(&mut self, size: u32, data: &[[f32; 4]]) -> Result<(), RendererError> {
+        if let Some(post) = self.post_resources.as_mut() {
+            post.replace_lut_data(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.command_pool,
+                self.graphics_queue,
+                size,
+                data,
+            )?;
+        }
+        self.lut_config.size = size;
+        Ok(())
+    }
+
+    fn set_dof_config(&mut self, config: DepthOfFieldConfig) {
+        self.dof_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.dof_config = config;
+        }
+    }
+
+    fn dof_config(&self) -> DepthOfFieldConfig {
+        self.dof_config
+    }
+
+    fn set_motion_blur_config(&mut self, config: MotionBlurConfig) {
+        self.motion_blur_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.motion_blur_config = config;
+        }
+    }
+
+    fn motion_blur_config(&self) -> MotionBlurConfig {
+        self.motion_blur_config
     }
 
     fn set_sampler_config(&mut self, config: SamplerConfig) -> Result<(), RendererError> {
@@ -5057,16 +6320,40 @@ impl RendererBackend for VulkanState {
         self.light_table.len()
     }
 
+    fn add_decal(&mut self, desc: DecalDesc) -> Option<DecalId> {
+        self.decal_table.add(desc)
+    }
+
+    fn remove_decal(&mut self, id: DecalId) -> bool {
+        self.decal_table.remove(id)
+    }
+
+    fn set_decal_transform(&mut self, id: DecalId, transform: Mat4) -> bool {
+        self.decal_table.set_transform(id, transform)
+    }
+
+    fn decal_count(&self) -> usize {
+        self.decal_table.len()
+    }
+
+    fn set_decals_enabled(&mut self, enabled: bool) {
+        self.decals_enabled = enabled;
+    }
+
+    fn is_decals_enabled(&self) -> bool {
+        self.decals_enabled
+    }
+
     fn add_directional_light(&mut self, light: DirectionalLight) -> Option<usize> {
         let slot = self.dir_light_table.add(light)?;
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         Some(slot)
     }
 
     fn remove_directional_light(&mut self, id: usize) -> bool {
         let removed = self.dir_light_table.remove(id);
         if removed {
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         }
         removed
     }
@@ -5074,7 +6361,7 @@ impl RendererBackend for VulkanState {
     fn set_directional_light(&mut self, id: usize, light: DirectionalLight) -> bool {
         let updated = self.dir_light_table.set(id, light);
         if updated {
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         }
         updated
     }
@@ -5273,7 +6560,7 @@ impl RendererBackend for VulkanState {
             self.mesh_skin_influences[slot_idx] = Some(pack_skin_influences(influences));
         }
         self.skin_influences_dirty = [true; MAX_FRAMES_IN_FLIGHT];
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         Ok(())
     }
 
@@ -5295,7 +6582,7 @@ impl RendererBackend for VulkanState {
         }
         self.skin_palettes[skin_index] = matrices.to_vec();
         self.skin_palettes_dirty = [true; MAX_FRAMES_IN_FLIGHT];
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         Ok(())
     }
 
@@ -5304,7 +6591,7 @@ impl RendererBackend for VulkanState {
             self.mesh_skin_indices.resize(slot_idx + 1, 0);
         }
         self.mesh_skin_indices[slot_idx] = skin_index;
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
     }
 
     fn set_mesh_instances(
@@ -5317,7 +6604,7 @@ impl RendererBackend for VulkanState {
             if let Some(slot) = self.mesh_instance_cpu.get_mut(slot_idx) {
                 *slot = None;
             }
-            self.shadow_dirty = true;
+            self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
             self.ray_tracing.dirty = true;
             return Ok(());
         }
@@ -5331,7 +6618,7 @@ impl RendererBackend for VulkanState {
         }
         self.instance_buffers[slot_idx] = Some(gpu_inst);
         self.mesh_instance_cpu[slot_idx] = Some(transforms.to_vec());
-        self.shadow_dirty = true;
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
         self.ray_tracing.dirty = true;
         Ok(())
     }

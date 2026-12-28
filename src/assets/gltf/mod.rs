@@ -391,6 +391,36 @@ fn gltf_material(material: gltf::Material) -> crate::common::Material {
         };
     }
     out.unlit = material.unlit();
+    if let Some(transmission) = material.transmission() {
+        out.transmission_factor = transmission.transmission_factor().clamp(0.0, 1.0);
+    }
+    if let Some(ior) = material.ior() {
+        if ior.is_finite() && ior > 0.0 {
+            out.ior = ior.clamp(1.0, 3.0);
+        }
+    }
+    if let Some(cc) = material.extension_value("KHR_materials_clearcoat") {
+        if let Some(f) = cc.get("clearcoatFactor").and_then(|v| v.as_f64()) {
+            out.clearcoat_factor = (f as f32).clamp(0.0, 1.0);
+        }
+        if let Some(r) = cc.get("clearcoatRoughnessFactor").and_then(|v| v.as_f64()) {
+            out.clearcoat_roughness = (r as f32).clamp(0.0, 1.0);
+        }
+    }
+    if let Some(sh) = material.extension_value("KHR_materials_sheen") {
+        if let Some(arr) = sh.get("sheenColorFactor").and_then(|v| v.as_array()) {
+            if arr.len() >= 3 {
+                out.sheen_color = [
+                    arr[0].as_f64().unwrap_or(0.0).max(0.0) as f32,
+                    arr[1].as_f64().unwrap_or(0.0).max(0.0) as f32,
+                    arr[2].as_f64().unwrap_or(0.0).max(0.0) as f32,
+                ];
+            }
+        }
+        if let Some(r) = sh.get("sheenRoughnessFactor").and_then(|v| v.as_f64()) {
+            out.sheen_roughness = (r as f32).clamp(0.0, 1.0);
+        }
+    }
     out
 }
 

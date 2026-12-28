@@ -278,7 +278,7 @@ fn light_toggle_round_trip_and_light_count_bookkeeping() {
         "the lit shader must clamp the active light count to MAX_LIGHTS = {MAX_LIGHTS}"
     );
     assert!(
-        frag.contains("float range = ubo.lights[i].position.w;")
+        frag.contains("float range = lightBuffer.lights[i].position.w;")
             && frag.contains("if (range <= 0.0)"),
         "the lit shader must skip slots whose packed range is <= 0"
     );

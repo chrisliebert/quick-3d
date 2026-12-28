@@ -54,7 +54,6 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     vec4 viewport;
     mat4 invViewProj;
     vec4 lightParams;
-    LightUniforms lights[16];
     mat4 cascadeLightSpace[3];
     vec4 cascadeSplits;
     vec4 probePosition;
@@ -63,6 +62,8 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     DirectionalLightUniforms dirLights[4];
     vec4 probeBoxMin;
     vec4 probeBoxMax;
+    vec4 clusterParams;
+    vec4 decalParams;
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
@@ -72,6 +73,7 @@ layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
 layout(set = 0, binding = 8) uniform sampler2D heightTex;
 layout(set = 0, binding = 9) uniform sampler2D emissiveTex;
 layout(set = 0, binding = 10) uniform sampler2D aoTex;
+layout(set = 0, binding = 11) uniform sampler2D clearcoatNormalTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 pbrParams;
@@ -80,12 +82,24 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 parallaxParams;
     vec4 emissiveParams;
     vec4 aoParams;
+    vec4 clearcoatParams;
+    vec4 sheenParams;
+    vec4 transmissionParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
 layout(set = 1, binding = 1) uniform sampler2D sceneHistoryColor;
 layout(set = 1, binding = 2) uniform sampler2D sceneHistoryDepth;
 layout(set = 1, binding = 3) uniform samplerCube reflectionProbe;
+layout(std430, set = 1, binding = 4) readonly buffer LightBuffer {
+    LightUniforms lights[];
+} lightBuffer;
+layout(std430, set = 1, binding = 5) readonly buffer ClusterGrid {
+    uvec2 cells[];
+} clusterGrid;
+layout(std430, set = 1, binding = 6) readonly buffer ClusterIndices {
+    uint data[];
+} clusterIndices;
 
 layout(std430, set = 2, binding = 1) readonly buffer TileLightLists {
     uint lists[];
@@ -125,22 +139,129 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+vec3 decodeOctahedralDir(vec2 oct) {
+    vec2 p = oct;
+    float z = 1.0 - abs(p.x) - abs(p.y);
+    if (z < 0.0) {
+        vec2 oldP = p;
+        p.x = (1.0 - abs(oldP.y)) * (oldP.x >= 0.0 ? 1.0 : -1.0);
+        p.y = (1.0 - abs(oldP.x)) * (oldP.y >= 0.0 ? 1.0 : -1.0);
+    }
+    vec3 v = vec3(p, z);
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-12) ? (v * inversesqrt(lenSq)) : vec3(1.0, 0.0, 0.0);
+}
+
+vec3 evaluateAreaLight(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
+                       float metallic, vec3 worldPos, vec3 F0, float range, float ltype) {
+    vec3 center = lightBuffer.lights[i].position.xyz;
+    vec3 axis = lightBuffer.lights[i].direction.xyz;
+    float aLenSq = dot(axis, axis);
+    axis = (aLenSq > 1e-12) ? (axis * inversesqrt(aLenSq)) : vec3(0.0, -1.0, 0.0);
+    vec3 R = reflect(-V, N);
+    float alpha = max(roughness * roughness, 0.0016);
+    vec3 diffusePt;
+    vec3 specPt;
+    float effRadius;
+    float facing = 1.0;
+
+    if (ltype < 2.5) {
+        float hw = max(lightBuffer.lights[i].spot.x, 0.0);
+        float hh = max(lightBuffer.lights[i].spot.y, 0.0);
+        vec3 right = decodeOctahedralDir(lightBuffer.lights[i].spot.zw);
+        right = right - axis * dot(right, axis);
+        float rLenSq = dot(right, right);
+        if (rLenSq <= 1e-12) {
+            vec3 fb = (abs(axis.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+            right = fb - axis * dot(fb, axis);
+            rLenSq = dot(right, right);
+        }
+        right *= inversesqrt(max(rLenSq, 1e-12));
+        vec3 up = normalize(cross(axis, right));
+
+        vec3 d = worldPos - center;
+        diffusePt = center + right * clamp(dot(d, right), -hw, hw) + up * clamp(dot(d, up), -hh, hh);
+        float rDotN = dot(R, axis);
+        if (abs(rDotN) > 1e-4) {
+            float t = dot(center - worldPos, axis) / rDotN;
+            if (t > 0.0) {
+                vec3 hit = worldPos + R * t - center;
+                specPt = center + right * clamp(dot(hit, right), -hw, hw) + up * clamp(dot(hit, up), -hh, hh);
+            } else {
+                specPt = diffusePt;
+            }
+        } else {
+            specPt = diffusePt;
+        }
+        vec3 toDiff = diffusePt - worldPos;
+        facing = smoothstep(0.0, 0.08, dot(axis, -toDiff / max(length(toDiff), 1e-4)));
+        effRadius = sqrt(max(hw * hh, 1e-6));
+    } else {
+        float hl = max(lightBuffer.lights[i].spot.x, 0.0);
+        float rad = max(lightBuffer.lights[i].spot.y, 0.0);
+        vec3 p0 = center - axis * hl;
+        vec3 seg = axis * (2.0 * hl);
+        float segLenSq = dot(seg, seg);
+        float tDiff = (segLenSq > 1e-12) ? clamp(dot(worldPos - p0, seg) / segLenSq, 0.0, 1.0) : 0.5;
+        diffusePt = p0 + seg * tDiff;
+        vec3 L0 = p0 - worldPos;
+        float rDotLd = dot(R, seg);
+        float tSpec = clamp((dot(R, L0) * rDotLd - dot(L0, seg)) / max(segLenSq - rDotLd * rDotLd, 1e-6), 0.0, 1.0);
+        vec3 closestOnSeg = L0 + seg * tSpec;
+        vec3 centerToRay = dot(closestOnSeg, R) * R - closestOnSeg;
+        specPt = worldPos + closestOnSeg + centerToRay * clamp(rad / max(length(centerToRay), 1e-4), 0.0, 1.0);
+        effRadius = rad + 0.25 * hl;
+    }
+
+    vec3 toDiff = diffusePt - worldPos;
+    float distDiff = max(length(toDiff), 1e-4);
+    vec3 Ld = toDiff / distDiff;
+    float cutoff = clamp(1.0 - pow(distDiff / range, 4.0), 0.0, 1.0);
+    float attenuation = cutoff * cutoff / max(distDiff * distDiff, 1e-4);
+    if (attenuation <= 0.0 || facing <= 0.0) {
+        return vec3(0.0);
+    }
+
+    vec3 toSpec = specPt - worldPos;
+    float distSpec = max(length(toSpec), 1e-4);
+    vec3 Ls = toSpec / distSpec;
+    float alphaPrime = clamp(alpha + effRadius / (2.0 * distSpec), 0.0, 1.0);
+    float normFactor = alpha / max(alphaPrime, 1e-4);
+    normFactor *= normFactor;
+
+    vec3 Hs = normalize(V + Ls);
+    float NdotLd = max(dot(N, Ld), 0.0);
+    float NdotLs = max(dot(N, Ls), 0.0);
+    float NdotV = max(dot(N, V), 0.0);
+    float NDF = distributionGGX(N, Hs, roughness) * normFactor;
+    float G = geometrySmith(N, V, Ls, roughness);
+    vec3 F = fresnelSchlick(max(dot(Hs, V), 0.0), F0);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotLs + 0.0001);
+    vec3 radiance = lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w * attenuation * facing;
+    return (kD * albedo / PI * NdotLd + specular * NdotLs) * radiance;
+}
+
 vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
                             float metallic, vec3 worldPos, vec3 F0) {
-    float range = ubo.lights[i].position.w;
+    float range = lightBuffer.lights[i].position.w;
     if (range <= 0.0) {
         return vec3(0.0);
     }
-    vec3 toLight = ubo.lights[i].position.xyz - worldPos;
+    float ltype = lightBuffer.lights[i].direction.w;
+    if (ltype > 1.5) {
+        return evaluateAreaLight(i, N, V, albedo, roughness, metallic, worldPos, F0, range, ltype);
+    }
+    vec3 toLight = lightBuffer.lights[i].position.xyz - worldPos;
     float dist = max(length(toLight), 1e-4);
     vec3 L = toLight / dist;
     float cutoff = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
     float attenuation = cutoff * cutoff / max(dist * dist, 1e-4);
 
     float spotAtten = 1.0;
-    if (ubo.lights[i].direction.w > 0.5) {
-        float cosAngle = dot(-L, ubo.lights[i].direction.xyz);
-        spotAtten = smoothstep(ubo.lights[i].spot.y, ubo.lights[i].spot.x, cosAngle);
+    if (ltype > 0.5) {
+        float cosAngle = dot(-L, lightBuffer.lights[i].direction.xyz);
+        spotAtten = smoothstep(lightBuffer.lights[i].spot.y, lightBuffer.lights[i].spot.x, cosAngle);
     }
 
     vec3 H = normalize(V + L);
@@ -150,7 +271,7 @@ vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
     vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
-    return (kD * albedo / PI + specular) * ubo.lights[i].color.rgb * ubo.lights[i].color.w
+    return (kD * albedo / PI + specular) * lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w
          * attenuation * spotAtten * NdotL;
 }
 
@@ -159,18 +280,28 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
     if (ubo.lightParams.x < 0.5) {
         return acc;
     }
-    int count = clamp(int(ubo.lightParams.y), 0, 16);
+    int count = min(clamp(int(ubo.lightParams.y), 0, 1024), lightBuffer.lights.length());
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    if (tileLists.lists.length() > 0u && tileLists.lists[0] != 0xFFFFFFFFu) {
+    if (clusterGrid.cells.length() > 0u && clusterGrid.cells[0].y != 0xFFFFFFFFu && ubo.clusterParams.z > 0.5) {
         uint tileX = uint(gl_FragCoord.x) / 16u;
         uint tileY = uint(gl_FragCoord.y) / 16u;
         uint gridX = (uint(ubo.viewport.x) + 15u) / 16u;
-        uint base = (tileY * gridX + tileX) * 32u;
-        uint tileCount = min(tileLists.lists[base], 16u);
-        for (uint t = 0u; t < tileCount; ++t) {
-            int i = int(tileLists.lists[base + 1u + t]);
-            if (i >= count) { continue; }
-            acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+        uint gridY = (uint(ubo.viewport.y) + 15u) / 16u;
+        float nearP = max(ubo.clusterParams.x, 1e-4);
+        float viewDepth = max(-(ubo.view * vec4(worldPos, 1.0)).z, nearP);
+        uint tileZ = uint(clamp(log(viewDepth / nearP) * ubo.clusterParams.w, 0.0, ubo.clusterParams.z - 1.0));
+        uint froxelIdx = (tileZ * gridY + tileY) * gridX + tileX;
+        if (froxelIdx < uint(clusterGrid.cells.length())) {
+            uvec2 cell = clusterGrid.cells[froxelIdx];
+            uint cCount = min(cell.y, 128u);
+            uint maxIdx = (clusterIndices.data.length() > 1) ? (uint(clusterIndices.data.length()) - 1u) : 0u;
+            for (uint t = 0u; t < cCount; ++t) {
+                uint slot = cell.x + t;
+                if (slot >= maxIdx) { break; }
+                int i = int(clusterIndices.data[1u + slot]);
+                if (i < 0 || i >= count) { continue; }
+                acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+            }
         }
         return acc;
     }

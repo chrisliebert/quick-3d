@@ -40,8 +40,8 @@ pub(crate) struct VulkanMaterial {
     pub(crate) ubo_buffer: vk::Buffer,
     pub(crate) ubo_memory: vk::DeviceMemory,
     pub(crate) descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
-    /// `[albedo, normal, roughness, metallic, height, emissive, ao]` views for sampler refresh.
-    pub(crate) views: [vk::ImageView; 7],
+    /// `[albedo, normal, roughness, metallic, height, emissive, ao, clearcoat_normal]` views for sampler refresh.
+    pub(crate) views: [vk::ImageView; 8],
 }
 
 #[derive(Clone)]

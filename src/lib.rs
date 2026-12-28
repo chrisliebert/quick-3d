@@ -25,6 +25,8 @@ pub use platform::gamepad;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "renderer/forward_plus.rs"]
 pub mod forward_plus;
+#[path = "renderer/culling.rs"]
+pub mod culling;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "renderer/raytracing.rs"]
 mod raytracing;

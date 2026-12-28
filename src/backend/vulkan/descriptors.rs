@@ -3,6 +3,136 @@
 
 use super::*;
 
+pub(super) fn write_light_ssbo_binding(
+    device: &ash::Device,
+    reflection_set: vk::DescriptorSet,
+    forward_plus_set: vk::DescriptorSet,
+    light_buffer: vk::Buffer,
+) {
+    let info = [vk::DescriptorBufferInfo::default()
+        .buffer(light_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(4)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub(super) fn write_cluster_bindings(
+    device: &ash::Device,
+    reflection_set: vk::DescriptorSet,
+    forward_plus_set: vk::DescriptorSet,
+    cluster_grid_buffer: vk::Buffer,
+    cluster_indices_buffer: vk::Buffer,
+) {
+    let grid_info = [vk::DescriptorBufferInfo::default()
+        .buffer(cluster_grid_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let idx_info = [vk::DescriptorBufferInfo::default()
+        .buffer(cluster_indices_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&grid_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&idx_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&grid_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&idx_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub(super) fn write_decal_ssbo_binding(
+    device: &ash::Device,
+    reflection_set: vk::DescriptorSet,
+    forward_plus_set: vk::DescriptorSet,
+    decal_buffer: vk::Buffer,
+) {
+    let info = [vk::DescriptorBufferInfo::default()
+        .buffer(decal_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(7)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(4)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub(super) fn write_decal_cluster_bindings(
+    device: &ash::Device,
+    reflection_set: vk::DescriptorSet,
+    forward_plus_set: vk::DescriptorSet,
+    decal_grid_buffer: vk::Buffer,
+    decal_indices_buffer: vk::Buffer,
+) {
+    let grid_info = [vk::DescriptorBufferInfo::default()
+        .buffer(decal_grid_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let idx_info = [vk::DescriptorBufferInfo::default()
+        .buffer(decal_indices_buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(8)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&grid_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(reflection_set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&idx_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&grid_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(forward_plus_set)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&idx_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
 pub(super) fn create_reflection_descriptor_set_layout(
     device: &ash::Device,
 ) -> Result<vk::DescriptorSetLayout, RendererError> {
@@ -29,6 +159,31 @@ pub(super) fn create_reflection_descriptor_set_layout(
             .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         vk::DescriptorSetLayoutBinding::default()
             .binding(4)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(5)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(6)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(7)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(8)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(9)
             .descriptor_count(1)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT),

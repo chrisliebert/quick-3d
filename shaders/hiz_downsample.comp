@@ -1,0 +1,58 @@
+#version 450
+
+// Hierarchical-Z (Hi-Z) conservative MAX depth pyramid builder (B-148).
+// Standard Vulkan [0, 1] depth convention: near = 0.0, far = 1.0.
+// Mode 0 copies base depth buffer (D32/D24) -> R32F mip 0.
+// Mode 1 reduces mip (k - 1) -> mip k via conservative MAX (including odd edge texels).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dstMip;
+
+layout(push_constant) uniform HizPushConstants {
+    uvec4 srcDst; // x = srcW, y = srcH, z = dstW, w = dstH
+    uvec4 params; // x = mode (0 = copy mip 0, 1 = max downsample)
+} pcs;
+
+float fetchDepth(ivec2 p, ivec2 maxCoord) {
+    return texelFetch(srcTex, clamp(p, ivec2(0), maxCoord), 0).r;
+}
+
+void main() {
+    ivec2 dstCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = ivec2(pcs.srcDst.zw);
+    if (dstCoord.x >= dstSize.x || dstCoord.y >= dstSize.y) {
+        return;
+    }
+
+    ivec2 srcSize = ivec2(pcs.srcDst.xy);
+    ivec2 maxCoord = max(srcSize - ivec2(1), ivec2(0));
+
+    float d;
+    if (pcs.params.x == 0u) {
+        d = fetchDepth(dstCoord, maxCoord);
+    } else {
+        ivec2 s = dstCoord * 2;
+        d = fetchDepth(s, maxCoord);
+        d = max(d, fetchDepth(s + ivec2(1, 0), maxCoord));
+        d = max(d, fetchDepth(s + ivec2(0, 1), maxCoord));
+        d = max(d, fetchDepth(s + ivec2(1, 1), maxCoord));
+
+        bool extraX = (srcSize.x > 1) && ((srcSize.x & 1) != 0) && (dstCoord.x == dstSize.x - 1);
+        bool extraY = (srcSize.y > 1) && ((srcSize.y & 1) != 0) && (dstCoord.y == dstSize.y - 1);
+        if (extraX) {
+            d = max(d, fetchDepth(s + ivec2(2, 0), maxCoord));
+            d = max(d, fetchDepth(s + ivec2(2, 1), maxCoord));
+        }
+        if (extraY) {
+            d = max(d, fetchDepth(s + ivec2(0, 2), maxCoord));
+            d = max(d, fetchDepth(s + ivec2(1, 2), maxCoord));
+        }
+        if (extraX && extraY) {
+            d = max(d, fetchDepth(s + ivec2(2, 2), maxCoord));
+        }
+    }
+
+    imageStore(dstMip, dstCoord, vec4(d, 0.0, 0.0, 0.0));
+}

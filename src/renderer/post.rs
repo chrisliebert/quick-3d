@@ -56,6 +56,12 @@ pub enum PostPass {
     Bloom,
     /// ACES tonemap and HDR-to-swapchain resolve.
     Tonemap,
+    /// Depth of Field circle-of-confusion bokeh blur pass (B-144).
+    DepthOfField,
+    /// Camera motion blur pass driven by previous-frame view-projection reprojection (B-144).
+    MotionBlur,
+    /// 3D LUT color grading pass applied after tonemapping (B-144).
+    ColorGrading,
     /// FXAA post-processing anti-aliasing pass (B-136).
     Fxaa,
     /// Editor overlays (grid, selection wireframes, gizmos).
@@ -73,6 +79,9 @@ impl PostPass {
             PostPass::Oit => "oit",
             PostPass::Bloom => "bloom",
             PostPass::Tonemap => "tonemap",
+            PostPass::DepthOfField => "depth_of_field",
+            PostPass::MotionBlur => "motion_blur",
+            PostPass::ColorGrading => "color_grading",
             PostPass::Fxaa => "fxaa",
             PostPass::Ui => "ui",
         }
@@ -88,6 +97,9 @@ impl PostPass {
             "oit" | "transparency" => Some(PostPass::Oit),
             "bloom" => Some(PostPass::Bloom),
             "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
+            "depth_of_field" | "dof" | "bokeh" => Some(PostPass::DepthOfField),
+            "motion_blur" | "motion" => Some(PostPass::MotionBlur),
+            "color_grading" | "lut" | "grading" => Some(PostPass::ColorGrading),
             "fxaa" | "aa" | "antialiasing" => Some(PostPass::Fxaa),
             "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
             _ => None,
@@ -146,7 +158,13 @@ pub fn plan_post_passes(
         .filter(|node| node.enabled)
         .filter(|node| match node.pass {
             PostPass::Tonemap => hdr_target && tonemapping_enabled,
-            PostPass::Bloom | PostPass::Ssao | PostPass::Oit | PostPass::Fxaa => hdr_target,
+            PostPass::Bloom
+            | PostPass::Ssao
+            | PostPass::Oit
+            | PostPass::DepthOfField
+            | PostPass::MotionBlur
+            | PostPass::ColorGrading
+            | PostPass::Fxaa => hdr_target,
             PostPass::Ssr => reflections_enabled,
             _ => true,
         })
@@ -165,6 +183,9 @@ pub fn is_post_pass_implemented(pass: PostPass) -> bool {
             | PostPass::Oit
             | PostPass::Bloom
             | PostPass::Tonemap
+            | PostPass::DepthOfField
+            | PostPass::MotionBlur
+            | PostPass::ColorGrading
             | PostPass::Fxaa
             | PostPass::Ui
     )
@@ -531,6 +552,203 @@ impl FxaaConfig {
 #[must_use]
 pub fn fxaa_luma(rgb: [f32; 3]) -> f32 {
     0.2126 * rgb[0].max(0.0) + 0.7152 * rgb[1].max(0.0) + 0.0722 * rgb[2].max(0.0)
+}
+
+/// Default cubic edge dimension for the identity 3D color-grading LUT (B-144).
+pub const DEFAULT_LUT_SIZE: u32 = 16;
+
+/// Runtime parameters for the 3D LUT color grading pass (B-144).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LutConfig {
+    /// Master runtime toggle (default `false`).
+    pub enabled: bool,
+    /// Blend intensity between original color (`0.0`) and graded LUT output (`1.0`).
+    pub intensity: f32,
+    /// Cubic edge dimension of the active 3D LUT texture (e.g. `16` or `32`).
+    pub size: u32,
+}
+
+impl Default for LutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 1.0,
+            size: DEFAULT_LUT_SIZE,
+        }
+    }
+}
+
+/// Generate a neutral identity `size × size × size` 3D LUT (`[r, g, b, 1.0]`),
+/// indexed by `r + g * size + b * size * size`.
+#[must_use]
+pub fn generate_identity_lut_3d(size: u32) -> Vec<[f32; 4]> {
+    let s = size.max(2);
+    let inv = 1.0 / (s - 1) as f32;
+    let mut out = Vec::with_capacity((s as usize).pow(3));
+    for b in 0..s {
+        for g in 0..s {
+            for r in 0..s {
+                out.push([r as f32 * inv, g as f32 * inv, b as f32 * inv, 1.0]);
+            }
+        }
+    }
+    out
+}
+
+/// Trilinearly sample a `size × size × size` 3D LUT in `[0, 1]^3`.
+/// Mirrors `shaders/post_lut.comp`.
+#[must_use]
+pub fn sample_lut_3d(lut: &[[f32; 4]], size: u32, rgb: [f32; 3]) -> [f32; 3] {
+    let s = size as usize;
+    if s < 2 || lut.len() < s * s * s {
+        return rgb;
+    }
+    let max_idx = (s - 1) as f32;
+    let fx = rgb[0].clamp(0.0, 1.0) * max_idx;
+    let fy = rgb[1].clamp(0.0, 1.0) * max_idx;
+    let fz = rgb[2].clamp(0.0, 1.0) * max_idx;
+
+    let x0 = (fx.floor() as usize).min(s - 1);
+    let y0 = (fy.floor() as usize).min(s - 1);
+    let z0 = (fz.floor() as usize).min(s - 1);
+    let x1 = (x0 + 1).min(s - 1);
+    let y1 = (y0 + 1).min(s - 1);
+    let z1 = (z0 + 1).min(s - 1);
+
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let tz = fz - z0 as f32;
+
+    let fetch = |x: usize, y: usize, z: usize| lut[x + y * s + z * s * s];
+    let lerp3 = |a: [f32; 4], b: [f32; 4], t: f32| {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            1.0,
+        ]
+    };
+
+    let c00 = lerp3(fetch(x0, y0, z0), fetch(x1, y0, z0), tx);
+    let c10 = lerp3(fetch(x0, y1, z0), fetch(x1, y1, z0), tx);
+    let c01 = lerp3(fetch(x0, y0, z1), fetch(x1, y0, z1), tx);
+    let c11 = lerp3(fetch(x0, y1, z1), fetch(x1, y1, z1), tx);
+    let c0 = lerp3(c00, c10, ty);
+    let c1 = lerp3(c01, c11, ty);
+    let c = lerp3(c0, c1, tz);
+    [c[0], c[1], c[2]]
+}
+
+/// Runtime parameters for the Depth of Field circle-of-confusion bokeh blur pass (B-144).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DepthOfFieldConfig {
+    /// Master runtime toggle (default `false`).
+    pub enabled: bool,
+    /// Positive view-space distance at peak sharpness (world units).
+    pub focus_distance: f32,
+    /// Total depth band centered on `focus_distance` that remains sharply in focus.
+    pub focus_range: f32,
+    /// Maximum blur radius in pixels at `|CoC| == 1.0`.
+    pub max_blur_radius: f32,
+    /// Multiplier for foreground (closer than focus) blur amount (`>= 0.0`).
+    pub near_blur_scale: f32,
+    /// Multiplier for background (farther than focus) blur amount (`>= 0.0`).
+    pub far_blur_scale: f32,
+}
+
+impl Default for DepthOfFieldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_distance: 10.0,
+            focus_range: 5.0,
+            max_blur_radius: 8.0,
+            near_blur_scale: 1.0,
+            far_blur_scale: 1.0,
+        }
+    }
+}
+
+/// Compute signed circle-of-confusion in `[-1.0, 1.0]` for a positive view-space depth.
+/// Negative values denote near-field blur, positive values denote far-field blur, and
+/// `0.0` denotes the sharp focus band. Mirrors `shaders/post_dof.comp`.
+#[must_use]
+pub fn evaluate_circle_of_confusion(view_depth: f32, config: &DepthOfFieldConfig) -> f32 {
+    if !config.enabled || !view_depth.is_finite() {
+        return 0.0;
+    }
+    let focus_dist = config.focus_distance.max(0.01);
+    let half_range = (config.focus_range.max(0.0)) * 0.5;
+    let d = view_depth.max(0.0);
+    if d < focus_dist - half_range {
+        let near_edge = (focus_dist - half_range).max(0.01);
+        let t = ((near_edge - d) / near_edge).clamp(0.0, 1.0);
+        -(t * config.near_blur_scale.max(0.0)).clamp(0.0, 1.0)
+    } else if d > focus_dist + half_range {
+        let far_edge = focus_dist + half_range;
+        let denom = focus_dist.max(0.1);
+        let t = ((d - far_edge) / denom).clamp(0.0, 1.0);
+        (t * config.far_blur_scale.max(0.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Runtime parameters for the camera motion blur compute pass (B-144).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MotionBlurConfig {
+    /// Master runtime toggle (default `false`).
+    pub enabled: bool,
+    /// Shutter/velocity scale multiplier (`[0.0, 2.0]`).
+    pub strength: f32,
+    /// Maximum blur streak length in pixels.
+    pub max_velocity_px: f32,
+    /// Directional tap count along the motion vector (`1..=16`).
+    pub sample_count: u32,
+}
+
+impl Default for MotionBlurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.5,
+            max_velocity_px: 24.0,
+            sample_count: 8,
+        }
+    }
+}
+
+/// Compute screen-space UV velocity `(prev_uv - uv)` from a pixel's depth, the current
+/// inverse view-projection matrix, and the previous frame's view-projection matrix.
+/// Mirrors `shaders/post_motion_blur.comp`.
+#[must_use]
+pub fn compute_camera_velocity_uv(
+    uv: [f32; 2],
+    depth: f32,
+    inv_view_proj: &glam::Mat4,
+    prev_view_proj: &glam::Mat4,
+) -> [f32; 2] {
+    let ndc = glam::Vec4::new(uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0, depth, 1.0);
+    let world_h = *inv_view_proj * ndc;
+    if world_h.w.abs() <= 1e-6 {
+        return [0.0, 0.0];
+    }
+    let world = world_h.truncate() / world_h.w;
+    let prev_clip = *prev_view_proj * world.extend(1.0);
+    if prev_clip.w.abs() <= 1e-6 {
+        return [0.0, 0.0];
+    }
+    let prev_uv = [
+        (prev_clip.x / prev_clip.w) * 0.5 + 0.5,
+        (prev_clip.y / prev_clip.w) * 0.5 + 0.5,
+    ];
+    let vx = prev_uv[0] - uv[0];
+    let vy = prev_uv[1] - uv[1];
+    if vx.is_finite() && vy.is_finite() {
+        [vx, vy]
+    } else {
+        [0.0, 0.0]
+    }
 }
 
 /// Runtime parameters for the half-res depth-based SSAO pass (B-092).

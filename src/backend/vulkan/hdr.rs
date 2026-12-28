@@ -155,14 +155,14 @@ impl VulkanState {
         }
         let extent = self.swapchain_extent;
         let color_src = if self.hdr_target {
-            self.hdr_color_image
+            self.hdr_color_image[frame]
         } else {
             self.swapchain_images[image_index as usize]
         };
-        let depth_src = if let Some(img) = self.ssr_depth_resolve_image {
+        let depth_src = if let Some(img) = self.ssr_depth_resolve_image[frame] {
             img
         } else {
-            self.depth_image
+            self.depth_image[frame]
         };
         let color_dst = self.reflection_history_color[frame];
         let depth_dst = self.reflection_history_depth[frame];
@@ -351,9 +351,20 @@ impl VulkanState {
 
     pub(super) fn destroy_hdr_target(&mut self) {
         unsafe {
-            self.device.destroy_image_view(self.hdr_color_view, None);
-            self.device.destroy_image(self.hdr_color_image, None);
-            self.device.free_memory(self.hdr_color_memory, None);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                if self.hdr_color_view[i] != vk::ImageView::null() {
+                    self.device.destroy_image_view(self.hdr_color_view[i], None);
+                    self.hdr_color_view[i] = vk::ImageView::null();
+                }
+                if self.hdr_color_image[i] != vk::Image::null() {
+                    self.device.destroy_image(self.hdr_color_image[i], None);
+                    self.hdr_color_image[i] = vk::Image::null();
+                }
+                if self.hdr_color_memory[i] != vk::DeviceMemory::null() {
+                    self.device.free_memory(self.hdr_color_memory[i], None);
+                    self.hdr_color_memory[i] = vk::DeviceMemory::null();
+                }
+            }
         }
     }
 
@@ -361,11 +372,17 @@ impl VulkanState {
     /// the swapchain image from its tracked layout (`UNDEFINED` on first use,
     /// `PRESENT_SRC_KHR` after present) to `TRANSFER_DST_OPTIMAL` and back to
     /// `PRESENT_SRC_KHR` (B-101).
-    pub(super) fn blit_hdr_to_swapchain(&mut self, cmd: vk::CommandBuffer, image_index: u32) {
+    pub(super) fn blit_hdr_to_swapchain(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        image_index: u32,
+    ) {
         if !self.hdr_target {
             return;
         }
         let idx = image_index as usize;
+        let hdr_img = self.hdr_color_image[frame];
         let dst = self.swapchain_images[idx];
         let dst_old_layout = self.swapchain_image_layouts[idx];
         let range = vk::ImageSubresourceRange {
@@ -381,7 +398,7 @@ impl VulkanState {
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(self.hdr_color_image)
+                .image(hdr_img)
                 .subresource_range(range)
                 .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
@@ -436,7 +453,7 @@ impl VulkanState {
                 ])];
             self.device.cmd_blit_image(
                 cmd,
-                self.hdr_color_image,
+                hdr_img,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -449,7 +466,7 @@ impl VulkanState {
                     .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.hdr_color_image)
+                    .image(hdr_img)
                     .subresource_range(range)
                     .src_access_mask(vk::AccessFlags::TRANSFER_READ)
                     .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),

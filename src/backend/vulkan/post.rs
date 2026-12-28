@@ -56,6 +56,27 @@ pub(crate) struct FxaaPushConstants {
     pub(crate) params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub(crate) struct DofPushConstants {
+    pub(crate) params0: [f32; 4],
+    pub(crate) params1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub(crate) struct MotionBlurUniforms {
+    pub(crate) inv_view_proj: [[f32; 4]; 4],
+    pub(crate) prev_view_proj: [[f32; 4]; 4],
+    pub(crate) params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub(crate) struct LutPushConstants {
+    pub(crate) params: [f32; 4],
+}
+
 pub(crate) struct PostImage {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -63,11 +84,53 @@ pub(crate) struct PostImage {
     pub(crate) extent: vk::Extent2D,
 }
 
+pub(crate) struct PostFrameTargets {
+    pub(crate) bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+    pub(crate) bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+    pub(crate) bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
+    pub(crate) fxaa_set: vk::DescriptorSet,
+    pub(crate) dof_set: vk::DescriptorSet,
+    pub(crate) motion_blur_set: vk::DescriptorSet,
+    pub(crate) lut_set: vk::DescriptorSet,
+    pub(crate) bloom_mips: Vec<PostImage>,
+    pub(crate) bloom_blur_temp: Vec<PostImage>,
+    pub(crate) ssao_image: PostImage,
+    pub(crate) scratch_image: PostImage,
+    pub(crate) oit_accum: PostImage,
+    pub(crate) oit_reveal: PostImage,
+    pub(crate) oit_framebuffer: vk::Framebuffer,
+    pub(crate) layouts_initialized: bool,
+}
+
+impl PostFrameTargets {
+    fn destroy(&mut self, device: &ash::Device) {
+        for img in self.bloom_mips.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        for img in self.bloom_blur_temp.drain(..) {
+            destroy_post_image(device, &img);
+        }
+        destroy_post_image(device, &self.ssao_image);
+        destroy_post_image(device, &self.scratch_image);
+        unsafe {
+            if self.oit_framebuffer != vk::Framebuffer::null() {
+                device.destroy_framebuffer(self.oit_framebuffer, None);
+                self.oit_framebuffer = vk::Framebuffer::null();
+            }
+        }
+        destroy_post_image(device, &self.oit_accum);
+        destroy_post_image(device, &self.oit_reveal);
+    }
+}
+
 pub(crate) struct PostProcessResources {
     pub(crate) bloom_config: BloomConfig,
     pub(crate) ssao_config: SsaoConfig,
     pub(crate) fog_config: FogConfig,
     pub(crate) fxaa_config: FxaaConfig,
+    pub(crate) lut_config: LutConfig,
+    pub(crate) dof_config: DepthOfFieldConfig,
+    pub(crate) motion_blur_config: MotionBlurConfig,
     pub(crate) format: vk::Format,
     pub(crate) sampler: vk::Sampler,
     pub(crate) descriptor_pool: vk::DescriptorPool,
@@ -75,12 +138,9 @@ pub(crate) struct PostProcessResources {
     pub(crate) bloom_down_set_layout: vk::DescriptorSetLayout,
     pub(crate) bloom_down_pipeline_layout: vk::PipelineLayout,
     pub(crate) bloom_down_pipeline: vk::Pipeline,
-    pub(crate) bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
 
     pub(crate) bloom_blur_pipeline_layout: vk::PipelineLayout,
     pub(crate) bloom_blur_pipeline: vk::Pipeline,
-    pub(crate) bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
-    pub(crate) bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS],
 
     pub(crate) ssao_set_layout: vk::DescriptorSetLayout,
     pub(crate) ssao_pipeline_layout: vk::PipelineLayout,
@@ -96,18 +156,28 @@ pub(crate) struct PostProcessResources {
     pub(crate) fog_uniform_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
     pub(crate) fxaa_pipeline_layout: vk::PipelineLayout,
     pub(crate) fxaa_pipeline: vk::Pipeline,
-    pub(crate) fxaa_set: vk::DescriptorSet,
 
-    pub(crate) bloom_mips: Vec<PostImage>,
-    pub(crate) bloom_blur_temp: Vec<PostImage>,
-    pub(crate) ssao_image: PostImage,
-    pub(crate) scratch_image: PostImage,
-    pub(crate) oit_accum: PostImage,
-    pub(crate) oit_reveal: PostImage,
+    pub(crate) dof_set_layout: vk::DescriptorSetLayout,
+    pub(crate) dof_pipeline_layout: vk::PipelineLayout,
+    pub(crate) dof_pipeline: vk::Pipeline,
+
+    pub(crate) motion_blur_set_layout: vk::DescriptorSetLayout,
+    pub(crate) motion_blur_pipeline_layout: vk::PipelineLayout,
+    pub(crate) motion_blur_pipeline: vk::Pipeline,
+    pub(crate) motion_blur_uniform_buffers:
+        [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+
+    pub(crate) lut_set_layout: vk::DescriptorSetLayout,
+    pub(crate) lut_pipeline_layout: vk::PipelineLayout,
+    pub(crate) lut_pipeline: vk::Pipeline,
+    pub(crate) lut_image: vk::Image,
+    pub(crate) lut_memory: vk::DeviceMemory,
+    pub(crate) lut_view: vk::ImageView,
+    pub(crate) lut_size: u32,
+
     pub(crate) oit_render_pass: vk::RenderPass,
-    pub(crate) oit_framebuffer: vk::Framebuffer,
     pub(crate) oit_pipeline: vk::Pipeline,
-    pub(crate) layouts_initialized: bool,
+    pub(crate) frames: [PostFrameTargets; MAX_FRAMES_IN_FLIGHT],
 }
 
 pub(crate) fn create_compute_pipeline_with_push(
@@ -218,11 +288,13 @@ impl PostProcessResources {
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
+        command_pool: vk::CommandPool,
+        graphics_queue: vk::Queue,
         extent: vk::Extent2D,
         format: vk::Format,
         depth_format: vk::Format,
-        hdr_color_view: vk::ImageView,
-        depth_src_view: vk::ImageView,
+        hdr_color_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+        depth_src_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
         lit_pipeline_layout: vk::PipelineLayout,
         vert_spv_words: &[u32],
     ) -> Result<Self, RendererError> {
@@ -241,6 +313,9 @@ impl PostProcessResources {
         let ssao_config = SsaoConfig::default();
         let fog_config = FogConfig::default();
         let fxaa_config = FxaaConfig::default();
+        let lut_config = LutConfig::default();
+        let dof_config = DepthOfFieldConfig::default();
+        let motion_blur_config = MotionBlurConfig::default();
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -370,13 +445,92 @@ impl PostProcessResources {
             std::mem::size_of::<FxaaPushConstants>() as u32,
         )?;
 
-        let total_sets = (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT * 2 + 1) as u32;
+        let dof_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let dof_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dof_bindings),
+                None,
+            )?
+        };
+        let (dof_pipeline_layout, dof_pipeline) = create_compute_pipeline_with_push(
+            device,
+            POST_DOF_SPV,
+            dof_set_layout,
+            std::mem::size_of::<DofPushConstants>() as u32,
+        )?;
+
+        let mb_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let motion_blur_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&mb_bindings),
+                None,
+            )?
+        };
+        let (motion_blur_pipeline_layout, motion_blur_pipeline) =
+            create_compute_pipeline_with_push(
+                device,
+                POST_MOTION_BLUR_SPV,
+                motion_blur_set_layout,
+                0,
+            )?;
+
+        let lut_set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dof_bindings),
+                None,
+            )?
+        };
+        let (lut_pipeline_layout, lut_pipeline) = create_compute_pipeline_with_push(
+            device,
+            POST_LUT_SPV,
+            lut_set_layout,
+            std::mem::size_of::<LutPushConstants>() as u32,
+        )?;
+
+        let total_sets =
+            ((BLOOM_MIP_LEVELS * 3 + 4) * MAX_FRAMES_IN_FLIGHT + MAX_FRAMES_IN_FLIGHT * 2) as u32;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(
-                    (BLOOM_MIP_LEVELS * 3
-                        + 1
+                    (((BLOOM_MIP_LEVELS * 3 + 7) * MAX_FRAMES_IN_FLIGHT)
                         + MAX_FRAMES_IN_FLIGHT
                         + MAX_FRAMES_IN_FLIGHT * (BLOOM_MIP_LEVELS + 5)) as u32,
                 ),
@@ -385,7 +539,7 @@ impl PostProcessResources {
                 .descriptor_count(total_sets),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count((MAX_FRAMES_IN_FLIGHT * 2) as u32),
+                .descriptor_count((MAX_FRAMES_IN_FLIGHT * 3) as u32),
         ];
         let descriptor_pool = unsafe {
             device.create_descriptor_pool(
@@ -397,10 +551,25 @@ impl PostProcessResources {
         };
 
         let mut set_layouts = Vec::with_capacity(total_sets as usize);
-        set_layouts.extend(std::iter::repeat_n(bloom_down_set_layout, BLOOM_MIP_LEVELS * 3));
+        set_layouts.extend(std::iter::repeat_n(
+            bloom_down_set_layout,
+            BLOOM_MIP_LEVELS * 3 * MAX_FRAMES_IN_FLIGHT,
+        ));
         set_layouts.extend(std::iter::repeat_n(ssao_set_layout, MAX_FRAMES_IN_FLIGHT));
-        set_layouts.extend(std::iter::repeat_n(composite_set_layout, MAX_FRAMES_IN_FLIGHT));
-        set_layouts.push(bloom_down_set_layout);
+        set_layouts.extend(std::iter::repeat_n(
+            composite_set_layout,
+            MAX_FRAMES_IN_FLIGHT,
+        ));
+        set_layouts.extend(std::iter::repeat_n(
+            bloom_down_set_layout,
+            MAX_FRAMES_IN_FLIGHT,
+        ));
+        set_layouts.extend(std::iter::repeat_n(dof_set_layout, MAX_FRAMES_IN_FLIGHT));
+        set_layouts.extend(std::iter::repeat_n(
+            motion_blur_set_layout,
+            MAX_FRAMES_IN_FLIGHT,
+        ));
+        set_layouts.extend(std::iter::repeat_n(lut_set_layout, MAX_FRAMES_IN_FLIGHT));
         let allocated = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -408,43 +577,84 @@ impl PostProcessResources {
                     .set_layouts(&set_layouts),
             )?
         };
-        let bloom_down_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
-            allocated[0..BLOOM_MIP_LEVELS].try_into().map_err(|_| {
-                RendererError::VulkanError("unexpected bloom_down descriptor set count".to_string())
-            })?;
-        let bloom_blur_h_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
-            allocated[BLOOM_MIP_LEVELS..BLOOM_MIP_LEVELS * 2]
-                .try_into()
-                .map_err(|_| {
-                    RendererError::VulkanError(
-                        "unexpected bloom_blur_h descriptor set count".to_string(),
-                    )
-                })?;
-        let bloom_blur_v_sets: [vk::DescriptorSet; BLOOM_MIP_LEVELS] =
-            allocated[BLOOM_MIP_LEVELS * 2..BLOOM_MIP_LEVELS * 3]
-                .try_into()
-                .map_err(|_| {
-                    RendererError::VulkanError(
-                        "unexpected bloom_blur_v descriptor set count".to_string(),
-                    )
-                })?;
-        let ssao_base = BLOOM_MIP_LEVELS * 3;
+        let mut cursor = 0usize;
+        let mut bloom_down_sets_arr = [[vk::DescriptorSet::null(); BLOOM_MIP_LEVELS]; MAX_FRAMES_IN_FLIGHT];
+        let mut bloom_blur_h_sets_arr = [[vk::DescriptorSet::null(); BLOOM_MIP_LEVELS]; MAX_FRAMES_IN_FLIGHT];
+        let mut bloom_blur_v_sets_arr = [[vk::DescriptorSet::null(); BLOOM_MIP_LEVELS]; MAX_FRAMES_IN_FLIGHT];
+        for f in 0..MAX_FRAMES_IN_FLIGHT {
+            bloom_down_sets_arr[f] =
+                allocated[cursor..cursor + BLOOM_MIP_LEVELS]
+                    .try_into()
+                    .map_err(|_| {
+                        RendererError::VulkanError(
+                            "unexpected bloom_down descriptor set count".to_string(),
+                        )
+                    })?;
+            cursor += BLOOM_MIP_LEVELS;
+            bloom_blur_h_sets_arr[f] =
+                allocated[cursor..cursor + BLOOM_MIP_LEVELS]
+                    .try_into()
+                    .map_err(|_| {
+                        RendererError::VulkanError(
+                            "unexpected bloom_blur_h descriptor set count".to_string(),
+                        )
+                    })?;
+            cursor += BLOOM_MIP_LEVELS;
+            bloom_blur_v_sets_arr[f] =
+                allocated[cursor..cursor + BLOOM_MIP_LEVELS]
+                    .try_into()
+                    .map_err(|_| {
+                        RendererError::VulkanError(
+                            "unexpected bloom_blur_v descriptor set count".to_string(),
+                        )
+                    })?;
+            cursor += BLOOM_MIP_LEVELS;
+        }
         let ssao_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
-            allocated[ssao_base..ssao_base + MAX_FRAMES_IN_FLIGHT]
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
                 .try_into()
                 .map_err(|_| {
                     RendererError::VulkanError("unexpected ssao descriptor set count".to_string())
                 })?;
-        let composite_base = ssao_base + MAX_FRAMES_IN_FLIGHT;
+        cursor += MAX_FRAMES_IN_FLIGHT;
         let composite_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
-            allocated[composite_base..composite_base + MAX_FRAMES_IN_FLIGHT]
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
                 .try_into()
                 .map_err(|_| {
                     RendererError::VulkanError(
                         "unexpected composite descriptor set count".to_string(),
                     )
                 })?;
-        let fxaa_set = allocated[composite_base + MAX_FRAMES_IN_FLIGHT];
+        cursor += MAX_FRAMES_IN_FLIGHT;
+        let fxaa_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .map_err(|_| {
+                    RendererError::VulkanError("unexpected fxaa descriptor set count".to_string())
+                })?;
+        cursor += MAX_FRAMES_IN_FLIGHT;
+        let dof_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .map_err(|_| {
+                    RendererError::VulkanError("unexpected dof descriptor set count".to_string())
+                })?;
+        cursor += MAX_FRAMES_IN_FLIGHT;
+        let motion_blur_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .map_err(|_| {
+                    RendererError::VulkanError(
+                        "unexpected motion blur descriptor set count".to_string(),
+                    )
+                })?;
+        cursor += MAX_FRAMES_IN_FLIGHT;
+        let lut_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[cursor..cursor + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .map_err(|_| {
+                    RendererError::VulkanError("unexpected lut descriptor set count".to_string())
+                })?;
 
         let mut ssao_uniform_buffers = [
             (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
@@ -520,44 +730,121 @@ impl PostProcessResources {
             *slot = (buffer, memory, ptr);
         }
 
+        let mut motion_blur_uniform_buffers = [
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+        ];
+        let mb_ubo_size = std::mem::size_of::<MotionBlurUniforms>() as vk::DeviceSize;
+        for slot in &mut motion_blur_uniform_buffers {
+            let buffer = unsafe {
+                device.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(mb_ubo_size)
+                        .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )?
+            };
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let mem_type = find_memory_type(
+                instance,
+                physical_device,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let memory = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )?
+            };
+            let ptr = unsafe {
+                device.bind_buffer_memory(buffer, memory, 0)?;
+                device.map_memory(memory, 0, mb_ubo_size, vk::MemoryMapFlags::empty())? as *mut u8
+            };
+            *slot = (buffer, memory, ptr);
+        }
+
+        let identity_lut = generate_identity_lut_3d(DEFAULT_LUT_SIZE);
+        let (lut_image, lut_memory, lut_view) = create_lut_texture_3d(
+            instance,
+            physical_device,
+            device,
+            command_pool,
+            graphics_queue,
+            DEFAULT_LUT_SIZE,
+            &identity_lut,
+        )?;
+        let lut_size = DEFAULT_LUT_SIZE;
+
         let kernel_vec = ssao_hemisphere_kernel(SSAO_KERNEL_SIZE);
         let mut ssao_kernel = [[0.0f32; 4]; SSAO_KERNEL_SIZE];
         for (dst, src) in ssao_kernel.iter_mut().zip(kernel_vec.iter()) {
             *dst = [src[0], src[1], src[2], 0.0];
         }
 
-        let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
-            Self::alloc_targets(instance, physical_device, device, extent, format)?;
-        let (oit_accum, oit_reveal) =
-            Self::alloc_oit_targets(instance, physical_device, device, extent)?;
         let oit_render_pass = create_oit_render_pass(device, depth_format)?;
-        let oit_framebuffer = create_oit_framebuffer(
-            device,
-            oit_render_pass,
-            oit_accum.view,
-            oit_reveal.view,
-            depth_src_view,
-            extent,
-        )?;
         let oit_pipeline =
             create_oit_pipeline(device, oit_render_pass, lit_pipeline_layout, vert_spv_words)?;
+
+        let mut frame_targets = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        for f in 0..MAX_FRAMES_IN_FLIGHT {
+            let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
+                Self::alloc_targets(instance, physical_device, device, extent, format)?;
+            let (oit_accum, oit_reveal) =
+                Self::alloc_oit_targets(instance, physical_device, device, extent)?;
+            let oit_framebuffer = create_oit_framebuffer(
+                device,
+                oit_render_pass,
+                oit_accum.view,
+                oit_reveal.view,
+                depth_src_views[f],
+                extent,
+            )?;
+            frame_targets.push(PostFrameTargets {
+                bloom_down_sets: bloom_down_sets_arr[f],
+                bloom_blur_h_sets: bloom_blur_h_sets_arr[f],
+                bloom_blur_v_sets: bloom_blur_v_sets_arr[f],
+                fxaa_set: fxaa_sets[f],
+                dof_set: dof_sets[f],
+                motion_blur_set: motion_blur_sets[f],
+                lut_set: lut_sets[f],
+                bloom_mips,
+                bloom_blur_temp,
+                ssao_image,
+                scratch_image,
+                oit_accum,
+                oit_reveal,
+                oit_framebuffer,
+                layouts_initialized: false,
+            });
+        }
+        let mut iter = frame_targets.into_iter();
+        let f0 = iter
+            .next()
+            .ok_or_else(|| RendererError::VulkanError("missing post frame 0".to_string()))?;
+        let f1 = iter
+            .next()
+            .ok_or_else(|| RendererError::VulkanError("missing post frame 1".to_string()))?;
 
         let res = Self {
             bloom_config,
             ssao_config,
             fog_config,
             fxaa_config,
+            lut_config,
+            dof_config,
+            motion_blur_config,
             format,
             sampler,
             descriptor_pool,
             bloom_down_set_layout,
             bloom_down_pipeline_layout,
             bloom_down_pipeline,
-            bloom_down_sets,
             bloom_blur_pipeline_layout,
             bloom_blur_pipeline,
-            bloom_blur_h_sets,
-            bloom_blur_v_sets,
             ssao_set_layout,
             ssao_pipeline_layout,
             ssao_pipeline,
@@ -571,19 +858,25 @@ impl PostProcessResources {
             fog_uniform_buffers,
             fxaa_pipeline_layout,
             fxaa_pipeline,
-            fxaa_set,
-            bloom_mips,
-            bloom_blur_temp,
-            ssao_image,
-            scratch_image,
-            oit_accum,
-            oit_reveal,
+            dof_set_layout,
+            dof_pipeline_layout,
+            dof_pipeline,
+            motion_blur_set_layout,
+            motion_blur_pipeline_layout,
+            motion_blur_pipeline,
+            motion_blur_uniform_buffers,
+            lut_set_layout,
+            lut_pipeline_layout,
+            lut_pipeline,
+            lut_image,
+            lut_memory,
+            lut_view,
+            lut_size,
             oit_render_pass,
-            oit_framebuffer,
             oit_pipeline,
-            layouts_initialized: false,
+            frames: [f0, f1],
         };
-        res.write_descriptors(device, hdr_color_view, depth_src_view);
+        res.write_descriptors(device, hdr_color_views, depth_src_views);
         Ok(res)
     }
 
@@ -676,84 +969,87 @@ impl PostProcessResources {
     pub(crate) fn write_descriptors(
         &self,
         device: &ash::Device,
-        hdr_color_view: vk::ImageView,
-        depth_src_view: vk::ImageView,
+        hdr_color_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+        depth_src_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     ) {
-        for i in 0..BLOOM_MIP_LEVELS {
-            let down_src_view = if i == 0 {
-                hdr_color_view
-            } else {
-                self.bloom_mips[i - 1].view
-            };
-            let down_src_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image_view(down_src_view)
-                .sampler(self.sampler)];
-            let down_dst_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::GENERAL)
-                .image_view(self.bloom_mips[i].view)];
-            let h_src_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image_view(self.bloom_mips[i].view)
-                .sampler(self.sampler)];
-            let h_dst_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::GENERAL)
-                .image_view(self.bloom_blur_temp[i].view)];
-            let v_src_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image_view(self.bloom_blur_temp[i].view)
-                .sampler(self.sampler)];
-            let v_dst_info = [vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::GENERAL)
-                .image_view(self.bloom_mips[i].view)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_down_sets[i])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&down_src_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_down_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&down_dst_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_blur_h_sets[i])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&h_src_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_blur_h_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&h_dst_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_blur_v_sets[i])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&v_src_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.bloom_blur_v_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&v_dst_info),
-            ];
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
-
-        let depth_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(depth_src_view)
-            .sampler(self.sampler)];
-        let ssao_dst_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::GENERAL)
-            .image_view(self.ssao_image.view)];
         for frame in 0..MAX_FRAMES_IN_FLIGHT {
-            let ubo_info = [vk::DescriptorBufferInfo::default()
+            let f = &self.frames[frame];
+            let hdr_color_view = hdr_color_views[frame];
+            let depth_src_view = depth_src_views[frame];
+            for i in 0..BLOOM_MIP_LEVELS {
+                let down_src_view = if i == 0 {
+                    hdr_color_view
+                } else {
+                    f.bloom_mips[i - 1].view
+                };
+                let down_src_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image_view(down_src_view)
+                    .sampler(self.sampler)];
+                let down_dst_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .image_view(f.bloom_mips[i].view)];
+                let h_src_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image_view(f.bloom_mips[i].view)
+                    .sampler(self.sampler)];
+                let h_dst_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .image_view(f.bloom_blur_temp[i].view)];
+                let v_src_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image_view(f.bloom_blur_temp[i].view)
+                    .sampler(self.sampler)];
+                let v_dst_info = [vk::DescriptorImageInfo::default()
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .image_view(f.bloom_mips[i].view)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_down_sets[i])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&down_src_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_down_sets[i])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&down_dst_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_blur_h_sets[i])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&h_src_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_blur_h_sets[i])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&h_dst_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_blur_v_sets[i])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&v_src_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.bloom_blur_v_sets[i])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&v_dst_info),
+                ];
+                unsafe { device.update_descriptor_sets(&writes, &[]) };
+            }
+
+            let depth_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(depth_src_view)
+                .sampler(self.sampler)];
+            let ssao_dst_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::GENERAL)
+                .image_view(f.ssao_image.view)];
+            let ssao_ubo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(self.ssao_uniform_buffers[frame].0)
                 .offset(0)
                 .range(std::mem::size_of::<SsaoUniforms>() as vk::DeviceSize)];
-            let writes = [
+            let ssao_writes = [
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.ssao_sets[frame])
                     .dst_binding(0)
@@ -768,46 +1064,44 @@ impl PostProcessResources {
                     .dst_set(self.ssao_sets[frame])
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&ubo_info),
+                    .buffer_info(&ssao_ubo_info),
             ];
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
+            unsafe { device.update_descriptor_sets(&ssao_writes, &[]) };
 
-        let hdr_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(hdr_color_view)
-            .sampler(self.sampler)];
-        let bloom_infos: Vec<vk::DescriptorImageInfo> = self
-            .bloom_mips
-            .iter()
-            .map(|mip| {
-                vk::DescriptorImageInfo::default()
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image_view(mip.view)
-                    .sampler(self.sampler)
-            })
-            .collect();
-        let ssao_read_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(self.ssao_image.view)
-            .sampler(self.sampler)];
-        let scratch_dst_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::GENERAL)
-            .image_view(self.scratch_image.view)];
-        let oit_accum_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(self.oit_accum.view)
-            .sampler(self.sampler)];
-        let oit_reveal_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(self.oit_reveal.view)
-            .sampler(self.sampler)];
-        for frame in 0..MAX_FRAMES_IN_FLIGHT {
+            let hdr_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(hdr_color_view)
+                .sampler(self.sampler)];
+            let bloom_infos: Vec<vk::DescriptorImageInfo> = f
+                .bloom_mips
+                .iter()
+                .map(|mip| {
+                    vk::DescriptorImageInfo::default()
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image_view(mip.view)
+                        .sampler(self.sampler)
+                })
+                .collect();
+            let ssao_read_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(f.ssao_image.view)
+                .sampler(self.sampler)];
+            let scratch_dst_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::GENERAL)
+                .image_view(f.scratch_image.view)];
+            let oit_accum_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(f.oit_accum.view)
+                .sampler(self.sampler)];
+            let oit_reveal_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(f.oit_reveal.view)
+                .sampler(self.sampler)];
             let fog_ubo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(self.fog_uniform_buffers[frame].0)
                 .offset(0)
                 .range(std::mem::size_of::<FogUniforms>() as vk::DeviceSize)];
-            let writes = [
+            let comp_writes = [
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.composite_sets[frame])
                     .dst_binding(0)
@@ -849,21 +1143,91 @@ impl PostProcessResources {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&fog_ubo_info),
             ];
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
+            unsafe { device.update_descriptor_sets(&comp_writes, &[]) };
+
+            let fxaa_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.fxaa_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.fxaa_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&scratch_dst_info),
+            ];
+            let dof_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.dof_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.dof_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.dof_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&scratch_dst_info),
+            ];
+            let mb_ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.motion_blur_uniform_buffers[frame].0)
+                .offset(0)
+                .range(std::mem::size_of::<MotionBlurUniforms>() as vk::DeviceSize)];
+            let mb_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.motion_blur_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.motion_blur_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.motion_blur_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&scratch_dst_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.motion_blur_set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&mb_ubo_info),
+            ];
+            let lut_info = [vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(self.lut_view)
+                .sampler(self.sampler)];
+            let lut_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.lut_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.lut_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&lut_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.lut_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&scratch_dst_info),
+            ];
+            unsafe {
+                device.update_descriptor_sets(&fxaa_writes, &[]);
+                device.update_descriptor_sets(&dof_writes, &[]);
+                device.update_descriptor_sets(&mb_writes, &[]);
+                device.update_descriptor_sets(&lut_writes, &[]);
+            }
         }
-        let fxaa_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.fxaa_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&hdr_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.fxaa_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&scratch_dst_info),
-        ];
-        unsafe { device.update_descriptor_sets(&fxaa_writes, &[]) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -874,42 +1238,86 @@ impl PostProcessResources {
         device: &ash::Device,
         extent: vk::Extent2D,
         format: vk::Format,
-        hdr_color_view: vk::ImageView,
-        depth_src_view: vk::ImageView,
+        hdr_color_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
+        depth_src_views: &[vk::ImageView; MAX_FRAMES_IN_FLIGHT],
     ) -> Result<(), RendererError> {
-        for img in self.bloom_mips.drain(..) {
-            destroy_post_image(device, &img);
-        }
-        for img in self.bloom_blur_temp.drain(..) {
-            destroy_post_image(device, &img);
-        }
-        destroy_post_image(device, &self.ssao_image);
-        destroy_post_image(device, &self.scratch_image);
-        unsafe { device.destroy_framebuffer(self.oit_framebuffer, None) };
-        destroy_post_image(device, &self.oit_accum);
-        destroy_post_image(device, &self.oit_reveal);
-        let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
-            Self::alloc_targets(instance, physical_device, device, extent, format)?;
-        let (oit_accum, oit_reveal) =
-            Self::alloc_oit_targets(instance, physical_device, device, extent)?;
-        let oit_framebuffer = create_oit_framebuffer(
-            device,
-            self.oit_render_pass,
-            oit_accum.view,
-            oit_reveal.view,
-            depth_src_view,
-            extent,
-        )?;
         self.format = format;
-        self.bloom_mips = bloom_mips;
-        self.bloom_blur_temp = bloom_blur_temp;
-        self.ssao_image = ssao_image;
-        self.scratch_image = scratch_image;
-        self.oit_accum = oit_accum;
-        self.oit_reveal = oit_reveal;
-        self.oit_framebuffer = oit_framebuffer;
-        self.layouts_initialized = false;
-        self.write_descriptors(device, hdr_color_view, depth_src_view);
+        for (frame, f) in self.frames.iter_mut().enumerate() {
+            f.destroy(device);
+            let (bloom_mips, bloom_blur_temp, ssao_image, scratch_image) =
+                Self::alloc_targets(instance, physical_device, device, extent, format)?;
+            let (oit_accum, oit_reveal) =
+                Self::alloc_oit_targets(instance, physical_device, device, extent)?;
+            let oit_framebuffer = create_oit_framebuffer(
+                device,
+                self.oit_render_pass,
+                oit_accum.view,
+                oit_reveal.view,
+                depth_src_views[frame],
+                extent,
+            )?;
+            f.bloom_mips = bloom_mips;
+            f.bloom_blur_temp = bloom_blur_temp;
+            f.ssao_image = ssao_image;
+            f.scratch_image = scratch_image;
+            f.oit_accum = oit_accum;
+            f.oit_reveal = oit_reveal;
+            f.oit_framebuffer = oit_framebuffer;
+            f.layouts_initialized = false;
+        }
+        self.write_descriptors(device, hdr_color_views, depth_src_views);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_lut_data(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        command_pool: vk::CommandPool,
+        graphics_queue: vk::Queue,
+        size: u32,
+        data: &[[f32; 4]],
+    ) -> Result<(), RendererError> {
+        let (new_img, new_mem, new_view) = create_lut_texture_3d(
+            instance,
+            physical_device,
+            device,
+            command_pool,
+            graphics_queue,
+            size,
+            data,
+        )?;
+        unsafe {
+            let _ = device.device_wait_idle();
+            if self.lut_view != vk::ImageView::null() {
+                device.destroy_image_view(self.lut_view, None);
+            }
+            if self.lut_image != vk::Image::null() {
+                device.destroy_image(self.lut_image, None);
+            }
+            if self.lut_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.lut_memory, None);
+            }
+        }
+        self.lut_image = new_img;
+        self.lut_memory = new_mem;
+        self.lut_view = new_view;
+        self.lut_size = size;
+        self.lut_config.size = size;
+        let lut_info = [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(self.lut_view)
+            .sampler(self.sampler)];
+        for f in &self.frames {
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(f.lut_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&lut_info)];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
         Ok(())
     }
 
@@ -933,10 +1341,15 @@ impl PostProcessResources {
         fog_active: bool,
         sun_dir: Vec3,
         fxaa_active: bool,
+        dof_active: bool,
+        motion_blur_active: bool,
+        lut_active: bool,
+        prev_view_proj: Mat4,
+        prev_view_proj_valid: bool,
     ) {
         let active_mips = self.bloom_config.mip_levels.clamp(1, BLOOM_MIP_LEVELS);
-        let init_needed = !self.layouts_initialized;
-        let depth_needed = ssao_active || fog_active;
+        let init_needed = !self.frames[frame].layouts_initialized;
+        let depth_needed = ssao_active || fog_active || dof_active || motion_blur_active;
 
         // Transition HDR color target into shader-read for bloom/composite.
         let hdr_to_read = [image_barrier(
@@ -961,8 +1374,9 @@ impl PostProcessResources {
 
         // First-use initialization so every descriptor bound by composite sits in a valid layout.
         if init_needed {
-            let mut init_barriers = Vec::with_capacity(self.bloom_mips.len() * 2 + 1);
-            for mip in &self.bloom_mips {
+            let pf = &mut self.frames[frame];
+            let mut init_barriers = Vec::with_capacity(pf.bloom_mips.len() * 2 + 3);
+            for mip in &pf.bloom_mips {
                 init_barriers.push(image_barrier(
                     mip.image,
                     vk::ImageAspectFlags::COLOR,
@@ -972,7 +1386,7 @@ impl PostProcessResources {
                     vk::AccessFlags::SHADER_READ,
                 ));
             }
-            for tmp in &self.bloom_blur_temp {
+            for tmp in &pf.bloom_blur_temp {
                 init_barriers.push(image_barrier(
                     tmp.image,
                     vk::ImageAspectFlags::COLOR,
@@ -983,7 +1397,7 @@ impl PostProcessResources {
                 ));
             }
             init_barriers.push(image_barrier(
-                self.ssao_image.image,
+                pf.ssao_image.image,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -992,7 +1406,7 @@ impl PostProcessResources {
             ));
             if !oit_active {
                 init_barriers.push(image_barrier(
-                    self.oit_accum.image,
+                    pf.oit_accum.image,
                     vk::ImageAspectFlags::COLOR,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1000,7 +1414,7 @@ impl PostProcessResources {
                     vk::AccessFlags::SHADER_READ,
                 ));
                 init_barriers.push(image_barrier(
-                    self.oit_reveal.image,
+                    pf.oit_reveal.image,
                     vk::ImageAspectFlags::COLOR,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1019,8 +1433,9 @@ impl PostProcessResources {
                     &init_barriers,
                 );
             }
-            self.layouts_initialized = true;
+            pf.layouts_initialized = true;
         }
+        let pf = &self.frames[frame];
 
         // Transition depth once if SSAO or composite fog samples it.
         if depth_needed {
@@ -1068,7 +1483,7 @@ impl PostProcessResources {
                 );
             }
             let begin_barriers = [image_barrier(
-                self.ssao_image.image,
+                pf.ssao_image.image,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::GENERAL,
@@ -1096,12 +1511,12 @@ impl PostProcessResources {
                 );
                 device.cmd_dispatch(
                     cmd,
-                    self.ssao_image.extent.width.div_ceil(8),
-                    self.ssao_image.extent.height.div_ceil(8),
+                    pf.ssao_image.extent.width.div_ceil(8),
+                    pf.ssao_image.extent.height.div_ceil(8),
                     1,
                 );
                 let end_barriers = [image_barrier(
-                    self.ssao_image.image,
+                    pf.ssao_image.image,
                     vk::ImageAspectFlags::COLOR,
                     vk::ImageLayout::GENERAL,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1124,7 +1539,7 @@ impl PostProcessResources {
         if bloom_active {
             let w = gaussian_kernel_5_weights(self.bloom_config.blur_sigma);
             for i in 0..active_mips {
-                let mip_ext = self.bloom_mips[i].extent;
+                let mip_ext = pf.bloom_mips[i].extent;
                 let gx = mip_ext.width.div_ceil(8);
                 let gy = mip_ext.height.div_ceil(8);
                 let down_pc = BloomDownsamplePushConstants {
@@ -1137,7 +1552,7 @@ impl PostProcessResources {
                 };
                 unsafe {
                     let to_general = [image_barrier(
-                        self.bloom_mips[i].image,
+                        pf.bloom_mips[i].image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::GENERAL,
@@ -1163,7 +1578,7 @@ impl PostProcessResources {
                         vk::PipelineBindPoint::COMPUTE,
                         self.bloom_down_pipeline_layout,
                         0,
-                        &[self.bloom_down_sets[i]],
+                        &[pf.bloom_down_sets[i]],
                         &[],
                     );
                     device.cmd_push_constants(
@@ -1177,7 +1592,7 @@ impl PostProcessResources {
 
                     // Downsample output is read by both the next mip and the horizontal blur.
                     let to_read = [image_barrier(
-                        self.bloom_mips[i].image,
+                        pf.bloom_mips[i].image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::GENERAL,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1197,7 +1612,7 @@ impl PostProcessResources {
             }
 
             for i in 0..active_mips {
-                let mip_ext = self.bloom_mips[i].extent;
+                let mip_ext = pf.bloom_mips[i].extent;
                 let gx = mip_ext.width.div_ceil(8);
                 let gy = mip_ext.height.div_ceil(8);
                 let h_pc = BloomBlurPushConstants {
@@ -1212,7 +1627,7 @@ impl PostProcessResources {
                 };
                 unsafe {
                     let h_begin = [image_barrier(
-                        self.bloom_blur_temp[i].image,
+                        pf.bloom_blur_temp[i].image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::GENERAL,
@@ -1238,7 +1653,7 @@ impl PostProcessResources {
                         vk::PipelineBindPoint::COMPUTE,
                         self.bloom_blur_pipeline_layout,
                         0,
-                        &[self.bloom_blur_h_sets[i]],
+                        &[pf.bloom_blur_h_sets[i]],
                         &[],
                     );
                     device.cmd_push_constants(
@@ -1252,7 +1667,7 @@ impl PostProcessResources {
 
                     let v_begin = [
                         image_barrier(
-                            self.bloom_blur_temp[i].image,
+                            pf.bloom_blur_temp[i].image,
                             vk::ImageAspectFlags::COLOR,
                             vk::ImageLayout::GENERAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1260,7 +1675,7 @@ impl PostProcessResources {
                             vk::AccessFlags::SHADER_READ,
                         ),
                         image_barrier(
-                            self.bloom_mips[i].image,
+                            pf.bloom_mips[i].image,
                             vk::ImageAspectFlags::COLOR,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             vk::ImageLayout::GENERAL,
@@ -1282,7 +1697,7 @@ impl PostProcessResources {
                         vk::PipelineBindPoint::COMPUTE,
                         self.bloom_blur_pipeline_layout,
                         0,
-                        &[self.bloom_blur_v_sets[i]],
+                        &[pf.bloom_blur_v_sets[i]],
                         &[],
                     );
                     device.cmd_push_constants(
@@ -1295,7 +1710,7 @@ impl PostProcessResources {
                     device.cmd_dispatch(cmd, gx, gy, 1);
 
                     let v_end = [image_barrier(
-                        self.bloom_mips[i].image,
+                        pf.bloom_mips[i].image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::GENERAL,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1384,7 +1799,7 @@ impl PostProcessResources {
         };
         unsafe {
             let scratch_begin = [image_barrier(
-                self.scratch_image.image,
+                pf.scratch_image.image,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::GENERAL,
@@ -1429,7 +1844,7 @@ impl PostProcessResources {
 
             let copy_begin = [
                 image_barrier(
-                    self.scratch_image.image,
+                    pf.scratch_image.image,
                     vk::ImageAspectFlags::COLOR,
                     vk::ImageLayout::GENERAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -1474,12 +1889,289 @@ impl PostProcessResources {
                 })];
             device.cmd_copy_image(
                 cmd,
-                self.scratch_image.image,
+                pf.scratch_image.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 hdr_color_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &copy,
             );
+            if dof_active {
+                let dof_pc = DofPushConstants {
+                    params0: [
+                        self.dof_config.focus_distance.max(0.01),
+                        self.dof_config.focus_range.max(0.0),
+                        self.dof_config.max_blur_radius.max(0.0),
+                        self.dof_config.near_blur_scale.max(0.0),
+                    ],
+                    params1: [
+                        self.dof_config.far_blur_scale.max(0.0),
+                        camera.near().max(1e-4),
+                        camera.far().max(camera.near() + 1.0),
+                        0.0,
+                    ],
+                };
+                let begin = [
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &begin,
+                );
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.dof_pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.dof_pipeline_layout,
+                    0,
+                    &[pf.dof_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.dof_pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&dof_pc),
+                );
+                device.cmd_dispatch(cmd, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+                let end = [
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    ),
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &end,
+                );
+                device.cmd_copy_image(
+                    cmd,
+                    pf.scratch_image.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    hdr_color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            if motion_blur_active {
+                let mb_ubo = MotionBlurUniforms {
+                    inv_view_proj: inv_view_proj.to_cols_array_2d(),
+                    prev_view_proj: prev_view_proj.to_cols_array_2d(),
+                    params: [
+                        self.motion_blur_config.strength.clamp(0.0, 2.0),
+                        self.motion_blur_config.max_velocity_px.max(1.0),
+                        self.motion_blur_config.sample_count.clamp(1, 16) as f32,
+                        if prev_view_proj_valid { 1.0 } else { 0.0 },
+                    ],
+                };
+                std::ptr::copy_nonoverlapping(
+                    (&mb_ubo as *const MotionBlurUniforms).cast::<u8>(),
+                    self.motion_blur_uniform_buffers[frame].2,
+                    std::mem::size_of::<MotionBlurUniforms>(),
+                );
+                let begin = [
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &begin,
+                );
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.motion_blur_pipeline,
+                );
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.motion_blur_pipeline_layout,
+                    0,
+                    &[pf.motion_blur_set],
+                    &[],
+                );
+                device.cmd_dispatch(cmd, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+                let end = [
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    ),
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &end,
+                );
+                device.cmd_copy_image(
+                    cmd,
+                    pf.scratch_image.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    hdr_color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            if lut_active {
+                let lut_pc = LutPushConstants {
+                    params: [
+                        self.lut_config.intensity.clamp(0.0, 1.0),
+                        self.lut_size.max(2) as f32,
+                        0.0,
+                        0.0,
+                    ],
+                };
+                let begin = [
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &begin,
+                );
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.lut_pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.lut_pipeline_layout,
+                    0,
+                    &[pf.lut_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.lut_pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&lut_pc),
+                );
+                device.cmd_dispatch(cmd, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+                let end = [
+                    image_barrier(
+                        pf.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    ),
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &end,
+                );
+                device.cmd_copy_image(
+                    cmd,
+                    pf.scratch_image.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    hdr_color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
             if fxaa_active {
                 let (_, _, _, max_steps) = self.fxaa_config.quality.params();
                 let fxaa_pc = FxaaPushConstants {
@@ -1500,7 +2192,7 @@ impl PostProcessResources {
                         vk::AccessFlags::SHADER_READ,
                     ),
                     image_barrier(
-                        self.scratch_image.image,
+                        pf.scratch_image.image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::GENERAL,
@@ -1527,7 +2219,7 @@ impl PostProcessResources {
                     vk::PipelineBindPoint::COMPUTE,
                     self.fxaa_pipeline_layout,
                     0,
-                    &[self.fxaa_set],
+                    &[pf.fxaa_set],
                     &[],
                 );
                 device.cmd_push_constants(
@@ -1545,7 +2237,7 @@ impl PostProcessResources {
                 );
                 let fxaa_copy_begin = [
                     image_barrier(
-                        self.scratch_image.image,
+                        pf.scratch_image.image,
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageLayout::GENERAL,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -1572,7 +2264,7 @@ impl PostProcessResources {
                 );
                 device.cmd_copy_image(
                     cmd,
-                    self.scratch_image.image,
+                    pf.scratch_image.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     hdr_color_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1620,21 +2312,13 @@ impl PostProcessResources {
     }
 
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
-        for img in self.bloom_mips.drain(..) {
-            destroy_post_image(device, &img);
+        for f in &mut self.frames {
+            f.destroy(device);
         }
-        for img in self.bloom_blur_temp.drain(..) {
-            destroy_post_image(device, &img);
-        }
-        destroy_post_image(device, &self.ssao_image);
-        destroy_post_image(device, &self.scratch_image);
         unsafe {
             device.destroy_pipeline(self.oit_pipeline, None);
-            device.destroy_framebuffer(self.oit_framebuffer, None);
             device.destroy_render_pass(self.oit_render_pass, None);
         }
-        destroy_post_image(device, &self.oit_accum);
-        destroy_post_image(device, &self.oit_reveal);
         for (buf, mem, ptr) in self.ssao_uniform_buffers {
             if buf != vk::Buffer::null() {
                 unsafe {
@@ -1657,8 +2341,37 @@ impl PostProcessResources {
                 }
             }
         }
+        for (buf, mem, ptr) in self.motion_blur_uniform_buffers {
+            if buf != vk::Buffer::null() {
+                unsafe {
+                    if !ptr.is_null() {
+                        device.unmap_memory(mem);
+                    }
+                    device.destroy_buffer(buf, None);
+                    device.free_memory(mem, None);
+                }
+            }
+        }
         unsafe {
+            if self.lut_view != vk::ImageView::null() {
+                device.destroy_image_view(self.lut_view, None);
+            }
+            if self.lut_image != vk::Image::null() {
+                device.destroy_image(self.lut_image, None);
+            }
+            if self.lut_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.lut_memory, None);
+            }
             device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_pipeline(self.lut_pipeline, None);
+            device.destroy_pipeline_layout(self.lut_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.lut_set_layout, None);
+            device.destroy_pipeline(self.motion_blur_pipeline, None);
+            device.destroy_pipeline_layout(self.motion_blur_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.motion_blur_set_layout, None);
+            device.destroy_pipeline(self.dof_pipeline, None);
+            device.destroy_pipeline_layout(self.dof_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.dof_set_layout, None);
             device.destroy_pipeline(self.fxaa_pipeline, None);
             device.destroy_pipeline_layout(self.fxaa_pipeline_layout, None);
             device.destroy_pipeline(self.composite_pipeline, None);
@@ -1675,6 +2388,159 @@ impl PostProcessResources {
             device.destroy_sampler(self.sampler, None);
         }
     }
+}
+
+pub(crate) fn create_lut_texture_3d(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    command_pool: vk::CommandPool,
+    graphics_queue: vk::Queue,
+    size: u32,
+    data: &[[f32; 4]],
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RendererError> {
+    let expected = (size as usize)
+        .checked_mul(size as usize)
+        .and_then(|v| v.checked_mul(size as usize))
+        .ok_or_else(|| RendererError::VulkanError("LUT size overflow".to_string()))?;
+    if size < 2 || data.len() != expected {
+        return Err(RendererError::VulkanError(format!(
+            "invalid 3D LUT data: size={size}, len={} (expected {expected})",
+            data.len()
+        )));
+    }
+    let mut pixels = Vec::with_capacity(expected * 4);
+    for px in data {
+        pixels.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        pixels.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        pixels.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        pixels.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let byte_len = pixels.len() as vk::DeviceSize;
+    let (staging_buf, staging_mem) = create_buffer(
+        instance,
+        physical_device,
+        device,
+        byte_len,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+    let mapped = unsafe {
+        device.map_memory(staging_mem, 0, byte_len, vk::MemoryMapFlags::empty())?
+    } as *mut u8;
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped, pixels.len());
+        device.unmap_memory(staging_mem);
+    }
+
+    let img_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_3D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D {
+            width: size,
+            height: size,
+            depth: size,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&img_info, None)? };
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let memory = unsafe {
+        device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type),
+            None,
+        )?
+    };
+    unsafe { device.bind_image_memory(image, memory, 0)? };
+
+    let cmd = begin_single_time_commands(device, command_pool)?;
+    let to_dst = [image_barrier(
+        image,
+        vk::ImageAspectFlags::COLOR,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::AccessFlags::empty(),
+        vk::AccessFlags::TRANSFER_WRITE,
+    )];
+    let region = [vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: size,
+            height: size,
+            depth: size,
+        })];
+    let to_read = [image_barrier(
+        image,
+        vk::ImageAspectFlags::COLOR,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::AccessFlags::SHADER_READ,
+    )];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging_buf,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+    end_single_time_commands(device, command_pool, graphics_queue, cmd)?;
+    unsafe {
+        device.destroy_buffer(staging_buf, None);
+        device.free_memory(staging_mem, None);
+    }
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_3D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None)? };
+    Ok((image, memory, view))
 }
 
 pub(crate) fn create_oit_render_pass(

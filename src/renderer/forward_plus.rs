@@ -8,10 +8,26 @@ use crate::renderer::LightUniforms;
 
 /// Tile edge length in pixels (16x16 screen tiles).
 pub const TILE_SIZE: u32 = 16;
-pub const MAX_LIGHTS: usize = 16;
-/// u32 words per tile in the tile-light-list storage buffer:
-/// `[count, idx0, idx1, ..., idx15]` padded to 32 words for alignment.
-pub const TILE_LIST_STRIDE: usize = 32;
+/// Maximum number of dynamic lights supported by the light storage buffer.
+pub const MAX_LIGHTS: usize = 1024;
+/// Maximum number of light indices stored per tile in the tile-light-list buffer.
+pub const MAX_LIGHTS_PER_TILE: usize = 128;
+/// u32 words per tile in the legacy 2D tile-light-list storage buffer:
+/// `[count, idx0, idx1, ..., idx127]` padded to 132 words (16-byte aligned).
+pub const TILE_LIST_STRIDE: usize = 132;
+/// Number of logarithmic depth slices in the Forward3D froxel grid (B-147).
+pub const Z_SLICES: u32 = 16;
+/// Maximum number of light indices stored per 3D froxel cluster.
+pub const MAX_LIGHTS_PER_CLUSTER: usize = 128;
+/// Capacity (in `u32` words) of the compact global cluster light index list
+/// (`data[0]` is the atomic write cursor; light indices occupy `data[1..]`).
+pub const MAX_CLUSTER_INDICES: usize = 1 << 20;
+/// Maximum number of decal indices stored per 3D froxel cluster (B-156).
+pub const MAX_DECALS_PER_CLUSTER: usize = 32;
+/// Capacity (in `u32` words) of the compact global cluster decal index list (B-156).
+pub const MAX_DECAL_CLUSTER_INDICES: usize = 1 << 17;
+/// Compute workgroup edge size along X/Y/Z for Forward3D froxel culling (`4x4x4 = 64` threads).
+pub const CLUSTER_WORKGROUP_DIM: u32 = 4;
 
 /// Selects a 16x16 screen tile from a fragment coordinate (top-left origin).
 #[inline]
@@ -34,6 +50,59 @@ pub fn tile_grid(width: u32, height: u32) -> (u32, u32) {
 pub fn tile_count(width: u32, height: u32) -> usize {
     let (gx, gy) = tile_grid(width, height);
     (gx * gy) as usize
+}
+
+/// Dimensions `(grid_x, grid_y, z_slices)` of the Forward3D froxel grid.
+#[inline]
+pub fn cluster_grid_dims(width: u32, height: u32) -> (u32, u32, u32) {
+    let (gx, gy) = tile_grid(width, height);
+    (gx, gy, Z_SLICES)
+}
+
+/// Total number of 3D froxels in the Forward3D cluster grid.
+#[inline]
+pub fn cluster_count(width: u32, height: u32) -> usize {
+    let (gx, gy, gz) = cluster_grid_dims(width, height);
+    (gx as usize) * (gy as usize) * (gz as usize)
+}
+
+/// Flattened index of froxel `(tx, ty, tz)` matching `vulkan_light_cull.comp` and fragment shaders.
+#[inline]
+pub fn cluster_index(tx: u32, ty: u32, tz: u32, gx: u32, gy: u32) -> usize {
+    ((tz * gy + ty) * gx + tx) as usize
+}
+
+/// Logarithmic view-space depth interval `(z_near, z_far)` for slice `slice` in `0..num_slices`.
+#[inline]
+pub fn cluster_z_bounds(slice: u32, near: f32, far: f32, num_slices: u32) -> (f32, f32) {
+    let n = near.max(1e-4);
+    let f = far.max(n + 1e-3);
+    let s = num_slices.max(1);
+    let k0 = slice.min(s.saturating_sub(1)) as f32 / s as f32;
+    let k1 = (slice.min(s.saturating_sub(1)) + 1) as f32 / s as f32;
+    let ratio = f / n;
+    (n * ratio.powf(k0), n * ratio.powf(k1))
+}
+
+/// Maps a positive view-space depth (`-view_pos.z`) to its logarithmic froxel slice index.
+#[inline]
+pub fn depth_to_cluster_slice(view_depth: f32, near: f32, far: f32, num_slices: u32) -> u32 {
+    let n = near.max(1e-4);
+    let f = far.max(n + 1e-3);
+    let s = num_slices.max(1);
+    let d = view_depth.max(n);
+    let log_range = (f / n).ln().max(1e-5);
+    let slice = ((d / n).ln() * (s as f32 / log_range)).floor();
+    slice.clamp(0.0, (s - 1) as f32) as u32
+}
+
+/// Packs `FrameUniforms::cluster_params`: `[near, far, Z_SLICES, Z_SLICES / ln(far / near)]`.
+#[inline]
+pub fn cluster_params(near: f32, far: f32) -> [f32; 4] {
+    let n = near.max(1e-4);
+    let f = far.max(n + 1e-3);
+    let s = Z_SLICES as f32;
+    [n, f, s, s / (f / n).ln().max(1e-5)]
 }
 
 #[inline]
@@ -106,20 +175,24 @@ pub fn cull_tile_lights(
     height: u32,
     view: &[[f32; 4]; 4],
     inv_view_proj: &[[f32; 4]; 4],
-    lights: &[LightUniforms; MAX_LIGHTS],
+    lights: &[LightUniforms],
     light_count: usize,
 ) -> Vec<usize> {
     let view_mat = Mat4::from_cols_array_2d(view);
     let planes = tile_frustum_planes(tile_x, tile_y, width, height, view, inv_view_proj);
     let mut out = Vec::new();
-    for (i, light) in lights.iter().take(light_count.min(MAX_LIGHTS)).enumerate() {
-        let range = light.position[3];
-        if range <= 0.0 {
+    for (i, light) in lights
+        .iter()
+        .take(light_count.min(MAX_LIGHTS).min(lights.len()))
+        .enumerate()
+    {
+        let radius = crate::renderer::light_culling_radius(light);
+        if radius <= 0.0 {
             continue;
         }
         let world = Vec3::new(light.position[0], light.position[1], light.position[2]);
         let center = view_mat.transform_point3(world);
-        if sphere_intersects_planes(center, range, &planes) {
+        if sphere_intersects_planes(center, radius, &planes) {
             out.push(i);
         }
     }
@@ -135,7 +208,7 @@ pub fn build_tile_light_lists(
     height: u32,
     view: &[[f32; 4]; 4],
     inv_view_proj: &[[f32; 4]; 4],
-    lights: &[LightUniforms; MAX_LIGHTS],
+    lights: &[LightUniforms],
     light_count: usize,
 ) -> Vec<u32> {
     let (gx, gy) = tile_grid(width, height);
@@ -145,9 +218,189 @@ pub fn build_tile_light_lists(
             let list =
                 cull_tile_lights(tx, ty, width, height, view, inv_view_proj, lights, light_count);
             let base = (ty * gx + tx) as usize * TILE_LIST_STRIDE;
-            out[base] = list.len() as u32;
-            for (n, &idx) in list.iter().enumerate().take(MAX_LIGHTS) {
+            let count = list.len().min(MAX_LIGHTS_PER_TILE);
+            out[base] = count as u32;
+            for (n, &idx) in list.iter().enumerate().take(count) {
                 out[base + 1 + n] = idx as u32;
+            }
+        }
+    }
+    out
+}
+
+/// Six normalized view-space frustum planes for one 3D froxel `(tile_x, tile_y, tile_z)`
+/// using logarithmic depth slicing between `near` and `far`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn froxel_frustum_planes(
+    tile_x: u32,
+    tile_y: u32,
+    tile_z: u32,
+    width: u32,
+    height: u32,
+    near: f32,
+    far: f32,
+    view: &[[f32; 4]; 4],
+    inv_view_proj: &[[f32; 4]; 4],
+) -> [[f32; 4]; 6] {
+    let mut planes = tile_frustum_planes(tile_x, tile_y, width, height, view, inv_view_proj);
+    let (slice_near, slice_far) = cluster_z_bounds(tile_z, near, far, Z_SLICES);
+    // Right-handed view space looks down -Z, so depth = -z:
+    //   near: -z >= slice_near  => -z - slice_near >= 0
+    //   far:  -z <= slice_far   =>  z + slice_far  >= 0
+    planes[4] = [0.0, 0.0, -1.0, -slice_near];
+    planes[5] = [0.0, 0.0, 1.0, slice_far];
+    planes
+}
+
+/// CPU reference for the Forward3D compute culling pass (`shaders/vulkan_light_cull.comp`).
+/// Returns ascending light indices whose range sphere intersects froxel `(tile_x, tile_y, tile_z)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cull_froxel_lights(
+    tile_x: u32,
+    tile_y: u32,
+    tile_z: u32,
+    width: u32,
+    height: u32,
+    near: f32,
+    far: f32,
+    view: &[[f32; 4]; 4],
+    inv_view_proj: &[[f32; 4]; 4],
+    lights: &[LightUniforms],
+    light_count: usize,
+) -> Vec<usize> {
+    let view_mat = Mat4::from_cols_array_2d(view);
+    let planes = froxel_frustum_planes(
+        tile_x,
+        tile_y,
+        tile_z,
+        width,
+        height,
+        near,
+        far,
+        view,
+        inv_view_proj,
+    );
+    let mut out = Vec::new();
+    for (i, light) in lights
+        .iter()
+        .take(light_count.min(MAX_LIGHTS).min(lights.len()))
+        .enumerate()
+    {
+        let radius = crate::renderer::light_culling_radius(light);
+        if radius <= 0.0 {
+            continue;
+        }
+        let world = Vec3::new(light.position[0], light.position[1], light.position[2]);
+        let center = view_mat.transform_point3(world);
+        if sphere_intersects_planes(center, radius, &planes) {
+            out.push(i);
+            if out.len() >= MAX_LIGHTS_PER_CLUSTER {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Packs all Forward3D froxels into the compact `(cluster_grid, cluster_indices)`
+/// layout consumed by `vulkan.frag`, `vulkan_oit.frag`, and `vulkan_rt.frag`:
+/// - `cluster_grid[froxel_idx] = [offset, count]`
+/// - `cluster_indices[0] = total_count`, indices occupy `cluster_indices[1..]`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_cluster_light_lists(
+    width: u32,
+    height: u32,
+    near: f32,
+    far: f32,
+    view: &[[f32; 4]; 4],
+    inv_view_proj: &[[f32; 4]; 4],
+    lights: &[LightUniforms],
+    light_count: usize,
+) -> (Vec<[u32; 2]>, Vec<u32>) {
+    let (gx, gy, gz) = cluster_grid_dims(width, height);
+    let mut grid = vec![[0u32; 2]; (gx * gy * gz) as usize];
+    let mut indices = vec![0u32];
+    for tz in 0..gz {
+        for ty in 0..gy {
+            for tx in 0..gx {
+                let list = cull_froxel_lights(
+                    tx,
+                    ty,
+                    tz,
+                    width,
+                    height,
+                    near,
+                    far,
+                    view,
+                    inv_view_proj,
+                    lights,
+                    light_count,
+                );
+                let offset = (indices.len() - 1) as u32;
+                let cell_idx = cluster_index(tx, ty, tz, gx, gy);
+                if list.is_empty() || (offset as usize) + list.len() > MAX_CLUSTER_INDICES {
+                    grid[cell_idx] = [0, 0];
+                } else {
+                    grid[cell_idx] = [offset, list.len() as u32];
+                    for idx in list {
+                        indices.push(idx as u32);
+                    }
+                }
+            }
+        }
+    }
+    indices[0] = (indices.len() - 1) as u32;
+    (grid, indices)
+}
+
+/// CPU reference for the Forward3D clustered decal culling pass (B-156).
+/// Returns ascending decal indices whose bounding sphere intersects froxel `(tile_x, tile_y, tile_z)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cull_froxel_decals(
+    tile_x: u32,
+    tile_y: u32,
+    tile_z: u32,
+    width: u32,
+    height: u32,
+    near: f32,
+    far: f32,
+    view: &[[f32; 4]; 4],
+    inv_view_proj: &[[f32; 4]; 4],
+    decals: &[crate::renderer::DecalUniforms],
+    decal_count: usize,
+) -> Vec<usize> {
+    let view_mat = Mat4::from_cols_array_2d(view);
+    let planes = froxel_frustum_planes(
+        tile_x,
+        tile_y,
+        tile_z,
+        width,
+        height,
+        near,
+        far,
+        view,
+        inv_view_proj,
+    );
+    let mut out = Vec::new();
+    for (i, decal) in decals
+        .iter()
+        .take(decal_count.min(crate::renderer::MAX_DECALS).min(decals.len()))
+        .enumerate()
+    {
+        let radius = decal.bounds[3];
+        if radius <= 0.0 {
+            continue;
+        }
+        let world = Vec3::new(decal.bounds[0], decal.bounds[1], decal.bounds[2]);
+        let center = view_mat.transform_point3(world);
+        if sphere_intersects_planes(center, radius, &planes) {
+            out.push(i);
+            if out.len() >= MAX_DECALS_PER_CLUSTER {
+                break;
             }
         }
     }
@@ -159,17 +412,21 @@ pub fn build_tile_light_lists(
 #[must_use]
 pub fn cull_object_lights(
     bounds: crate::common::BoundingSphere,
-    lights: &[LightUniforms; MAX_LIGHTS],
+    lights: &[LightUniforms],
     light_count: usize,
 ) -> Vec<usize> {
     let mut out = Vec::new();
-    for (i, light) in lights.iter().take(light_count.min(MAX_LIGHTS)).enumerate() {
-        let range = light.position[3];
-        if range <= 0.0 {
+    for (i, light) in lights
+        .iter()
+        .take(light_count.min(MAX_LIGHTS).min(lights.len()))
+        .enumerate()
+    {
+        let radius = crate::renderer::light_culling_radius(light);
+        if radius <= 0.0 {
             continue;
         }
         let center = Vec3::new(light.position[0], light.position[1], light.position[2]);
-        if center.distance(bounds.center) <= range + bounds.radius {
+        if center.distance(bounds.center) <= radius + bounds.radius {
             out.push(i);
         }
     }
@@ -246,5 +503,90 @@ mod tests {
             count,
         );
         assert_eq!(list, vec![0]);
+    }
+
+    #[test]
+    fn forward3d_froxel_depth_slicing_and_culling() {
+        let near = 0.1f32;
+        let far = 100.0f32;
+        let (z0, z1) = cluster_z_bounds(0, near, far, Z_SLICES);
+        assert!((z0 - near).abs() < 1e-5 && z1 > z0);
+        let (_, z_last) = cluster_z_bounds(Z_SLICES - 1, near, far, Z_SLICES);
+        assert!((z_last - far).abs() < 1e-3);
+        for s in 0..Z_SLICES {
+            let (a, b) = cluster_z_bounds(s, near, far, Z_SLICES);
+            let mid = (a * b).sqrt();
+            assert_eq!(depth_to_cluster_slice(mid, near, far, Z_SLICES), s);
+        }
+        assert_eq!(depth_to_cluster_slice(0.0, near, far, Z_SLICES), 0);
+        assert_eq!(
+            depth_to_cluster_slice(far * 10.0, near, far, Z_SLICES),
+            Z_SLICES - 1
+        );
+
+        let camera = Camera::look_at(320.0, 180.0, Vec3::new(0.0, 0.0, 0.0), Vec3::NEG_Z);
+        let inv = crate::renderer::reflection_inv_view_proj(
+            &camera.projection_matrix,
+            &camera.modelview_matrix,
+        )
+        .to_cols_array_2d();
+        let mut table = LightTable::with_capacity(MAX_LIGHTS);
+        // Light close to camera (depth = 2.0), far from camera (depth = 50.0)
+        table.add(Light::point(Vec3::new(0.0, 0.0, -2.0), [1.0; 3], 1.0, 0.5));
+        table.add(Light::point(Vec3::new(0.0, 0.0, -50.0), [1.0; 3], 1.0, 1.0));
+        let mut lights = vec![LightUniforms::default(); 2];
+        let count = table.pack(&mut lights);
+
+        let s_near = depth_to_cluster_slice(2.0, near, far, Z_SLICES);
+        let s_far = depth_to_cluster_slice(50.0, near, far, Z_SLICES);
+        assert_ne!(s_near, s_far);
+
+        let (gx, gy, gz) = cluster_grid_dims(320, 180);
+        assert_eq!(gz, Z_SLICES);
+        let (cx, cy) = tile_coord(160.0, 90.0);
+        let list_near = cull_froxel_lights(
+            cx,
+            cy,
+            s_near,
+            320,
+            180,
+            near,
+            far,
+            &camera.modelview_matrix,
+            &inv,
+            &lights,
+            count,
+        );
+        let list_far = cull_froxel_lights(
+            cx,
+            cy,
+            s_far,
+            320,
+            180,
+            near,
+            far,
+            &camera.modelview_matrix,
+            &inv,
+            &lights,
+            count,
+        );
+        assert_eq!(list_near, vec![0]);
+        assert_eq!(list_far, vec![1]);
+
+        let (grid, indices) = build_cluster_light_lists(
+            320,
+            180,
+            near,
+            far,
+            &camera.modelview_matrix,
+            &inv,
+            &lights,
+            count,
+        );
+        assert_eq!(grid.len(), cluster_count(320, 180));
+        assert!(indices[0] > 0);
+        let cell = grid[cluster_index(cx, cy, s_far, gx, gy)];
+        assert_eq!(cell[1], 1);
+        assert_eq!(indices[1 + cell[0] as usize], 1);
     }
 }

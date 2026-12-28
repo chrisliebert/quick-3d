@@ -1,0 +1,74 @@
+#version 450
+
+// Camera motion blur compute pass (B-144).
+// Reprojects current-frame depth through invViewProj -> prevViewProj to derive
+// per-pixel screen-space UV velocity.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D dstTex;
+layout(set = 0, binding = 3) uniform MotionBlurUniforms {
+    mat4 invViewProj;
+    mat4 prevViewProj;
+    // x = strength, y = maxVelocityPx, z = sampleCount, w = historyValid (0/1)
+    vec4 params;
+} mb;
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec4 center = texelFetch(srcTex, gid, 0);
+    if (mb.params.w < 0.5 || mb.params.x <= 1e-4) {
+        imageStore(dstTex, gid, center);
+        return;
+    }
+
+    vec2 fSize = max(vec2(dstSize), vec2(1.0));
+    vec2 invSize = 1.0 / fSize;
+    vec2 uv = (vec2(gid) + 0.5) * invSize;
+    float depth = texelFetch(depthTex, gid, 0).r;
+
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = mb.invViewProj * ndc;
+    if (abs(worldH.w) <= 1e-6) {
+        imageStore(dstTex, gid, center);
+        return;
+    }
+    vec3 worldPos = worldH.xyz / worldH.w;
+    vec4 prevClip = mb.prevViewProj * vec4(worldPos, 1.0);
+    if (abs(prevClip.w) <= 1e-6) {
+        imageStore(dstTex, gid, center);
+        return;
+    }
+    vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+    vec2 velocity = (prevUv - uv) * clamp(mb.params.x, 0.0, 2.0);
+
+    vec2 velPx = velocity * fSize;
+    float speedPx = length(velPx);
+    if (speedPx < 0.25) {
+        imageStore(dstTex, gid, center);
+        return;
+    }
+    float maxPx = max(mb.params.y, 1.0);
+    if (speedPx > maxPx) {
+        velocity *= maxPx / speedPx;
+    }
+
+    int samples = clamp(int(mb.params.z + 0.5), 1, 16);
+    vec3 acc = center.rgb;
+    for (int i = 1; i < 16; ++i) {
+        if (i >= samples) {
+            break;
+        }
+        float t = (float(i) / float(max(samples - 1, 1))) - 0.5;
+        vec2 sampleUv = clamp(uv + velocity * t, vec2(0.0), vec2(1.0));
+        acc += max(texture(srcTex, sampleUv).rgb, vec3(0.0));
+    }
+    imageStore(dstTex, gid, vec4(acc / float(samples), center.a));
+}

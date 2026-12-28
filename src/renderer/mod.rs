@@ -26,6 +26,7 @@ pub use crate::backend::vulkan::{
     select_lod_range, AutoBatch, AUTO_BATCH_MIN_COUNT, LOD0_MAX_SCREEN_PX, LOD1_MAX_SCREEN_PX,
     PROBE_FACE_SIZE,
 };
+pub use crate::culling::*;
 pub use crate::ffi::renderer::*;
 pub use ibl::*;
 pub use post::*;
@@ -102,6 +103,10 @@ impl Renderer {
                 height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
                 emissive_slot: lookup(&mat.emissive_texname, TextureColorSpace::Srgb),
                 ao_slot: lookup(&mat.ao_texname, TextureColorSpace::Linear),
+                clearcoat_normal_slot: lookup(
+                    &mat.clearcoat_normal_texname,
+                    TextureColorSpace::Linear,
+                ),
                 parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
@@ -112,6 +117,12 @@ impl Renderer {
                 uv_offset: mat.uv_offset,
                 emissive_factor: mat.emissive_factor,
                 unlit: mat.unlit,
+                clearcoat_factor: mat.clearcoat_factor,
+                clearcoat_roughness: mat.clearcoat_roughness,
+                sheen_color: mat.sheen_color,
+                sheen_roughness: mat.sheen_roughness,
+                transmission_factor: mat.transmission_factor,
+                ior: mat.ior,
             };
             surface.upsert_material_slot(mi, true, &resolved)?;
         }
@@ -416,7 +427,7 @@ impl Renderer {
     }
 
     /// Adds a spot light (cone half-angles in radians). Returns its light id,
-    /// or `None` when all 16 slots are in use.
+    /// or `None` when all slots are in use.
     #[allow(clippy::too_many_arguments)]
     pub fn add_spot_light(
         &self,
@@ -430,6 +441,43 @@ impl Renderer {
     ) -> Option<usize> {
         self.backend.borrow_mut().add_light(Light::spot(
             position, color, intensity, range, direction, inner_cone, outer_cone,
+        ))
+    }
+
+    /// Adds a rectangular area light centered at `position`, emitting along `normal`,
+    /// with horizontal span along `right` and total dimensions `(width, height)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rect_light(
+        &self,
+        position: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        normal: Vec3,
+        right: Vec3,
+        width: f32,
+        height: f32,
+    ) -> Option<usize> {
+        self.backend.borrow_mut().add_light(Light::rect(
+            position, color, intensity, range, normal, right, width, height,
+        ))
+    }
+
+    /// Adds a cylindrical/capsule tube area light centered at `position`, oriented
+    /// along `axis` with total `length` and cross-section `radius`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tube_light(
+        &self,
+        position: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        axis: Vec3,
+        length: f32,
+        radius: f32,
+    ) -> Option<usize> {
+        self.backend.borrow_mut().add_light(Light::tube(
+            position, color, intensity, range, axis, length, radius,
         ))
     }
 
@@ -448,6 +496,37 @@ impl Renderer {
     /// Number of lights currently resident in the light array.
     pub fn light_count(&self) -> usize {
         self.backend.borrow().light_count()
+    }
+
+    /// Add a deferred/clustered oriented box decal (B-156).
+    /// Returns its stable [`DecalId`], or `None` when the table is full or unsupported.
+    pub fn add_decal(&self, desc: DecalDesc) -> Option<DecalId> {
+        self.backend.borrow_mut().add_decal(desc)
+    }
+
+    /// Remove a decal by [`DecalId`]. Returns `true` if removed.
+    pub fn remove_decal(&self, id: DecalId) -> bool {
+        self.backend.borrow_mut().remove_decal(id)
+    }
+
+    /// Update a live decal's world transform matrix. Returns `true` if live.
+    pub fn set_decal_transform(&self, id: DecalId, transform: Mat4) -> bool {
+        self.backend.borrow_mut().set_decal_transform(id, transform)
+    }
+
+    /// Number of live decals registered in the backend.
+    pub fn decal_count(&self) -> usize {
+        self.backend.borrow().decal_count()
+    }
+
+    /// Enable or disable clustered decal evaluation at runtime.
+    pub fn set_decals_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_decals_enabled(enabled);
+    }
+
+    /// Returns whether clustered decal evaluation is enabled.
+    pub fn is_decals_enabled(&self) -> bool {
+        self.backend.borrow().is_decals_enabled()
     }
 
     /// Add a dynamic directional light (up to [`MAX_DIRECTIONAL_LIGHTS`]).
@@ -549,6 +628,32 @@ impl Renderer {
         self.backend.borrow().is_auto_instancing_enabled()
     }
 
+    /// Enable or disable GPU compute frustum culling and multi-draw indirect
+    /// for manual and automatic instancing batches (B-143).
+    pub fn set_gpu_culling_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_gpu_culling_enabled(enabled);
+    }
+
+    /// Returns whether GPU compute frustum culling and multi-draw indirect are enabled (B-143).
+    pub fn is_gpu_culling_enabled(&self) -> bool {
+        self.backend.borrow().is_gpu_culling_enabled()
+    }
+
+    /// Returns whether the active Vulkan device enables `drawIndirectCount` (Vulkan 1.2).
+    pub fn draw_indirect_count_supported(&self) -> bool {
+        self.backend.borrow().draw_indirect_count_supported()
+    }
+
+    /// Enable or disable Hierarchical-Z (Hi-Z) previous-frame depth pyramid occlusion culling (B-148).
+    pub fn set_hiz_culling_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_hiz_culling_enabled(enabled);
+    }
+
+    /// Returns whether Hierarchical-Z (Hi-Z) occlusion culling is currently enabled (B-148).
+    pub fn is_hiz_culling_enabled(&self) -> bool {
+        self.backend.borrow().is_hiz_culling_enabled()
+    }
+
     /// Enable or disable ACES tonemapping at the end of the lit pass.
     /// Default is enabled.
     pub fn set_tonemapping_enabled(&self, enabled: bool) {
@@ -647,6 +752,41 @@ impl Renderer {
     /// Returns whether FXAA anti-aliasing is currently enabled (B-136).
     pub fn is_fxaa_enabled(&self) -> bool {
         self.fxaa_config().enabled
+    }
+
+    /// Update the 3D LUT color grading configuration at runtime (B-144).
+    pub fn set_lut_config(&self, config: LutConfig) {
+        self.backend.borrow_mut().set_lut_config(config);
+    }
+
+    /// Returns the active 3D LUT color grading configuration (B-144).
+    pub fn lut_config(&self) -> LutConfig {
+        self.backend.borrow().lut_config()
+    }
+
+    /// Upload custom `size × size × size` RGBA float data for 3D LUT color grading (B-144).
+    pub fn set_lut_data(&self, size: u32, data: &[[f32; 4]]) -> Result<(), RendererError> {
+        self.backend.borrow_mut().set_lut_data(size, data)
+    }
+
+    /// Update the Depth of Field bokeh blur configuration at runtime (B-144).
+    pub fn set_dof_config(&self, config: DepthOfFieldConfig) {
+        self.backend.borrow_mut().set_dof_config(config);
+    }
+
+    /// Returns the active Depth of Field configuration (B-144).
+    pub fn dof_config(&self) -> DepthOfFieldConfig {
+        self.backend.borrow().dof_config()
+    }
+
+    /// Update the camera motion blur configuration at runtime (B-144).
+    pub fn set_motion_blur_config(&self, config: MotionBlurConfig) {
+        self.backend.borrow_mut().set_motion_blur_config(config);
+    }
+
+    /// Returns the active camera motion blur configuration (B-144).
+    pub fn motion_blur_config(&self) -> MotionBlurConfig {
+        self.backend.borrow().motion_blur_config()
     }
 
     /// Set the texture sampler anisotropic filtering level (clamped to device limits).
@@ -1089,6 +1229,7 @@ impl Renderer {
             height_slot: self.resolve_optional_texture_slot(desc.height_texture)?,
             emissive_slot: self.resolve_optional_texture_slot(desc.emissive_texture)?,
             ao_slot: self.resolve_optional_texture_slot(desc.ao_texture)?,
+            clearcoat_normal_slot: self.resolve_optional_texture_slot(desc.clearcoat_normal_texture)?,
             parallax_enabled: desc.parallax_enabled,
             metallic_factor: desc.metallic_factor,
             roughness_factor: desc.roughness_factor,
@@ -1099,6 +1240,12 @@ impl Renderer {
             uv_offset: desc.uv_offset,
             emissive_factor: desc.emissive_factor,
             unlit: desc.unlit,
+            clearcoat_factor: desc.clearcoat_factor,
+            clearcoat_roughness: desc.clearcoat_roughness,
+            sheen_color: desc.sheen_color,
+            sheen_roughness: desc.sheen_roughness,
+            transmission_factor: desc.transmission_factor,
+            ior: desc.ior,
         })
     }
 

@@ -58,6 +58,13 @@ fn default_uv_scale() -> [f32; 2] {
     [1.0, 1.0]
 }
 
+/// Default dielectric index of refraction (glass/clearcoat, B-142).
+pub const DEFAULT_IOR: f32 = 1.5;
+
+fn default_ior() -> f32 {
+    DEFAULT_IOR
+}
+
 /// Default tangent-space height scale for parallax occlusion mapping.
 pub const DEFAULT_PARALLAX_SCALE: f32 = 0.04;
 
@@ -178,6 +185,27 @@ pub struct Material {
     /// Render material unlit (`albedo + emissive`, bypassing lights/shadows/reflections) (B-135).
     #[serde(default)]
     pub unlit: bool,
+    /// Dielectric clear coat layer weight in `[0.0, 1.0]` (B-142).
+    #[serde(default)]
+    pub clearcoat_factor: f32,
+    /// Clear coat lobe roughness in `[0.0, 1.0]` (clamped to `[0.04, 1.0]` in shader) (B-142).
+    #[serde(default)]
+    pub clearcoat_roughness: f32,
+    /// Optional tangent-space clear coat normal map (`TextureColorSpace::Linear`) (B-142).
+    #[serde(default)]
+    pub clearcoat_normal_texname: String,
+    /// Microfiber sheen RGB tint color (e.g. velvet/fabric grazing reflection) (B-142).
+    #[serde(default)]
+    pub sheen_color: [f32; 3],
+    /// Microfiber sheen lobe roughness in `[0.0, 1.0]` (B-142).
+    #[serde(default)]
+    pub sheen_roughness: f32,
+    /// Dielectric transmission / refraction weight in `[0.0, 1.0]` (B-142).
+    #[serde(default)]
+    pub transmission_factor: f32,
+    /// Index of refraction for Fresnel & Snell refraction (default `1.5`) (B-142).
+    #[serde(default = "default_ior")]
+    pub ior: f32,
 }
 
 impl Material {
@@ -207,6 +235,13 @@ impl Material {
             emissive_texname: String::new(),
             ao_texname: String::new(),
             unlit: false,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_normal_texname: String::new(),
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.0,
+            transmission_factor: 0.0,
+            ior: default_ior(),
         }
     }
 }

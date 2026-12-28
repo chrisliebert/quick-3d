@@ -1,0 +1,39 @@
+#version 450
+
+// 3D LUT color grading compute pass (B-144).
+// Samples a cubic RGB 3D lookup texture with half-texel domain correction.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1) uniform sampler3D lutTex;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D dstTex;
+
+layout(push_constant) uniform LutParams {
+    // x = intensity [0, 1], y = lutSize, zw = unused
+    vec4 params;
+} pc;
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec4 src = texelFetch(srcTex, gid, 0);
+    float intensity = clamp(pc.params.x, 0.0, 1.0);
+    if (intensity <= 1e-4) {
+        imageStore(dstTex, gid, src);
+        return;
+    }
+
+    float lutSize = max(pc.params.y, 2.0);
+    float scale = (lutSize - 1.0) / lutSize;
+    float offset = 0.5 / lutSize;
+    vec3 clamped = clamp(src.rgb, vec3(0.0), vec3(1.0));
+    vec3 uvw = clamped * scale + vec3(offset);
+    vec3 graded = texture(lutTex, uvw).rgb;
+    vec3 outRgb = mix(src.rgb, graded, intensity);
+    imageStore(dstTex, gid, vec4(max(outRgb, vec3(0.0)), src.a));
+}

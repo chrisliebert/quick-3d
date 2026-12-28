@@ -904,6 +904,45 @@ impl CullBvh {
         }
     }
 
+    /// Frustum-culls via [`Self::collect_visible_into`] and then applies an
+    /// optional CPU Hierarchical-Z (Hi-Z) occlusion filter using standard
+    /// Vulkan `[0, 1]` depth (B-148 fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_visible_with_hiz(
+        &self,
+        graph: &SceneGraph,
+        frustum: &Frustum,
+        view_proj_vk: &Mat4,
+        pyramid: &[Vec<f32>],
+        width: u32,
+        height: u32,
+        bias: f32,
+        scratch: &mut CullScratch,
+        out_visible: &mut Vec<usize>,
+    ) {
+        self.collect_visible_into(graph, frustum, scratch, out_visible);
+        if pyramid.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        out_visible.retain(|&mesh_idx| {
+            let Some(node_id) = graph.node_for_mesh(mesh_idx) else {
+                return true;
+            };
+            let sphere = graph.world_bounding_sphere(node_id);
+            let (aabb_min, aabb_max) =
+                crate::culling::compute_world_aabb_from_sphere(sphere.center, sphere.radius);
+            !crate::culling::hiz_cull_aabb(
+                view_proj_vk,
+                pyramid,
+                width,
+                height,
+                aabb_min,
+                aabb_max,
+                bias,
+            )
+        });
+    }
+
     /// Collect candidate mesh indices whose bounding spheres intersect `ray` closer than `max_distance`.
     pub fn collect_ray_candidates_into(
         &self,

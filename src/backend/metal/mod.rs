@@ -109,7 +109,7 @@ const METAL_DRAW_BLOCK_STRIDE: usize =
     (std::mem::size_of::<MetalDrawBlock>() + METAL_CONSTANT_BUFFER_ALIGN - 1)
         & !(METAL_CONSTANT_BUFFER_ALIGN - 1);
 
-/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` and `src/renderer.rs` (96 bytes).
+/// Mirrors `MaterialUniforms` in `src/backend/metal/shaders.rs` and `src/renderer/types.rs` (144 bytes).
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -126,6 +126,12 @@ struct MetalMaterialUniforms {
     emissive_params: [f32; 4],
     /// x = hasAo, y = aoStrength, zw = reserved
     ao_params: [f32; 4],
+    /// x = clearcoatFactor, y = clearcoatRoughness, z = hasClearcoatNormal, w = reserved (B-142)
+    clearcoat_params: [f32; 4],
+    /// rgb = sheenColor, w = sheenRoughness (B-142)
+    sheen_params: [f32; 4],
+    /// x = transmissionFactor, y = ior (default 1.5), zw = reserved (B-142)
+    transmission_params: [f32; 4],
 }
 
 #[cfg(target_os = "macos")]
@@ -138,6 +144,9 @@ impl Default for MetalMaterialUniforms {
             parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
             emissive_params: [0.0, 0.0, 0.0, 0.0],
             ao_params: [0.0, 1.0, 0.0, 0.0],
+            clearcoat_params: [0.0, 0.0, 0.0, 0.0],
+            sheen_params: [0.0, 0.0, 0.0, 0.0],
+            transmission_params: [0.0, crate::common::DEFAULT_IOR, 0.0, 0.0],
         }
     }
 }
@@ -265,8 +274,15 @@ pub struct MetalFrameDraw {
     metallic_texture_index: Option<usize>,
     emissive_texture_index: Option<usize>,
     ao_texture_index: Option<usize>,
+    clearcoat_normal_texture_index: Option<usize>,
     emissive_factor: [f32; 3],
     unlit: bool,
+    clearcoat_factor: f32,
+    clearcoat_roughness: f32,
+    sheen_color: [f32; 3],
+    sheen_roughness: f32,
+    transmission_factor: f32,
+    ior: f32,
     model: glam::Mat4,
     normal_cols: [[f32; 4]; 3],
     diffuse: [f32; 4],
@@ -303,8 +319,15 @@ impl MetalFrameDraw {
             metallic_texture_index: None,
             emissive_texture_index: None,
             ao_texture_index: None,
+            clearcoat_normal_texture_index: None,
             emissive_factor: [0.0, 0.0, 0.0],
             unlit: false,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness: 0.0,
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.0,
+            transmission_factor: 0.0,
+            ior: crate::common::DEFAULT_IOR,
             model,
             normal_cols,
             diffuse,
@@ -354,6 +377,32 @@ impl MetalFrameDraw {
         self.roughness_texture_index = rough_tex;
         self.metallic_texture_index = metal_tex;
         self.has_albedo_map = has_albedo_map;
+        self
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    fn with_pbr_extensions(
+        mut self,
+        clearcoat_factor: f32,
+        clearcoat_roughness: f32,
+        clearcoat_normal_tex: Option<usize>,
+        sheen_color: [f32; 3],
+        sheen_roughness: f32,
+        transmission_factor: f32,
+        ior: f32,
+    ) -> Self {
+        self.clearcoat_factor = clearcoat_factor.clamp(0.0, 1.0);
+        self.clearcoat_roughness = clearcoat_roughness.clamp(0.0, 1.0);
+        self.clearcoat_normal_texture_index = clearcoat_normal_tex;
+        self.sheen_color = sheen_color;
+        self.sheen_roughness = sheen_roughness.clamp(0.0, 1.0);
+        self.transmission_factor = transmission_factor.clamp(0.0, 1.0);
+        self.ior = if ior.is_finite() && ior > 0.0 {
+            ior.clamp(1.0, 3.0)
+        } else {
+            crate::common::DEFAULT_IOR
+        };
         self
     }
 
@@ -431,6 +480,28 @@ impl MetalFrameDraw {
                 0.0,
                 0.0,
             ],
+            clearcoat_params: [
+                self.clearcoat_factor.clamp(0.0, 1.0),
+                self.clearcoat_roughness.clamp(0.0, 1.0),
+                if self.clearcoat_normal_texture_index.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+            sheen_params: [
+                self.sheen_color[0].max(0.0),
+                self.sheen_color[1].max(0.0),
+                self.sheen_color[2].max(0.0),
+                self.sheen_roughness.clamp(0.0, 1.0),
+            ],
+            transmission_params: [
+                self.transmission_factor.clamp(0.0, 1.0),
+                self.ior,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -470,7 +541,6 @@ struct MetalFrameUniforms {
     viewport: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
     light_params: [f32; 4],
-    lights: [crate::renderer::LightUniforms; crate::renderer::MAX_LIGHTS],
     probe_position: [f32; 4],
     probe_box_min: [f32; 4],
     probe_box_max: [f32; 4],
@@ -524,7 +594,6 @@ fn build_metal_frame_uniforms(
         viewport: [1.0, 1.0, 1.0, 1.0],
         inv_view_proj: inv_view_proj.to_cols_array_2d(),
         light_params: [1.0, 0.0, 0.0, 0.0],
-        lights: [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS],
         probe_position: [0.0; 4],
         probe_box_min: [0.0; 4],
         probe_box_max: [0.0; 4],
@@ -1503,7 +1572,7 @@ impl RendererBackend for MetalSurface {
         ];
         frame_uniforms.light_pos[3] = if self.shadows_enabled { 1.0 } else { 0.0 };
         let light_count = if self.pipeline.local_lights_enabled {
-            self.pipeline.light_table.pack(&mut frame_uniforms.lights)
+            self.pipeline.light_table.len().min(crate::renderer::MAX_LIGHTS)
         } else {
             0
         };
@@ -1714,6 +1783,33 @@ impl RendererBackend for MetalSurface {
                         .map(|rm| rm.unlit)
                         .or_else(|| mat_ref.map(|m| m.unlit))
                         .unwrap_or(false),
+                )
+                .with_pbr_extensions(
+                    resolved_mat
+                        .map(|rm| rm.clearcoat_factor)
+                        .or_else(|| mat_ref.map(|m| m.clearcoat_factor))
+                        .unwrap_or(0.0),
+                    resolved_mat
+                        .map(|rm| rm.clearcoat_roughness)
+                        .or_else(|| mat_ref.map(|m| m.clearcoat_roughness))
+                        .unwrap_or(0.0),
+                    resolved_mat.and_then(|rm| rm.clearcoat_normal_slot),
+                    resolved_mat
+                        .map(|rm| rm.sheen_color)
+                        .or_else(|| mat_ref.map(|m| m.sheen_color))
+                        .unwrap_or([0.0, 0.0, 0.0]),
+                    resolved_mat
+                        .map(|rm| rm.sheen_roughness)
+                        .or_else(|| mat_ref.map(|m| m.sheen_roughness))
+                        .unwrap_or(0.0),
+                    resolved_mat
+                        .map(|rm| rm.transmission_factor)
+                        .or_else(|| mat_ref.map(|m| m.transmission_factor))
+                        .unwrap_or(0.0),
+                    resolved_mat
+                        .map(|rm| rm.ior)
+                        .or_else(|| mat_ref.map(|m| m.ior))
+                        .unwrap_or(crate::common::DEFAULT_IOR),
                 ),
             );
             draw_calls += 1;
@@ -1843,11 +1939,10 @@ mod tests {
         // The CPU-side mirror of the MSL `FrameUniforms` struct is 4 matrices
         // (projection/view/lightSpace/cameraSpace, 256 bytes) + lightPos +
         // cameraPos (32 bytes) + reflectionParams + viewport (32 bytes) +
-        // invViewProj (64 bytes) + lightParams (16) + 16 lights (1024) = 1424.
-        assert_eq!(
-            std::mem::size_of::<MetalFrameUniforms>(),
-            4 * 64 + 32 + 16 + 16 + 64 + 16 + 64 * crate::renderer::MAX_LIGHTS + 16
-        );
+        // invViewProj (64 bytes) + lightParams (16) + probe{Position,BoxMin,BoxMax} (48) = 448.
+        // Dynamic lights live in `buffer(7)` (B-141 parity).
+        let expected_size = 4 * 64 + 32 + 16 + 16 + 64 + 16 + 48;
+        assert_eq!(std::mem::size_of::<MetalFrameUniforms>(), expected_size);
         let uniforms = build_metal_frame_uniforms(
             &glam::Mat4::from_scale(glam::Vec3::splat(2.0)).to_cols_array_2d(),
             &[[0.0; 4]; 4],
@@ -1856,10 +1951,7 @@ mod tests {
             [4.0, 5.0, 6.0, 1.0],
         );
         let bytes = bytemuck::bytes_of(&uniforms);
-        assert_eq!(
-            bytes.len(),
-            4 * 64 + 32 + 16 + 16 + 64 + 16 + 64 * crate::renderer::MAX_LIGHTS + 16
-        );
+        assert_eq!(bytes.len(), expected_size);
         // light_pos (field 4) starts at byte 192 (after the 3 matrices).
         let light_bytes: &[u8] = bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 1.0]);
         assert_eq!(&bytes[192..192 + light_bytes.len()], light_bytes);

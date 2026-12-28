@@ -134,6 +134,35 @@ pub(crate) trait RendererBackend {
     fn fxaa_config(&self) -> crate::renderer::FxaaConfig {
         crate::renderer::FxaaConfig::default()
     }
+    /// Configure 3D LUT color grading (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_lut_config(&mut self, _config: crate::renderer::LutConfig) {}
+    /// Returns the active 3D LUT color grading configuration (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lut_config(&self) -> crate::renderer::LutConfig {
+        crate::renderer::LutConfig::default()
+    }
+    /// Upload custom cubic 3D LUT RGBA float data (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_lut_data(&mut self, _size: u32, _data: &[[f32; 4]]) -> Result<(), RendererError> {
+        Ok(())
+    }
+    /// Configure Depth of Field bokeh blur (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_dof_config(&mut self, _config: crate::renderer::DepthOfFieldConfig) {}
+    /// Returns the active Depth of Field configuration (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dof_config(&self) -> crate::renderer::DepthOfFieldConfig {
+        crate::renderer::DepthOfFieldConfig::default()
+    }
+    /// Configure camera motion blur (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_motion_blur_config(&mut self, _config: crate::renderer::MotionBlurConfig) {}
+    /// Returns the active motion blur configuration (B-144).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn motion_blur_config(&self) -> crate::renderer::MotionBlurConfig {
+        crate::renderer::MotionBlurConfig::default()
+    }
     /// Configure shared texture sampler anisotropy and mip LOD bias.
     #[cfg(not(target_arch = "wasm32"))]
     fn set_sampler_config(
@@ -166,6 +195,17 @@ pub(crate) trait RendererBackend {
     fn set_auto_instancing_enabled(&mut self, _enabled: bool) {}
     fn is_auto_instancing_enabled(&self) -> bool {
         true
+    }
+    fn set_gpu_culling_enabled(&mut self, _enabled: bool) {}
+    fn is_gpu_culling_enabled(&self) -> bool {
+        false
+    }
+    fn draw_indirect_count_supported(&self) -> bool {
+        false
+    }
+    fn set_hiz_culling_enabled(&mut self, _enabled: bool) {}
+    fn is_hiz_culling_enabled(&self) -> bool {
+        false
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn add_reflection_probe(
@@ -218,6 +258,25 @@ pub(crate) trait RendererBackend {
         direction: glam::Vec3,
     ) -> bool;
     fn light_count(&self) -> usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_decal(&mut self, _desc: crate::renderer::DecalDesc) -> Option<crate::renderer::DecalId> {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_decal(&mut self, _id: crate::renderer::DecalId) -> bool {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_decal_transform(&mut self, _id: crate::renderer::DecalId, _transform: Mat4) -> bool {
+        false
+    }
+    fn decal_count(&self) -> usize {
+        0
+    }
+    fn set_decals_enabled(&mut self, _enabled: bool) {}
+    fn is_decals_enabled(&self) -> bool {
+        false
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn add_directional_light(&mut self, _light: crate::renderer::DirectionalLight) -> Option<usize> {
         None

@@ -93,6 +93,9 @@ pub struct MetalCommandPipeline {
     /// Triple-buffered Forward+ per-object light-list ring (buffer(6)).
     pub(super) light_list_ring:
         [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
+    /// Triple-buffered dynamic light storage buffer ring (buffer(7), B-141).
+    pub(super) light_buffer_ring:
+        [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
     /// In-flight command buffers bounded to `METAL_FRAMES_IN_FLIGHT`.
     pub(super) in_flight_buffers: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// Cached lit PSOs keyed by MSAA sample count.
@@ -286,6 +289,7 @@ impl MetalCommandPipeline {
             draw_block_ring: [None, None, None],
             material_block_ring: [None, None, None],
             light_list_ring: [None, None, None],
+            light_buffer_ring: [None, None, None],
             in_flight_buffers: VecDeque::with_capacity(METAL_FRAMES_IN_FLIGHT),
             lit_pipeline_states: HashMap::new(),
             lit_blend_pipeline_states: HashMap::new(),
@@ -799,6 +803,43 @@ impl MetalCommandPipeline {
     /// gets a `[count, idx0, ...]` segment of packed light indices whose range
     /// sphere intersects the mesh's world bounding sphere. Returns `None` when
     /// per-object culling is disabled or no lights are active.
+    /// Packs all active dynamic point/spot lights into the per-frame Metal
+    /// storage buffer bound at fragment `[[buffer(7)]]` (B-141 parity).
+    pub(super) fn stage_light_buffer_ring(
+        &mut self,
+        ring_idx: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+        let cap = self
+            .light_table
+            .len()
+            .clamp(1, crate::renderer::MAX_LIGHTS);
+        let mut lights = vec![crate::renderer::LightUniforms::default(); cap];
+        let _light_count = self.light_table.pack(&mut lights);
+        let needed_bytes = lights.len() * std::mem::size_of::<crate::renderer::LightUniforms>();
+        let needs_alloc = match &self.light_buffer_ring[ring_idx] {
+            Some((cap_bytes, _)) => *cap_bytes < needed_bytes,
+            None => true,
+        };
+        if needs_alloc {
+            let alloc_bytes = needed_bytes
+                .max(crate::renderer::DEFAULT_LIGHT_CAPACITY * std::mem::size_of::<crate::renderer::LightUniforms>())
+                .next_power_of_two();
+            let buf = self.create_shared_buffer(alloc_bytes)?;
+            self.light_buffer_ring[ring_idx] = Some((alloc_bytes, buf));
+        }
+        let buf = self.light_buffer_ring[ring_idx]
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("light buffer ring slot missing".to_string()))?
+            .1
+            .clone();
+        let base_ptr = buf.contents().as_ptr().cast::<u8>();
+        let bytes = bytemuck::cast_slice::<crate::renderer::LightUniforms, u8>(&lights);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base_ptr, bytes.len());
+        }
+        Ok(buf)
+    }
+
     pub(super) fn stage_light_list_ring(
         &mut self,
         ring_idx: usize,
@@ -807,7 +848,7 @@ impl MetalCommandPipeline {
         if !self.forward_plus_enabled || self.light_table.is_empty() {
             return Ok(None);
         }
-        let mut lights = [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS];
+        let mut lights = vec![crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS];
         let light_count = self.light_table.pack(&mut lights);
         if light_count == 0 {
             return Ok(None);
@@ -1507,6 +1548,7 @@ impl MetalCommandPipeline {
         let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
         let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let mat_ring = self.stage_material_block_ring(ring_idx, draws)?;
+        let light_buffer = self.stage_light_buffer_ring(ring_idx)?;
         let light_list_ring = self.stage_light_list_ring(ring_idx, draws)?;
         let pipeline_state = self.lit_pipeline_state(sample_count)?;
         let depth_state = self.depth_stencil_state()?.clone();
@@ -1671,6 +1713,10 @@ impl MetalCommandPipeline {
                     .ao_texture_index
                     .and_then(|ti| self.textures.get(&ti))
                     .unwrap_or(&self.default_white_texture);
+                let clearcoat_normal_tex = draw
+                    .clearcoat_normal_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_normal_texture);
 
                 let vbuf_ptr = Retained::as_ptr(&mesh_buffers.vertex_buffer) as usize;
                 if vbuf_ptr != last_vbuf_ptr {
@@ -1704,6 +1750,7 @@ impl MetalCommandPipeline {
                 }
                 encoder.setFragmentTexture_atIndex(Some(emissive_tex), 8);
                 encoder.setFragmentTexture_atIndex(Some(ao_tex), 9);
+                encoder.setFragmentTexture_atIndex(Some(clearcoat_normal_tex), 10);
 
                 if i > 0 || skybox_drawn {
                     let offset = (i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger;
@@ -1714,6 +1761,9 @@ impl MetalCommandPipeline {
                         5,
                     );
                 }
+
+                // Dynamic light storage buffer (B-141 parity).
+                encoder.setFragmentBuffer_offset_atIndex(Some(&light_buffer), 0, 7);
 
                 // Forward+ per-object light list (B-086): one packed
                 // [count, idx0..] segment per draw in the shared ring buffer.
