@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<!-- Copyright (C) 2016-2026 Chris Liebert; MIT License, see ../../LICENSE -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>quick-3d WebGPU Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1218;
+      --panel: rgba(20, 25, 34, 0.88);
+      --border: #2a3242;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --warn: #f59e0b;
+      --bad: #f87171;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    #viewport {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    #viewport:active { cursor: grabbing; }
+
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      min-width: 250px;
+      backdrop-filter: blur(8px);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      pointer-events: none;
+    }
+    #hud .title {
+      font-family: ui-sans-serif, system-ui, sans-serif;
+      font-size: 13px;
+      font-weight: 600;
+      color: #f8fafc;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge.warn {
+      background: rgba(245, 158, 11, 0.18);
+      color: var(--warn);
+      border-color: rgba(245, 158, 11, 0.4);
+    }
+
+    #controls {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      width: 270px;
+      max-height: calc(100vh - 24px);
+      overflow-y: auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      backdrop-filter: blur(8px);
+      font-size: 12px;
+    }
+    #controls h2 {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 10px 0 6px;
+    }
+    #controls h2:first-child { margin-top: 0; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 3px 0;
+      gap: 8px;
+    }
+    .row label {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+    .row label.disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    select, input[type="range"], button {
+      background: #171d28;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    .btn-row { display: flex; gap: 6px; margin-top: 6px; }
+    .btn-row button { flex: 1; }
+    .hint {
+      position: fixed;
+      bottom: 12px;
+      left: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 11px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    #banner {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      max-width: 420px;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12px;
+      display: none;
+    }
+    #fallback {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(15, 18, 24, 0.96);
+      padding: 24px;
+    }
+    #fallback .card {
+      max-width: 520px;
+      background: #151a24;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      line-height: 1.55;
+    }
+    #fallback h1 { margin-top: 0; font-size: 20px; color: var(--bad); }
+    #fallback code {
+      background: #0d1117;
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div id="hud">
+    <div class="title">
+      quick-3d Viewer
+      <span id="backend-badge" class="badge">initializing</span>
+    </div>
+    <div id="hud-adapter">adapter: &mdash;</div>
+    <div id="hud-scene">scene: &mdash;</div>
+    <div id="hud-fps">FPS: &mdash; (&mdash; ms)</div>
+    <div id="hud-draws">objects: &mdash; &bull; draws: &mdash; &bull; tris: &mdash;</div>
+    <div id="hud-lights">lights: &mdash; &bull; msaa: &mdash; &bull; f+: &mdash;</div>
+    <div id="hud-cam">cam: &mdash;</div>
+  </div>
+
+  <aside id="controls">
+    <h2>Scene</h2>
+    <div class="btn-row">
+      <button id="btn-demo">Demo Stage</button>
+      <button id="btn-load-default">Load test.bin.gz</button>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <input id="file-input" type="file" accept=".gz,.bin,.q3d,.gltf,.glb" style="width:100%;font-size:11px;">
+    </div>
+    <div class="btn-row">
+      <button id="btn-reset-cam">Reset Camera</button>
+      <button id="btn-force-gl2">Switch WebGL2</button>
+    </div>
+
+    <h2>Rendering</h2>
+    <div class="row"><label><input id="opt-shadows" type="checkbox" checked> Shadows</label></div>
+    <div class="row"><label><input id="opt-skybox" type="checkbox" checked> Skybox</label></div>
+    <div class="row"><label id="lbl-fplus"><input id="opt-fplus" type="checkbox" checked> Forward3D</label></div>
+    <div class="row"><label><input id="opt-oit" type="checkbox" checked> OIT Transparency</label></div>
+    <div class="row"><label><input id="opt-fog" type="checkbox"> Exponential Fog</label></div>
+
+    <h2>Post-Processing</h2>
+    <div class="row"><label id="lbl-bloom"><input id="opt-bloom" type="checkbox" checked> Bloom</label></div>
+    <div class="row"><label id="lbl-ssao"><input id="opt-ssao" type="checkbox" checked> SSAO</label></div>
+    <div class="row"><label id="lbl-fxaa"><input id="opt-fxaa" type="checkbox"> FXAA</label></div>
+    <div class="row">
+      <span>Tonemapper</span>
+      <select id="opt-tonemap">
+        <option value="aces" selected>ACES</option>
+        <option value="agx">AgX</option>
+        <option value="reinhard">Reinhard</option>
+        <option value="none">None</option>
+      </select>
+    </div>
+    <div class="row">
+      <span>Exposure (<span id="val-exposure">1.0</span>)</span>
+      <input id="opt-exposure" type="range" min="0.2" max="4.0" step="0.05" value="1.0" style="width:120px;">
+    </div>
+    <div class="row">
+      <span>MSAA</span>
+      <select id="opt-msaa">
+        <option value="1" selected>1x</option>
+        <option value="2">2x</option>
+        <option value="4">4x</option>
+      </select>
+    </div>
+  </aside>
+
+  <div class="hint">
+    WASD / Arrows: move &bull; Q/E: down/up &bull; Shift: sprint &bull; Drag: look &bull; Scroll: zoom
+  </div>
+  <div id="banner"></div>
+
+  <div id="fallback">
+    <div class="card">
+      <h1>Graphics Backend Unavailable</h1>
+      <p id="fallback-reason">Neither WebGPU nor WebGL2 could be initialized in this browser.</p>
+      <p>
+        Try a recent Chromium, Firefox, or Safari release with hardware acceleration enabled.
+        For a minimal WebGL2 smoke check, open <a href="./index.html" style="color:#38bdf8;">index.html</a>.
+      </p>
+      <p style="color:#94a3b8;font-size:12px;">
+        Build artifact expected at <code>./pkg-scene/wasm_scene.js</code>.
+      </p>
+    </div>
+  </div>
+
+  <script type="module">
+    const canvas = document.getElementById("viewport");
+    const fallbackEl = document.getElementById("fallback");
+    const fallbackReason = document.getElementById("fallback-reason");
+    const banner = document.getElementById("banner");
+    const backendBadge = document.getElementById("backend-badge");
+
+    const params = new URLSearchParams(window.location.search);
+    const preferWebGl2 = params.get("backend") === "webgl2";
+
+    let viewer = null;
+    let lastTime = performance.now();
+    let fpsSmoothed = 0;
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    function showBanner(msg) {
+      banner.textContent = msg;
+      banner.style.display = "block";
+    }
+
+    function showFallback(msg) {
+      fallbackReason.textContent = msg;
+      fallbackEl.style.display = "flex";
+    }
+
+    function syncCanvasSize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+      const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      if (viewer) viewer.resize(w, h);
+    }
+
+    function applyCapabilitiesUi(caps) {
+      const disableCompute = (checkboxId, labelId, supported) => {
+        const el = document.getElementById(checkboxId);
+        const lbl = document.getElementById(labelId);
+        el.disabled = !supported;
+        if (!supported) {
+          el.checked = false;
+          lbl.classList.add("disabled");
+          lbl.title = "Unavailable on WebGL2 downlevel adapter";
+        }
+      };
+      disableCompute("opt-fplus", "lbl-fplus", caps.forward_plus);
+      disableCompute("opt-bloom", "lbl-bloom", caps.bloom);
+      disableCompute("opt-ssao", "lbl-ssao", caps.ssao);
+      disableCompute("opt-fxaa", "lbl-fxaa", caps.fxaa);
+
+      const msaaSelect = document.getElementById("opt-msaa");
+      for (const opt of msaaSelect.options) {
+        const val = parseInt(opt.value, 10);
+        opt.disabled = val > caps.max_sample_count;
+      }
+      if (parseInt(msaaSelect.value, 10) > caps.max_sample_count) {
+        msaaSelect.value = String(caps.max_sample_count);
+      }
+
+      if (caps.downlevel) {
+        backendBadge.classList.add("warn");
+        showBanner("Running on WebGL2 downlevel fallback: compute-only passes (Forward3D, Bloom, SSAO, FXAA, Hi-Z, GPU particles) are gracefully disabled.");
+      }
+    }
+
+    async function tryFetchDefaultScene() {
+      try {
+        const res = await fetch("./test.bin.gz");
+        if (!res.ok) return;
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const summary = viewer.loadSceneBytes(buf, "test.bin.gz");
+        document.getElementById("hud-scene").textContent = "scene: " + summary;
+      } catch (_err) {
+        // Out-of-the-box procedural demo scene remains active when test.bin.gz is absent.
+      }
+    }
+
+    function wireControls() {
+      const bindCheck = (id, fn) => {
+        const el = document.getElementById(id);
+        el.addEventListener("change", () => fn(el.checked));
+      };
+      bindCheck("opt-shadows", (v) => viewer.setShadows(v));
+      bindCheck("opt-skybox", (v) => viewer.setSkybox(v));
+      bindCheck("opt-fplus", (v) => viewer.setForwardPlus(v));
+      bindCheck("opt-oit", (v) => viewer.setOit(v));
+      bindCheck("opt-fog", (v) => viewer.setFog(v));
+      bindCheck("opt-bloom", (v) => viewer.setBloom(v));
+      bindCheck("opt-ssao", (v) => viewer.setSsao(v));
+      bindCheck("opt-fxaa", (v) => viewer.setFxaa(v));
+
+      document.getElementById("opt-tonemap").addEventListener("change", (e) => {
+        viewer.setTonemapper(e.target.value);
+      });
+      document.getElementById("opt-exposure").addEventListener("input", (e) => {
+        const val = parseFloat(e.target.value);
+        document.getElementById("val-exposure").textContent = val.toFixed(2);
+        viewer.setExposure(val);
+      });
+      document.getElementById("opt-msaa").addEventListener("change", (e) => {
+        viewer.setMsaa(parseInt(e.target.value, 10));
+      });
+      document.getElementById("btn-reset-cam").addEventListener("click", () => viewer.resetCamera());
+      document.getElementById("btn-demo").addEventListener("click", () => {
+        const summary = viewer.loadDemoScene();
+        document.getElementById("hud-scene").textContent = "scene: " + summary;
+      });
+      document.getElementById("btn-load-default").addEventListener("click", async () => {
+        await tryFetchDefaultScene();
+      });
+      document.getElementById("btn-force-gl2").addEventListener("click", () => {
+        const next = new URL(window.location.href);
+        if (preferWebGl2) next.searchParams.delete("backend");
+        else next.searchParams.set("backend", "webgl2");
+        window.location.href = next.toString();
+      });
+      document.getElementById("btn-force-gl2").textContent = preferWebGl2 ? "Try WebGPU" : "Switch WebGL2";
+
+      document.getElementById("file-input").addEventListener("change", async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          const summary = viewer.loadSceneBytes(buf, file.name);
+          document.getElementById("hud-scene").textContent = "scene: " + summary;
+        } catch (err) {
+          showBanner("Failed to load " + file.name + ": " + err);
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+        viewer.setKeyState(e.code || e.key, true);
+      });
+      window.addEventListener("keyup", (e) => {
+        viewer.setKeyState(e.code || e.key, false);
+      });
+      window.addEventListener("blur", () => viewer.resetInputs());
+
+      canvas.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        viewer.applyMouseLook(dx, dy);
+      });
+      const endDrag = () => { dragging = false; };
+      canvas.addEventListener("pointerup", endDrag);
+      canvas.addEventListener("pointercancel", endDrag);
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        viewer.applyZoom(e.deltaY);
+      }, { passive: false });
+
+      window.addEventListener("resize", syncCanvasSize);
+      new ResizeObserver(syncCanvasSize).observe(document.body);
+    }
+
+    function tick(now) {
+      if (!viewer) return;
+      const dt = Math.min(0.1, Math.max(0.0001, (now - lastTime) * 0.001));
+      lastTime = now;
+      const instFps = 1.0 / dt;
+      fpsSmoothed = fpsSmoothed === 0 ? instFps : fpsSmoothed * 0.9 + instFps * 0.1;
+
+      try {
+        const stats = JSON.parse(viewer.renderFrame(dt));
+        document.getElementById("hud-fps").textContent =
+          `FPS: ${fpsSmoothed.toFixed(1)} (${(dt * 1000).toFixed(1)} ms)`;
+        document.getElementById("hud-draws").textContent =
+          `objects: ${stats.visible_objects}/${stats.total_objects} • draws: ${stats.draw_calls} • tris: ${stats.visible_triangles}`;
+        document.getElementById("hud-lights").textContent =
+          `lights: ${stats.active_lights} • msaa: ${stats.msaa_samples}x • f+: ${stats.forward_plus ? "on" : "off"}`;
+        document.getElementById("hud-cam").textContent =
+          `cam: [${stats.camera.map((v) => v.toFixed(2)).join(", ")}]`;
+        document.getElementById("hud-scene").textContent = "scene: " + stats.scene;
+        if (stats.device_lost) {
+          showBanner("GPU device lost. Reload the page to reinitialize.");
+          return;
+        }
+      } catch (err) {
+        showBanner("Render error: " + err);
+        return;
+      }
+      requestAnimationFrame(tick);
+    }
+
+    async function main() {
+      syncCanvasSize();
+      try {
+        const mod = await import("./pkg-scene/wasm_scene.js");
+        await mod.default();
+        viewer = await mod.WasmSceneViewer.create(canvas, preferWebGl2);
+      } catch (err) {
+        showFallback(String(err));
+        return;
+      }
+
+      const caps = JSON.parse(viewer.capabilitiesJson());
+      backendBadge.textContent = viewer.backendName();
+      document.getElementById("hud-adapter").textContent = "adapter: " + viewer.adapterName();
+      applyCapabilitiesUi(caps);
+      wireControls();
+
+      if (params.has("scene") && params.get("scene") === "test.bin.gz") {
+        await tryFetchDefaultScene();
+      }
+      requestAnimationFrame(tick);
+    }
+
+    main();
+  </script>
+</body>
+</html>

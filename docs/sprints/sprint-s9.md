@@ -5,8 +5,8 @@
 | Goal | Add first-class Scene exporters for common mesh formats |
 | Dates | unscheduled |
 | Capacity | 1 concurrent lanes |
-| Status | active |
-| Updated | 2026-12-25T05:02Z |
+| Status | completed |
+| Updated | 2026-12-26T03:37Z |
 
 ## Progress
 

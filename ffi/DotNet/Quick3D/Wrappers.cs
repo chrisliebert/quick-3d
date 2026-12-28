@@ -308,6 +308,31 @@ public sealed class MaterialDesc
     public ResourceId? MetallicTexture { get; set; }
 }
 
+/// <summary>Rendering backend family identifier for backend selection and queries (<c>B-170</c>).</summary>
+public enum BackendKind
+{
+    Auto = 0,
+    Vulkan = 1,
+    Metal = 2,
+    WebGpu = 3,
+}
+
+/// <summary>Portable summary of GPU backend capabilities and limits (<c>B-170</c>).</summary>
+public readonly record struct BackendCapabilities(
+    bool Compute,
+    bool StorageBuffers,
+    bool Float16,
+    bool Float32Filterable,
+    bool MultiDrawIndirect,
+    bool DrawIndirectCount,
+    float MaxAnisotropy,
+    int MaxSampleCount,
+    ulong MaxStorageBufferBindingSize,
+    int MaxStorageBuffersPerShaderStage,
+    int MaxTextureDimension2d,
+    bool RayTracingSupported,
+    bool IsDownlevel);
+
 /// <summary>Hit returned by <see cref="Renderer.PickRay"/>.</summary>
 public readonly record struct RayPickResult(ResourceId MeshId, float Distance);
 
@@ -407,6 +432,62 @@ public sealed class Renderer : IDisposable
     }
 
     public bool RayTracingSupported => NativeMethods.renderer_is_ray_tracing_supported(Handle);
+
+    /// <summary>Returns <c>true</c> when the native library was built with <c>--features webgpu</c>.</summary>
+    public static bool IsWebGpuAvailable => NativeMethods.renderer_is_webgpu_available();
+
+    /// <summary>Gets the thread-local preferred backend used by <c>From*</c> constructors.</summary>
+    public static BackendKind PreferredBackend => (BackendKind)NativeMethods.renderer_preferred_backend();
+
+    /// <summary>Sets the thread-local preferred backend used by <c>From*</c> constructors.</summary>
+    public static bool SetPreferredBackend(BackendKind backend)
+        => NativeMethods.renderer_set_preferred_backend((int)backend);
+
+    /// <summary>Returns the active backend family for this renderer instance.</summary>
+    public BackendKind BackendKind => (BackendKind)NativeMethods.renderer_backend_kind(Handle);
+
+    /// <summary>Returns <c>true</c> when running on a downlevel adapter lacking compute or storage buffers.</summary>
+    public bool IsDownlevel => NativeMethods.renderer_is_downlevel(Handle);
+
+    /// <summary>Returns <c>true</c> when the underlying GPU device has been lost.</summary>
+    public bool IsDeviceLost => NativeMethods.renderer_is_device_lost(Handle);
+
+    /// <summary>Queries portable <see cref="BackendCapabilities"/> fields for this renderer instance.</summary>
+    public BackendCapabilities? GetCapabilities()
+    {
+        if (!NativeMethods.renderer_get_capabilities(
+                Handle,
+                out var compute,
+                out var storageBuffers,
+                out var float16,
+                out var float32Filterable,
+                out var multiDrawIndirect,
+                out var drawIndirectCount,
+                out var maxAnisotropy,
+                out var maxSampleCount,
+                out var maxStorageBufferBindingSize,
+                out var maxStorageBuffersPerShaderStage,
+                out var maxTextureDimension2d,
+                out var rayTracingSupported,
+                out var isDownlevel))
+        {
+            return null;
+        }
+        return new BackendCapabilities(
+            compute,
+            storageBuffers,
+            float16,
+            float32Filterable,
+            multiDrawIndirect,
+            drawIndirectCount,
+            maxAnisotropy,
+            maxSampleCount,
+            maxStorageBufferBindingSize,
+            maxStorageBuffersPerShaderStage,
+            maxTextureDimension2d,
+            rayTracingSupported,
+            isDownlevel);
+    }
 
     public unsafe ResourceId? UploadTexture(
         string name,

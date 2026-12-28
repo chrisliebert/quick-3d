@@ -74,6 +74,41 @@ _FUNCTION_NAMES = (
     "renderer_set_ray_tracing_enabled",
     "renderer_is_ray_tracing_enabled",
     "renderer_is_ray_tracing_supported",
+    "renderer_is_webgpu_available",
+    "renderer_set_preferred_backend",
+    "renderer_preferred_backend",
+    "renderer_backend_kind",
+    "renderer_is_downlevel",
+    "renderer_is_device_lost",
+    "renderer_get_capabilities",
+    "renderer_set_local_lights_enabled",
+    "renderer_is_local_lights_enabled",
+    "renderer_add_point_light",
+    "renderer_add_spot_light",
+    "renderer_remove_light",
+    "renderer_set_light_transform",
+    "renderer_light_count",
+    "renderer_set_shadow_cascades",
+    "renderer_shadow_cascade_count",
+    "renderer_set_tonemapping_enabled",
+    "renderer_is_tonemapping_enabled",
+    "renderer_set_post_chain",
+    "renderer_set_post_pass_enabled",
+    "renderer_is_post_pass_enabled",
+    "renderer_post_pass_count",
+    "renderer_add_reflection_probe",
+    "renderer_remove_reflection_probe",
+    "renderer_bake_reflection_probes",
+    "renderer_reflection_probe_count",
+    "renderer_set_auto_instancing_enabled",
+    "renderer_is_auto_instancing_enabled",
+    "renderer_set_forward_plus_enabled",
+    "renderer_is_forward_plus_enabled",
+    "renderer_set_oit_enabled",
+    "renderer_is_oit_enabled",
+    "renderer_set_local_light_shadows_enabled",
+    "renderer_is_local_light_shadows_enabled",
+    "renderer_shader_permutation_cache_stats",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -87,6 +122,11 @@ _FUNCTION_NAMES = (
     "renderer_set_mesh_instances",
     "renderer_clear_mesh_instances",
     "renderer_mesh_instance_count",
+    "renderer_set_mesh_skin_influences",
+    "renderer_clear_mesh_skin_influences",
+    "renderer_set_mesh_skin_index",
+    "renderer_set_skin_palette",
+    "renderer_clear_skin_palette",
     "renderer_clear_overlay",
     "renderer_pick_ray",
     "renderer_resize",
@@ -129,9 +169,57 @@ _FUNCTION_NAMES = (
     "obj2compressed",
 )
 
+# Canonical compositor pass names accepted by renderer_set_post_chain /
+# renderer_set_post_pass_enabled / renderer_is_post_pass_enabled (case-insensitive).
+# See ffi/c-abi-coverage.md for accepted aliases and the OIT backend-flag caveat.
+POST_PASS_LIT = "lit"
+POST_PASS_SSAO = "ssao"
+POST_PASS_SSR = "ssr"
+POST_PASS_OIT = "oit"
+POST_PASS_BLOOM = "bloom"
+POST_PASS_TONEMAP = "tonemap"
+POST_PASS_UI = "ui"
+POST_PASS_NAMES = (
+    POST_PASS_LIT,
+    POST_PASS_SSAO,
+    POST_PASS_SSR,
+    POST_PASS_OIT,
+    POST_PASS_BLOOM,
+    POST_PASS_TONEMAP,
+    POST_PASS_UI,
+)
+DEFAULT_POST_CHAIN_PASSES = (
+    POST_PASS_LIT,
+    POST_PASS_SSAO,
+    POST_PASS_SSR,
+    POST_PASS_BLOOM,
+    POST_PASS_TONEMAP,
+    POST_PASS_UI,
+)
+
+# Backend preference / kind constants accepted by renderer_set_preferred_backend
+# and returned by renderer_preferred_backend / renderer_backend_kind (B-170).
+BACKEND_AUTO = 0
+BACKEND_VULKAN = 1
+BACKEND_METAL = 2
+BACKEND_WEBGPU = 3
+
 __all__ = [
     "KeyCode",
     "Mouse",
+    "BACKEND_AUTO",
+    "BACKEND_VULKAN",
+    "BACKEND_METAL",
+    "BACKEND_WEBGPU",
+    "POST_PASS_LIT",
+    "POST_PASS_SSAO",
+    "POST_PASS_SSR",
+    "POST_PASS_OIT",
+    "POST_PASS_BLOOM",
+    "POST_PASS_TONEMAP",
+    "POST_PASS_UI",
+    "POST_PASS_NAMES",
+    "DEFAULT_POST_CHAIN_PASSES",
     *_KEYCODE_NAMES,
     *_FUNCTION_NAMES,
 ]
@@ -307,6 +395,69 @@ if not _try_load_swig_backend():
     _c_renderer_set_ray_tracing_enabled = _bind("renderer_set_ray_tracing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
     _c_renderer_is_ray_tracing_enabled = _bind("renderer_is_ray_tracing_enabled", [ctypes.c_uint64], ctypes.c_bool)
     _c_renderer_is_ray_tracing_supported = _bind("renderer_is_ray_tracing_supported", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_is_webgpu_available = _bind("renderer_is_webgpu_available", [], ctypes.c_bool)
+    _c_renderer_set_preferred_backend = _bind("renderer_set_preferred_backend", [ctypes.c_int], ctypes.c_bool)
+    _c_renderer_preferred_backend = _bind("renderer_preferred_backend", [], ctypes.c_int)
+    _c_renderer_backend_kind = _bind("renderer_backend_kind", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_is_downlevel = _bind("renderer_is_downlevel", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_is_device_lost = _bind("renderer_is_device_lost", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_get_capabilities = _bind(
+        "renderer_get_capabilities",
+        [
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+        ],
+        ctypes.c_bool,
+    )
+    _c_renderer_set_local_lights_enabled = _bind("renderer_set_local_lights_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_local_lights_enabled = _bind("renderer_is_local_lights_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_add_point_light = _bind("renderer_add_point_light", [ctypes.c_uint64] + [ctypes.c_float] * 8, ctypes.c_int)
+    _c_renderer_add_spot_light = _bind("renderer_add_spot_light", [ctypes.c_uint64] + [ctypes.c_float] * 14, ctypes.c_int)
+    _c_renderer_remove_light = _bind("renderer_remove_light", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_light_transform = _bind("renderer_set_light_transform", [ctypes.c_uint64, ctypes.c_int] + [ctypes.c_float] * 6, ctypes.c_bool)
+    _c_renderer_light_count = _bind("renderer_light_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_shadow_cascades = _bind("renderer_set_shadow_cascades", [ctypes.c_uint64, ctypes.c_int], None)
+    _c_renderer_shadow_cascade_count = _bind("renderer_shadow_cascade_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_tonemapping_enabled = _bind("renderer_set_tonemapping_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_tonemapping_enabled = _bind("renderer_is_tonemapping_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_post_chain = _bind("renderer_set_post_chain", [ctypes.c_uint64, ctypes.c_char_p], None)
+    _c_renderer_set_post_pass_enabled = _bind("renderer_set_post_pass_enabled", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_bool], ctypes.c_bool)
+    _c_renderer_is_post_pass_enabled = _bind("renderer_is_post_pass_enabled", [ctypes.c_uint64, ctypes.c_char_p], ctypes.c_bool)
+    _c_renderer_post_pass_count = _bind("renderer_post_pass_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_add_reflection_probe = _bind("renderer_add_reflection_probe", [ctypes.c_uint64] + [ctypes.c_float] * 4, ctypes.c_int)
+    _c_renderer_remove_reflection_probe = _bind("renderer_remove_reflection_probe", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_bake_reflection_probes = _bind("renderer_bake_reflection_probes", [ctypes.c_uint64] * 3, ctypes.c_bool)
+    _c_renderer_reflection_probe_count = _bind("renderer_reflection_probe_count", [ctypes.c_uint64], ctypes.c_int)
+    _c_renderer_set_auto_instancing_enabled = _bind("renderer_set_auto_instancing_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_auto_instancing_enabled = _bind("renderer_is_auto_instancing_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_forward_plus_enabled = _bind("renderer_set_forward_plus_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_forward_plus_enabled = _bind("renderer_is_forward_plus_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_oit_enabled = _bind("renderer_set_oit_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_oit_enabled = _bind("renderer_is_oit_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_set_local_light_shadows_enabled = _bind("renderer_set_local_light_shadows_enabled", [ctypes.c_uint64, ctypes.c_bool], None)
+    _c_renderer_is_local_light_shadows_enabled = _bind("renderer_is_local_light_shadows_enabled", [ctypes.c_uint64], ctypes.c_bool)
+    _c_renderer_shader_permutation_cache_stats = _bind(
+        "renderer_shader_permutation_cache_stats",
+        [
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_ulonglong),
+            ctypes.POINTER(ctypes.c_ulonglong),
+        ],
+        ctypes.c_bool,
+    )
     _c_renderer_upload_texture = _bind("renderer_upload_texture", [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.POINTER(ctypes.c_int)], ctypes.c_int)
     _c_renderer_remove_texture = _bind("renderer_remove_texture", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_add_material = _bind(
@@ -345,6 +496,26 @@ if not _try_load_swig_backend():
     _c_renderer_set_mesh_instances = _bind("renderer_set_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int], ctypes.c_bool)
     _c_renderer_clear_mesh_instances = _bind("renderer_clear_mesh_instances", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
     _c_renderer_mesh_instance_count = _bind("renderer_mesh_instance_count", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+    _c_renderer_set_mesh_skin_influences = _bind(
+        "renderer_set_mesh_skin_influences",
+        [
+            ctypes.c_uint64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_ushort),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int,
+        ],
+        ctypes.c_bool,
+    )
+    _c_renderer_clear_mesh_skin_influences = _bind("renderer_clear_mesh_skin_influences", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_mesh_skin_index = _bind("renderer_set_mesh_skin_index", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
+    _c_renderer_set_skin_palette = _bind(
+        "renderer_set_skin_palette",
+        [ctypes.c_uint64, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int],
+        ctypes.c_bool,
+    )
+    _c_renderer_clear_skin_palette = _bind("renderer_clear_skin_palette", [ctypes.c_uint64, ctypes.c_int], ctypes.c_bool)
     _c_renderer_clear_overlay = _bind("renderer_clear_overlay", [ctypes.c_uint64], None)
     _c_renderer_pick_ray = _bind("renderer_pick_ray", [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)], ctypes.c_int)
     _c_renderer_resize = _bind("renderer_resize", [ctypes.c_uint64, ctypes.c_int, ctypes.c_int], ctypes.c_bool)
@@ -525,6 +696,195 @@ if not _try_load_swig_backend():
     def renderer_is_ray_tracing_supported(renderer: int) -> bool:
         return bool(_c_renderer_is_ray_tracing_supported(_require_handle(renderer, "renderer")))
 
+    def renderer_is_webgpu_available() -> bool:
+        """Return ``True`` when the native library was built with ``--features webgpu``."""
+        return bool(_c_renderer_is_webgpu_available())
+
+    def renderer_set_preferred_backend(backend: int) -> bool:
+        """Set the thread-local preferred backend (``BACKEND_AUTO``..``BACKEND_WEBGPU``)."""
+        return bool(_c_renderer_set_preferred_backend(int(backend)))
+
+    def renderer_preferred_backend() -> int:
+        """Return the thread-local preferred backend code (``BACKEND_AUTO``..``BACKEND_WEBGPU``)."""
+        return int(_c_renderer_preferred_backend())
+
+    def renderer_backend_kind(renderer: int) -> int:
+        """Return the active backend kind code (``0`` if invalid/unknown, ``1`` Vulkan, ``2`` Metal, ``3`` WebGPU)."""
+        return int(_c_renderer_backend_kind(int(renderer) if renderer is not None else 0))
+
+    def renderer_is_downlevel(renderer: int) -> bool:
+        """Return ``True`` if ``renderer`` runs on a downlevel adapter lacking compute/storage buffers."""
+        return bool(_c_renderer_is_downlevel(int(renderer) if renderer is not None else 0))
+
+    def renderer_is_device_lost(renderer: int) -> bool:
+        """Return ``True`` if the underlying GPU device has been lost."""
+        return bool(_c_renderer_is_device_lost(int(renderer) if renderer is not None else 0))
+
+    def renderer_get_capabilities(renderer: int) -> Optional[dict[str, Any]]:
+        """Query portable ``BackendCapabilities`` fields for a live renderer handle."""
+        out_compute = ctypes.c_bool(False)
+        out_storage_buffers = ctypes.c_bool(False)
+        out_float16 = ctypes.c_bool(False)
+        out_float32_filterable = ctypes.c_bool(False)
+        out_multi_draw_indirect = ctypes.c_bool(False)
+        out_draw_indirect_count = ctypes.c_bool(False)
+        out_max_anisotropy = ctypes.c_float(1.0)
+        out_max_sample_count = ctypes.c_int(1)
+        out_max_storage_buffer_binding_size = ctypes.c_ulonglong(0)
+        out_max_storage_buffers_per_shader_stage = ctypes.c_int(0)
+        out_max_texture_dimension_2d = ctypes.c_int(0)
+        out_ray_tracing_supported = ctypes.c_bool(False)
+        out_is_downlevel = ctypes.c_bool(False)
+        ok = _c_renderer_get_capabilities(
+            int(renderer) if renderer is not None else 0,
+            ctypes.byref(out_compute),
+            ctypes.byref(out_storage_buffers),
+            ctypes.byref(out_float16),
+            ctypes.byref(out_float32_filterable),
+            ctypes.byref(out_multi_draw_indirect),
+            ctypes.byref(out_draw_indirect_count),
+            ctypes.byref(out_max_anisotropy),
+            ctypes.byref(out_max_sample_count),
+            ctypes.byref(out_max_storage_buffer_binding_size),
+            ctypes.byref(out_max_storage_buffers_per_shader_stage),
+            ctypes.byref(out_max_texture_dimension_2d),
+            ctypes.byref(out_ray_tracing_supported),
+            ctypes.byref(out_is_downlevel),
+        )
+        if not ok:
+            return None
+        return {
+            "compute": bool(out_compute.value),
+            "storage_buffers": bool(out_storage_buffers.value),
+            "float16": bool(out_float16.value),
+            "float32_filterable": bool(out_float32_filterable.value),
+            "multi_draw_indirect": bool(out_multi_draw_indirect.value),
+            "draw_indirect_count": bool(out_draw_indirect_count.value),
+            "max_anisotropy": float(out_max_anisotropy.value),
+            "max_sample_count": int(out_max_sample_count.value),
+            "max_storage_buffer_binding_size": int(out_max_storage_buffer_binding_size.value),
+            "max_storage_buffers_per_shader_stage": int(out_max_storage_buffers_per_shader_stage.value),
+            "max_texture_dimension_2d": int(out_max_texture_dimension_2d.value),
+            "ray_tracing_supported": bool(out_ray_tracing_supported.value),
+            "is_downlevel": bool(out_is_downlevel.value),
+        }
+
+    def renderer_set_local_lights_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_local_lights_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_local_lights_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_local_lights_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_add_point_light(renderer: int, x: float, y: float, z: float, r: float, g: float, b: float, intensity: float, range: float) -> int:
+        return _c_renderer_add_point_light(_require_handle(renderer, "renderer"), x, y, z, r, g, b, intensity, range)
+
+    def renderer_add_spot_light(renderer: int, x: float, y: float, z: float, r: float, g: float, b: float, intensity: float, range: float, dx: float, dy: float, dz: float, inner_cone: float, outer_cone: float) -> int:
+        return _c_renderer_add_spot_light(_require_handle(renderer, "renderer"), x, y, z, r, g, b, intensity, range, dx, dy, dz, inner_cone, outer_cone)
+
+    def renderer_remove_light(renderer: int, light_id: int) -> bool:
+        return bool(_c_renderer_remove_light(_require_handle(renderer, "renderer"), light_id))
+
+    def renderer_set_light_transform(renderer: int, light_id: int, x: float, y: float, z: float, dx: float, dy: float, dz: float) -> bool:
+        return bool(_c_renderer_set_light_transform(_require_handle(renderer, "renderer"), light_id, x, y, z, dx, dy, dz))
+
+    def renderer_light_count(renderer: int) -> int:
+        return _c_renderer_light_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_shadow_cascades(renderer: int, cascades: int) -> None:
+        _c_renderer_set_shadow_cascades(_require_handle(renderer, "renderer"), int(cascades))
+
+    def renderer_shadow_cascade_count(renderer: int) -> int:
+        return _c_renderer_shadow_cascade_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_tonemapping_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_tonemapping_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_tonemapping_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_tonemapping_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_post_chain(renderer: int, passes: Union[str, bytes, None]) -> None:
+        """Replace the ordered compositor pass chain.
+
+        ``passes`` is a comma-separated list of pass names (canonical: ``"lit"``,
+        ``"ssao"``, ``"ssr"``, ``"oit"``, ``"bloom"``, ``"tonemap"``, ``"ui"``).
+        Pass ``""`` or ``None`` to restore the default chain
+        (``"lit,ssao,ssr,bloom,tonemap,ui"``). Unknown names are ignored and
+        ``"lit"`` is always forced first and enabled.
+        """
+        _c_renderer_set_post_chain(_require_handle(renderer, "renderer"), _cstr(passes))
+
+    def renderer_set_post_pass_enabled(renderer: int, pass_name: Union[str, bytes], enabled: bool) -> bool:
+        """Enable or disable a compositor pass without reordering the chain.
+
+        Use canonical names such as ``"bloom"`` (aliases: none), ``"ssao"``
+        (aliases: ``"ao"``, ``"ambient_occlusion"``), ``"ssr"``
+        (``"reflections"``), ``"tonemap"``, ``"ui"``, or ``"oit"``
+        (``"transparency"``). Returns ``False`` if the pass is unknown or not
+        present in the active chain. Note: ``"oit"`` is not in the default chain
+        and is separate from :func:`renderer_set_oit_enabled`.
+        """
+        return bool(_c_renderer_set_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name), bool(enabled)))
+
+    def renderer_is_post_pass_enabled(renderer: int, pass_name: Union[str, bytes]) -> bool:
+        """Return whether a compositor pass would execute under current device state.
+
+        Accepts the same pass names as :func:`renderer_set_post_pass_enabled`
+        (e.g. ``POST_PASS_BLOOM``, ``POST_PASS_SSAO``, ``POST_PASS_OIT``).
+        """
+        return bool(_c_renderer_is_post_pass_enabled(_require_handle(renderer, "renderer"), _cstr(pass_name)))
+
+    def renderer_post_pass_count(renderer: int) -> int:
+        return _c_renderer_post_pass_count(_require_handle(renderer, "renderer"))
+
+    def renderer_add_reflection_probe(renderer: int, x: float, y: float, z: float, radius: float) -> int:
+        return _c_renderer_add_reflection_probe(_require_handle(renderer, "renderer"), x, y, z, radius)
+
+    def renderer_remove_reflection_probe(renderer: int, probe_id: int) -> bool:
+        return bool(_c_renderer_remove_reflection_probe(_require_handle(renderer, "renderer"), probe_id))
+
+    def renderer_bake_reflection_probes(renderer: int, shader: int, camera: int) -> bool:
+        return bool(_c_renderer_bake_reflection_probes(_require_handle(renderer, "renderer"), _require_handle(shader, "shader"), _require_handle(camera, "camera")))
+
+    def renderer_reflection_probe_count(renderer: int) -> int:
+        return _c_renderer_reflection_probe_count(_require_handle(renderer, "renderer"))
+
+    def renderer_set_auto_instancing_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_auto_instancing_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_auto_instancing_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_auto_instancing_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_forward_plus_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_forward_plus_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_forward_plus_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_forward_plus_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_oit_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_oit_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_oit_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_oit_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_set_local_light_shadows_enabled(renderer: int, enabled: bool) -> None:
+        _c_renderer_set_local_light_shadows_enabled(_require_handle(renderer, "renderer"), bool(enabled))
+
+    def renderer_is_local_light_shadows_enabled(renderer: int) -> bool:
+        return bool(_c_renderer_is_local_light_shadows_enabled(_require_handle(renderer, "renderer")))
+
+    def renderer_shader_permutation_cache_stats(renderer: int) -> Optional[tuple[int, int, int]]:
+        """Return ``(cached_entries, hits, misses)`` or ``None`` if ``renderer`` is invalid."""
+        out_entries = ctypes.c_ulonglong(0)
+        out_hits = ctypes.c_ulonglong(0)
+        out_misses = ctypes.c_ulonglong(0)
+        ok = _c_renderer_shader_permutation_cache_stats(
+            _require_handle(renderer, "renderer"),
+            ctypes.byref(out_entries),
+            ctypes.byref(out_hits),
+            ctypes.byref(out_misses),
+        )
+        return None if not ok else (int(out_entries.value), int(out_hits.value), int(out_misses.value))
+
     def renderer_upload_texture(
         renderer: int,
         name: Union[str, bytes],
@@ -687,6 +1047,65 @@ if not _try_load_swig_backend():
 
     def renderer_mesh_instance_count(renderer: int, index: int, generation: int) -> int:
         return int(_c_renderer_mesh_instance_count(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_set_mesh_skin_influences(
+        renderer: int,
+        mesh_id: tuple[int, int],
+        joints_u16: list[int] | tuple[int, ...],
+        weights_f32: list[float] | tuple[float, ...],
+    ) -> bool:
+        if len(joints_u16) != len(weights_f32):
+            raise ValueError("joints_u16 and weights_f32 must have the same length")
+        if len(joints_u16) % 4 != 0:
+            raise ValueError("joints_u16 and weights_f32 length must be a multiple of 4")
+        vertex_count = len(joints_u16) // 4
+        if vertex_count == 0:
+            return bool(_c_renderer_set_mesh_skin_influences(
+                _require_handle(renderer, "renderer"),
+                int(mesh_id[0]), int(mesh_id[1]),
+                None, None, 0,
+            ))
+        joints_arr = (ctypes.c_ushort * len(joints_u16))(*(int(j) for j in joints_u16))
+        weights_arr = (ctypes.c_float * len(weights_f32))(*(float(w) for w in weights_f32))
+        return bool(_c_renderer_set_mesh_skin_influences(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            joints_arr, weights_arr, vertex_count,
+        ))
+
+    def renderer_clear_mesh_skin_influences(renderer: int, index: int, generation: int) -> bool:
+        return bool(_c_renderer_clear_mesh_skin_influences(_require_handle(renderer, "renderer"), int(index), int(generation)))
+
+    def renderer_set_mesh_skin_index(renderer: int, mesh_id: tuple[int, int], skin_index: int) -> bool:
+        return bool(_c_renderer_set_mesh_skin_index(
+            _require_handle(renderer, "renderer"),
+            int(mesh_id[0]), int(mesh_id[1]),
+            int(skin_index),
+        ))
+
+    def renderer_set_skin_palette(
+        renderer: int,
+        skin_index: int,
+        matrices_col_major: list[float] | tuple[float, ...],
+    ) -> bool:
+        if len(matrices_col_major) % 16 != 0:
+            raise ValueError("matrices_col_major length must be a multiple of 16")
+        joint_count = len(matrices_col_major) // 16
+        if joint_count == 0:
+            return bool(_c_renderer_set_skin_palette(
+                _require_handle(renderer, "renderer"),
+                int(skin_index),
+                None, 0,
+            ))
+        arr = (ctypes.c_float * len(matrices_col_major))(*(float(x) for x in matrices_col_major))
+        return bool(_c_renderer_set_skin_palette(
+            _require_handle(renderer, "renderer"),
+            int(skin_index),
+            arr, joint_count,
+        ))
+
+    def renderer_clear_skin_palette(renderer: int, skin_index: int) -> bool:
+        return bool(_c_renderer_clear_skin_palette(_require_handle(renderer, "renderer"), int(skin_index)))
 
     def renderer_clear_overlay(renderer: int) -> None:
         _c_renderer_clear_overlay(_require_handle(renderer, "renderer"))

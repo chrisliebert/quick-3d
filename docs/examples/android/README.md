@@ -2,7 +2,7 @@
 
 Reference Android `NativeActivity` + `cargo-ndk` project for `quick-3d` (`0.2.0`).
 
-See [docs/android.md](../../android.md) for full NDK setup, `winit 0.30` `AndroidApp` lifecycle notes, Vulkan validation layer configuration, asset packaging (`test.bin.gz` and `.spv`), and `surface_alpha` details.
+See [docs/android.md](../../android.md) for full NDK setup, `winit 0.30` `AndroidApp` lifecycle notes, Vulkan validation layer configuration, asset packaging (`test.bin.gz` and build-time compiled `.spv` shaders), and `surface_alpha` details, or return to the [documentation index](../../README.md).
 
 ## Quick Build
 

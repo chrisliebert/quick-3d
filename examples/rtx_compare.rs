@@ -2,23 +2,30 @@
 //
 // Interactive capture harness for the RTX ray tracing / reflections comparison
 // requested for the interactive-testing session. Renders the bundled beach
-// scene from a fixed camera; an external driver process toggles
-// ray tracing / reflections by sending "rt", "refl", "shot <name>", or
-// "quit" over stdin (one command per line). Each accepted command is echoed
-// on stdout prefixed with the current RenderStats so the driver can log the
-// pipeline state alongside each PNG capture.
+// scene with the same interactive camera controls as `examples/basic.rs`
+// (W/A/S/D or Arrow keys, Shift sprint, left-drag aim, Esc to quit); an
+// external driver process can also toggle ray tracing / reflections / local
+// shadows by sending "rt", "refl", "lshadows", "shot <name>", or "quit" over
+// stdin (one command per line). Each accepted command is echoed on stdout
+// prefixed with the current RenderStats so the driver can log the pipeline
+// state alongside each PNG capture.
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::FlyCameraController;
 use glam::Vec3;
 use quick3d::camera::Camera;
 use quick3d::display::Display;
 use quick3d::renderer::Renderer;
 use quick3d::scene::Scene;
 use quick3d::shader::Shader;
+use winit::event::{ElementState, WindowEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
 
 fn load_scene(filename: String) -> Scene {
     if filename.ends_with(".obj") {
@@ -38,6 +45,8 @@ fn load_scene(filename: String) -> Scene {
 enum Cmd {
     Rt(bool),
     Refl(bool),
+    LocalShadows(bool),
+    Oit(bool),
     Shot(String),
     Quit,
 }
@@ -45,8 +54,8 @@ enum Cmd {
 fn stdin_reader(tx: Sender<Cmd>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        let mut lines = BufReader::new(stdin).lines();
-        while let Some(line) = lines.next() {
+        let lines = BufReader::new(stdin).lines();
+        for line in lines {
             match line {
                 Ok(line) => {
             let line = line.trim().to_ascii_lowercase();
@@ -55,6 +64,10 @@ fn stdin_reader(tx: Sender<Cmd>) -> std::thread::JoinHandle<()> {
                 "rt off" | "rt false" | "nort" => Some(Cmd::Rt(false)),
                 "refl" | "refl on" | "refl true" => Some(Cmd::Refl(true)),
                 "refl off" | "refl false" | "noref" => Some(Cmd::Refl(false)),
+                "lshadows" | "lshadows on" | "lshadows true" => Some(Cmd::LocalShadows(true)),
+                "lshadows off" | "lshadows false" | "nolshadows" => Some(Cmd::LocalShadows(false)),
+                "oit" | "oit on" | "oit true" => Some(Cmd::Oit(true)),
+                "oit off" | "oit false" | "nooit" => Some(Cmd::Oit(false)),
                 "quit" | "exit" => Some(Cmd::Quit),
                 _ if line.starts_with("shot ") => {
                     Some(Cmd::Shot(line["shot ".len()..].trim().to_string()))
@@ -108,76 +121,153 @@ fn main() {
     let forward = (bounds.center - eye).normalize_or_zero();
     let eye = eye + forward * (bounds.radius * 0.85);
     let target = bounds.center;
-    let camera = Camera::look_at(1280.0, 720.0, eye, target);
+    let mut camera = Camera::look_at(1280.0, 720.0, eye, target);
+    let base_speed = (bounds.radius * 0.20).clamp(0.55, 2.5);
 
+    // A warm point light over the beach so local-light shadows are visible:
+    // placed low and close to the chairs so the umbrella/chairs cast clear shadows.
+    let lamp_pos = bounds.center + Vec3::new(bounds.radius * 0.10, bounds.radius * 0.18, bounds.radius * 0.05);
+    let intensity = std::env::var("Q3D_LAMP_INTENSITY").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0f32);
+    renderer
+        .add_point_light(lamp_pos, [1.0, 0.85, 0.6], intensity, bounds.radius * 0.6)
+        .expect("light table full");
+    if std::env::var_os("Q3D_NO_LOCAL_SHADOWS").is_some() {
+        renderer.set_local_light_shadows_enabled(false);
+    }
+    if std::env::var_os("Q3D_NO_FORWARD_PLUS").is_some() {
+        renderer.set_forward_plus_enabled(false);
+    }
+    if std::env::var_os("Q3D_NO_LOCAL_LIGHTS").is_some() {
+        renderer.set_local_lights_enabled(false);
+    }
     println!(
-        "READY rt_supported={} stats={:?}",
+        "READY rt_supported={} lights={} local_shadow_lights={:?}",
         renderer.is_ray_tracing_supported(),
-        renderer.stats()
+        renderer.light_count(),
+        renderer.stats().local_shadow_lights
     );
     std::io::stdout().flush().ok();
 
+    let mut fly_cam = FlyCameraController::new(base_speed);
+    let mut last_frame = Instant::now();
+    let mut hud_frames: u32 = 0;
+    let mut last_hud_update = Instant::now();
+
     let mut last_shot: Option<String> = None;
-    loop {
-        renderer.render(&display, &shader, &camera).expect("render failed");
-        // Pump the winit event loop so the OS can deliver paint/focus messages
-        // (PrintWindow captures block until the window processes WM_PRINT).
-        let mut closed = false;
+    'running: loop {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .clamp(0.0001, 0.05);
+        last_frame = now;
+
+        // Pump the winit event loop so the OS can deliver input and paint/focus
+        // messages (PrintWindow captures block until the window processes WM_PRINT).
         for event in display.poll_events() {
-            if matches!(event, winit::event::WindowEvent::CloseRequested) {
-                closed = true;
-            }
-        }
-        if closed {
-            break;
-        }
-
-
-        match rx.try_recv() {
-            Ok(Cmd::Rt(on)) => {
-                renderer.set_ray_tracing_enabled(on);
-                println!(
-                    "CMD rt={} stats={:?}",
-                    on,
-                    renderer.stats()
-                );
-                std::io::stdout().flush().ok();
-            }
-            Ok(Cmd::Refl(on)) => {
-                renderer.set_reflections_enabled(on);
-                println!(
-                    "CMD refl={} stats={:?}",
-                    on,
-                    renderer.stats()
-                );
-                std::io::stdout().flush().ok();
-            }
-            Ok(Cmd::Shot(name)) => {
-                // Render several frames so SSR history and the RT accel
-                // structure settle before the capture.
-                let settle = Instant::now();
-                let mut frames = 0u32;
-                while settle.elapsed() < Duration::from_secs(2) {
-                    renderer.render(&display, &shader, &camera).expect("render failed");
-                    
-                    frames += 1;
+            fly_cam.handle_event(&event, &mut camera);
+            match event {
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => break 'running,
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state == ElementState::Pressed =>
+                {
+                    if let PhysicalKey::Code(KeyCode::Escape) = event.physical_key {
+                        break 'running;
+                    }
                 }
-                let stats = renderer.stats();
-                let path = format!("{out_dir}/{name}.png");
-                last_shot = Some(path.clone());
-                println!(
-                    "SHOT {name} frames={} stats={:?}",
-                    frames, stats
-                );
-                std::io::stdout().flush().ok();
+                _ => {}
             }
-            Ok(Cmd::Quit) => break,
-            // try_recv returns Empty/Disconnected; keep rendering.
-            Err(_) => {}
+        }
+
+        fly_cam.step(dt, &mut camera);
+
+        renderer.render(&display, &shader, &camera).expect("render failed");
+
+        hud_frames += 1;
+        let hud_elapsed = now.duration_since(last_hud_update);
+        if hud_elapsed.as_secs_f64() >= 0.25 {
+            let fps = (hud_frames as f64) / hud_elapsed.as_secs_f64();
+            let stats = renderer.stats();
+            let title = format!(
+                "quick3d-rtx-compare | {:.1} FPS ({:.2} ms) | RT: {} | Refl: {} | LShadows: {} | Visible: {}/{} | Tris: {}",
+                fps,
+                stats.cpu_frame_ms,
+                if stats.ray_tracing_active { "ON" } else { "OFF" },
+                if stats.reflections_pass_rendered { "ON" } else { "OFF" },
+                stats.local_shadow_lights,
+                stats.visible_objects,
+                stats.total_objects,
+                stats.visible_triangles,
+            );
+            display.set_title(&title);
+            hud_frames = 0;
+            last_hud_update = now;
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Cmd::Rt(on) => {
+                    renderer.set_ray_tracing_enabled(on);
+                    println!(
+                        "CMD rt={} stats={:?}",
+                        on,
+                        renderer.stats()
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::Refl(on) => {
+                    renderer.set_reflections_enabled(on);
+                    println!(
+                        "CMD refl={} stats={:?}",
+                        on,
+                        renderer.stats()
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::LocalShadows(on) => {
+                    renderer.set_local_light_shadows_enabled(on);
+                    println!(
+                        "CMD lshadows={} local_shadow_lights={}",
+                        on,
+                        renderer.stats().local_shadow_lights
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::Oit(on) => {
+                    renderer.set_oit_enabled(on);
+                    println!(
+                        "CMD oit={} active={} stats={:?}",
+                        on,
+                        renderer.is_oit_enabled(),
+                        renderer.stats()
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::Shot(name) => {
+                    // Render several frames so SSR history and the RT accel
+                    // structure settle before the capture.
+                    let settle = Instant::now();
+                    let mut frames = 0u32;
+                    while settle.elapsed() < Duration::from_secs(2) {
+                        renderer.render(&display, &shader, &camera).expect("render failed");
+                        frames += 1;
+                    }
+                    let stats = renderer.stats();
+                    let path = format!("{out_dir}/{name}.png");
+                    last_shot = Some(path.clone());
+                    println!(
+                        "SHOT {name} frames={} stats={:?}",
+                        frames, stats
+                    );
+                    std::io::stdout().flush().ok();
+                }
+                Cmd::Quit => break 'running,
+            }
         }
     }
 
     println!("DONE shot={}", last_shot.unwrap_or_default());
     std::io::stdout().flush().ok();
 }
+
 

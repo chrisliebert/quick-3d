@@ -116,7 +116,7 @@ fn wasm_web_page_imports_pkg_and_calls_entry_points() {
 
 #[test]
 fn renderer_wasm_exposes_wasm_safe_api_names() {
-    let src = read("src/renderer_wasm.rs");
+    let src = read("src/renderer/wasm.rs");
     for name in [
         "pub struct OverlayVertex",
         "pub struct OverlayBatch",
@@ -130,14 +130,14 @@ fn renderer_wasm_exposes_wasm_safe_api_names() {
     ] {
         assert!(
             src.contains(name),
-            "src/renderer_wasm.rs missing wasm-safe API item: {name}"
+            "src/renderer/wasm.rs missing wasm-safe API item: {name}"
         );
     }
 }
 
 #[test]
 fn camera_public_api_is_available_to_wasm_builds() {
-    let camera = read("src/camera.rs");
+    let camera = read("src/platform/camera.rs");
     // Camera::new and Camera::set_aspect are inherent methods on the non-FFI
     // portion of the module and must not be compiled only for native targets.
     let new_pos = camera

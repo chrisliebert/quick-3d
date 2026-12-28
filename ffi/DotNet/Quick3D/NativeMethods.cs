@@ -28,7 +28,7 @@ public readonly struct Mouse
 }
 
 /// <summary>
-/// Source-generated P/Invoke declarations matching all 52 C ABI exports in <c>quick3d.h</c>.
+/// Source-generated P/Invoke declarations matching all 118 C ABI exports in <c>quick3d.h</c>.
 /// </summary>
 internal static partial class NativeMethods
 {
@@ -185,7 +185,7 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial ulong create_db_loader(string filename);
 
-    // ---- Events & Input (13) ----
+    // ---- Events & Input (15) ----
 
     [LibraryImport(LibraryName, EntryPoint = "display_closed")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -278,7 +278,7 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void wait_console_quit(ulong handle);
 
-    // ---- Renderer (8) ----
+    // ---- Renderer (72) ----
 
     [LibraryImport(LibraryName, EntryPoint = "create_renderer_from_db_loader")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -344,6 +344,233 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool renderer_is_ray_tracing_supported(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_webgpu_available")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_webgpu_available();
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_preferred_backend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_preferred_backend(int backend);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_preferred_backend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_preferred_backend();
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_backend_kind")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_backend_kind(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_downlevel")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_downlevel(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_device_lost")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_device_lost(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_get_capabilities")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_get_capabilities(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] out bool outCompute,
+        [MarshalAs(UnmanagedType.U1)] out bool outStorageBuffers,
+        [MarshalAs(UnmanagedType.U1)] out bool outFloat16,
+        [MarshalAs(UnmanagedType.U1)] out bool outFloat32Filterable,
+        [MarshalAs(UnmanagedType.U1)] out bool outMultiDrawIndirect,
+        [MarshalAs(UnmanagedType.U1)] out bool outDrawIndirectCount,
+        out float outMaxAnisotropy,
+        out int outMaxSampleCount,
+        out ulong outMaxStorageBufferBindingSize,
+        out int outMaxStorageBuffersPerShaderStage,
+        out int outMaxTextureDimension2d,
+        [MarshalAs(UnmanagedType.U1)] out bool outRayTracingSupported,
+        [MarshalAs(UnmanagedType.U1)] out bool outIsDownlevel);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_local_lights_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_local_lights_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_local_lights_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_local_lights_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_add_point_light")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_add_point_light(
+        ulong renderer,
+        float x,
+        float y,
+        float z,
+        float r,
+        float g,
+        float b,
+        float intensity,
+        float range);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_add_spot_light")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_add_spot_light(
+        ulong renderer,
+        float x,
+        float y,
+        float z,
+        float r,
+        float g,
+        float b,
+        float intensity,
+        float range,
+        float dx,
+        float dy,
+        float dz,
+        float innerCone,
+        float outerCone);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_remove_light")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_remove_light(ulong renderer, int lightId);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_light_transform")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_light_transform(
+        ulong renderer,
+        int lightId,
+        float x,
+        float y,
+        float z,
+        float dx,
+        float dy,
+        float dz);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_light_count")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_light_count(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_shadow_cascades")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_shadow_cascades(ulong renderer, int cascades);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_shadow_cascade_count")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_shadow_cascade_count(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_tonemapping_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_tonemapping_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_tonemapping_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_tonemapping_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_post_chain", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_post_chain(ulong renderer, string? passes);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_post_pass_enabled", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_post_pass_enabled(
+        ulong renderer,
+        string pass,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_post_pass_enabled", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_post_pass_enabled(ulong renderer, string pass);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_post_pass_count")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_post_pass_count(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_add_reflection_probe")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_add_reflection_probe(
+        ulong renderer,
+        float x,
+        float y,
+        float z,
+        float radius);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_remove_reflection_probe")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_remove_reflection_probe(ulong renderer, int probeId);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_bake_reflection_probes")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_bake_reflection_probes(ulong renderer, ulong shader, ulong camera);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_reflection_probe_count")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int renderer_reflection_probe_count(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_auto_instancing_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_auto_instancing_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_auto_instancing_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_auto_instancing_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_forward_plus_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_forward_plus_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_forward_plus_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_forward_plus_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_oit_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_oit_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_oit_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_oit_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_local_light_shadows_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void renderer_set_local_light_shadows_enabled(
+        ulong renderer,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_is_local_light_shadows_enabled")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_is_local_light_shadows_enabled(ulong renderer);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_shader_permutation_cache_stats")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_shader_permutation_cache_stats(
+        ulong renderer,
+        out ulong outEntries,
+        out ulong outHits,
+        out ulong outMisses);
 
     [LibraryImport(LibraryName, EntryPoint = "renderer_upload_texture", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -472,6 +699,45 @@ internal static partial class NativeMethods
     [LibraryImport(LibraryName, EntryPoint = "renderer_mesh_instance_count")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int renderer_mesh_instance_count(ulong renderer, int meshIndex, int meshGen);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_mesh_skin_influences")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_mesh_skin_influences(
+        ulong renderer,
+        int meshIndex,
+        int meshGen,
+        ushort[]? jointsU16,
+        float[]? weightsF32,
+        int vertexCount);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_clear_mesh_skin_influences")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_clear_mesh_skin_influences(ulong renderer, int meshIndex, int meshGen);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_mesh_skin_index")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_mesh_skin_index(
+        ulong renderer,
+        int meshIndex,
+        int meshGen,
+        int skinIndex);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_set_skin_palette")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_set_skin_palette(
+        ulong renderer,
+        int skinIndex,
+        float[]? matricesColMajor,
+        int jointCount);
+
+    [LibraryImport(LibraryName, EntryPoint = "renderer_clear_skin_palette")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool renderer_clear_skin_palette(ulong renderer, int skinIndex);
 
     [LibraryImport(LibraryName, EntryPoint = "renderer_clear_overlay")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

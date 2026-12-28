@@ -1,0 +1,272 @@
+#version 450
+
+// Forward3D clustered light culling (B-147):
+// 16x16 screen tiles x 16 logarithmic depth slices (froxels).
+// Workgroup is 4x4x4 = 64 invocations, each culling one froxel against the
+// dynamic LightBuffer SSBO streamed through shared memory in chunks of 256.
+// Output layout:
+//   clusterGrid.cells[froxelIdx] = uvec2(offset, count)
+//   clusterIndices.data[0]       = atomic write cursor
+//   clusterIndices.data[1..]     = packed light indices
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+const uint TILE_SIZE = 16u;
+const uint Z_SLICES = 16u;
+const uint MAX_LIGHTS = 1024u;
+const uint MAX_LIGHTS_PER_CLUSTER = 128u;
+const uint BATCH_SIZE = 256u;
+
+struct LightUniforms {
+    vec4 position; // xyz = world position, w = range (<= 0 disables the slot)
+    vec4 color;
+    vec4 direction;
+    vec4 spot;
+};
+
+struct LocalShadowUniforms {
+    vec4 positionFar;
+    vec4 params;
+    mat4 spotMatrix;
+    mat4 faceMatrices[6];
+};
+
+struct DirectionalLightUniforms {
+    vec4 direction;
+    vec4 color;
+};
+
+struct DecalUniforms {
+    mat4 invModel;
+    mat4 model;
+    vec4 albedo;
+    vec4 params;
+    vec4 bounds; // xyz = center, w = radius (<= 0 disables slot)
+    vec4 extra;
+};
+
+const uint MAX_DECALS = 256u;
+const uint MAX_DECALS_PER_CLUSTER = 32u;
+
+layout(set = 0, binding = 0) uniform FrameUniforms {
+    mat4 projection;
+    mat4 view;
+    mat4 lightSpaceMatrix;
+    vec4 lightPos;
+    vec4 cameraPos;
+    vec4 reflectionParams;
+    vec4 viewport;
+    mat4 invViewProj;
+    vec4 lightParams;
+    mat4 cascadeLightSpace[3];
+    vec4 cascadeSplits;
+    vec4 probePosition;
+    LocalShadowUniforms localShadows[16];
+    vec4 dirLightParams;
+    DirectionalLightUniforms dirLights[4];
+    vec4 probeBoxMin;
+    vec4 probeBoxMax;
+    // x = near, y = far, z = Z_SLICES, w = Z_SLICES / ln(far / near)
+    vec4 clusterParams;
+    // x = active decal count, y = max decals/cluster, z = decals enabled (0/1), w = reserved
+    vec4 decalParams;
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer ClusterGrid {
+    uvec2 cells[];
+} clusterGrid;
+
+layout(std430, set = 0, binding = 2) readonly buffer LightBuffer {
+    LightUniforms lights[];
+} lightBuffer;
+
+layout(std430, set = 0, binding = 3) buffer ClusterIndices {
+    uint data[];
+} clusterIndices;
+
+layout(std430, set = 0, binding = 4) readonly buffer DecalBuffer {
+    DecalUniforms decals[];
+} decalBuffer;
+
+layout(std430, set = 0, binding = 5) buffer DecalClusterGrid {
+    uvec2 cells[];
+} decalClusterGrid;
+
+layout(std430, set = 0, binding = 6) buffer DecalClusterIndices {
+    uint data[];
+} decalClusterIndices;
+
+shared vec4 sharedLightPositions[BATCH_SIZE];
+shared vec4 sharedDecalBounds[BATCH_SIZE];
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID;
+    uint tileX = gid.x;
+    uint tileY = gid.y;
+    uint tileZ = gid.z;
+    uvec2 grid = uvec2(
+        (uint(ubo.viewport.x) + TILE_SIZE - 1u) / TILE_SIZE,
+        (uint(ubo.viewport.y) + TILE_SIZE - 1u) / TILE_SIZE
+    );
+    uint zSlices = max(uint(ubo.clusterParams.z + 0.5), 1u);
+    bool validFroxel = tileX < grid.x && tileY < grid.y && tileZ < zSlices;
+
+    vec4 planes[6];
+    if (validFroxel) {
+        // `ubo.projection` is OpenGL-convention (Y up, Z in [-1, 1]).
+        // Apply Vulkan's Y-flip + [0, 1] Z remap directly instead of inverting
+        // `invViewProj` per froxel (and previously computing P*V*V instead of P!).
+        mat4 clipMat = mat4(
+            1.0,  0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0,  0.0, 0.5, 0.0,
+            0.0,  0.0, 0.5, 1.0
+        );
+        mat4 m = transpose(clipMat * ubo.projection);
+        float width = max(ubo.viewport.x, 1.0);
+        float height = max(ubo.viewport.y, 1.0);
+        float x0 = (float(tileX) * float(TILE_SIZE)) / width * 2.0 - 1.0;
+        float x1 = (min(float(tileX + 1u) * float(TILE_SIZE), width)) / width * 2.0 - 1.0;
+        // Vulkan gl_FragCoord.y increases downward and clipMat flips Y so y0 < y1.
+        float y0 = (float(tileY) * float(TILE_SIZE)) / height * 2.0 - 1.0;
+        float y1 = (min(float(tileY + 1u) * float(TILE_SIZE), height)) / height * 2.0 - 1.0;
+
+        planes[0] = m[0] - m[3] * x0;
+        planes[1] = m[3] * x1 - m[0];
+        planes[2] = m[1] - m[3] * y0;
+        planes[3] = m[3] * y1 - m[1];
+        for (int j = 0; j < 4; ++j) {
+            planes[j] /= max(length(planes[j].xyz), 1e-6);
+        }
+
+        float nearP = max(ubo.clusterParams.x, 1e-4);
+        float farP = max(ubo.clusterParams.y, nearP + 1e-3);
+        float ratio = farP / nearP;
+        float k0 = float(tileZ) / float(zSlices);
+        float k1 = float(tileZ + 1u) / float(zSlices);
+        float sliceNear = nearP * pow(ratio, k0);
+        float sliceFar = nearP * pow(ratio, k1);
+        planes[4] = vec4(0.0, 0.0, -1.0, -sliceNear);
+        planes[5] = vec4(0.0, 0.0,  1.0,  sliceFar);
+    }
+
+    uint lightCount = min(uint(clamp(ubo.lightParams.y, 0.0, float(MAX_LIGHTS))), uint(lightBuffer.lights.length()));
+    uint localCount = 0u;
+    uint localIndices[MAX_LIGHTS_PER_CLUSTER];
+
+    for (uint batchStart = 0u; batchStart < lightCount; batchStart += BATCH_SIZE) {
+        uint batchCount = min(BATCH_SIZE, lightCount - batchStart);
+        for (uint li = gl_LocalInvocationIndex; li < batchCount; li += 64u) {
+            LightUniforms lt = lightBuffer.lights[batchStart + li];
+            float cullRadius = lt.position.w;
+            if (cullRadius > 0.0) {
+                if (lt.direction.w > 2.5) {
+                    cullRadius += max(lt.spot.x, 0.0) + max(lt.spot.y, 0.0);
+                } else if (lt.direction.w > 1.5) {
+                    cullRadius += length(max(lt.spot.xy, vec2(0.0)));
+                }
+            }
+            sharedLightPositions[li] = vec4(lt.position.xyz, cullRadius);
+        }
+        barrier();
+
+        if (validFroxel) {
+            for (uint k = 0u; k < batchCount && localCount < MAX_LIGHTS_PER_CLUSTER; ++k) {
+                vec4 p = sharedLightPositions[k];
+                float range = p.w;
+                if (range <= 0.0) {
+                    continue;
+                }
+                vec4 center = ubo.view * vec4(p.xyz, 1.0);
+                bool inside = true;
+                for (int j = 0; j < 6; ++j) {
+                    if (dot(planes[j].xyz, center.xyz) + planes[j].w < -range) {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (inside) {
+                    localIndices[localCount] = batchStart + k;
+                    ++localCount;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (validFroxel) {
+        uint froxelIdx = (tileZ * grid.y + tileY) * grid.x + tileX;
+        if (froxelIdx < uint(clusterGrid.cells.length())) {
+            if (localCount == 0u) {
+                clusterGrid.cells[froxelIdx] = uvec2(0u, 0u);
+            } else {
+                uint maxIdx = (clusterIndices.data.length() > 1) ? (uint(clusterIndices.data.length()) - 1u) : 0u;
+                uint baseOffset = atomicAdd(clusterIndices.data[0], localCount);
+                if (baseOffset >= maxIdx) {
+                    clusterGrid.cells[froxelIdx] = uvec2(0u, 0u);
+                } else {
+                    uint writeCount = min(localCount, maxIdx - baseOffset);
+                    for (uint i = 0u; i < writeCount; ++i) {
+                        clusterIndices.data[1u + baseOffset + i] = localIndices[i];
+                    }
+                    clusterGrid.cells[froxelIdx] = uvec2(baseOffset, writeCount);
+                }
+            }
+        }
+    }
+
+    // Clustered decal culling (B-156) sharing the same froxel planes.
+    uint decalCount = min(uint(clamp(ubo.decalParams.x, 0.0, float(MAX_DECALS))), uint(decalBuffer.decals.length()));
+    uint localDecalCount = 0u;
+    uint localDecalIndices[MAX_DECALS_PER_CLUSTER];
+    for (uint batchStart = 0u; batchStart < decalCount; batchStart += BATCH_SIZE) {
+        uint batchCount = min(BATCH_SIZE, decalCount - batchStart);
+        for (uint di = gl_LocalInvocationIndex; di < batchCount; di += 64u) {
+            sharedDecalBounds[di] = decalBuffer.decals[batchStart + di].bounds;
+        }
+        barrier();
+        if (validFroxel) {
+            for (uint k = 0u; k < batchCount && localDecalCount < MAX_DECALS_PER_CLUSTER; ++k) {
+                vec4 b = sharedDecalBounds[k];
+                float radius = b.w;
+                if (radius <= 0.0) {
+                    continue;
+                }
+                vec4 center = ubo.view * vec4(b.xyz, 1.0);
+                bool inside = true;
+                for (int j = 0; j < 6; ++j) {
+                    if (dot(planes[j].xyz, center.xyz) + planes[j].w < -radius) {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (inside) {
+                    localDecalIndices[localDecalCount] = batchStart + k;
+                    ++localDecalCount;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (validFroxel) {
+        uint froxelIdx = (tileZ * grid.y + tileY) * grid.x + tileX;
+        if (froxelIdx < uint(decalClusterGrid.cells.length())) {
+            if (localDecalCount == 0u) {
+                decalClusterGrid.cells[froxelIdx] = uvec2(0u, 0u);
+            } else {
+                uint maxIdx = (decalClusterIndices.data.length() > 1) ? (uint(decalClusterIndices.data.length()) - 1u) : 0u;
+                uint baseOffset = atomicAdd(decalClusterIndices.data[0], localDecalCount);
+                if (baseOffset >= maxIdx) {
+                    decalClusterGrid.cells[froxelIdx] = uvec2(0u, 0u);
+                } else {
+                    uint writeCount = min(localDecalCount, maxIdx - baseOffset);
+                    for (uint i = 0u; i < writeCount; ++i) {
+                        decalClusterIndices.data[1u + baseOffset + i] = localDecalIndices[i];
+                    }
+                    decalClusterGrid.cells[froxelIdx] = uvec2(baseOffset, writeCount);
+                }
+            }
+        }
+    }
+}

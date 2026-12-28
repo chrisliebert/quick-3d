@@ -4,44 +4,63 @@
 #![crate_name = "quick3d"]
 #![allow(dead_code)]
 
+pub mod assets;
 pub(crate) mod backend;
+pub mod ffi;
+pub mod platform;
+pub mod scene;
 
+// Re-export legacy top-level module paths so external callers, examples, tests,
+// and genbind continue working without breaking changes.
+pub use backend::BackendCapabilities;
+#[cfg(feature = "webgpu")]
+pub mod webgpu {
+    //! Opt-in WebGPU rendering backend (`feature = "webgpu"`).
+    pub use crate::backend::webgpu::*;
+}
 #[cfg(target_os = "macos")]
 pub use backend::metal::{MetalCanvasHandle, MetalSurface};
-pub mod camera;
-pub mod common;
-pub mod dbloader;
+pub use assets::{dbloader, export, formats, objloader};
 #[cfg(not(target_arch = "wasm32"))]
-pub mod display;
-pub mod export;
+pub(crate) use ffi::handles as ffi_handles;
+pub use platform::camera;
 #[cfg(not(target_arch = "wasm32"))]
-mod ffi_handles;
-pub mod formats;
+pub use platform::{display, input};
 #[cfg(feature = "gamepad")]
-pub mod gamepad;
-pub mod heightfield;
+pub use platform::gamepad;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod input;
-pub mod objloader;
+#[path = "renderer/forward_plus.rs"]
+pub mod forward_plus;
+#[path = "renderer/culling.rs"]
+pub mod culling;
+#[path = "renderer/gi.rs"]
+pub mod gi;
+#[path = "renderer/particles.rs"]
+pub mod particles;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "renderer/raytracing.rs"]
 mod raytracing;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "renderer/mod.rs"]
 pub mod renderer;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+#[path = "renderer/ibl.rs"]
+pub(crate) mod ibl;
 #[cfg(target_arch = "wasm32")]
+#[path = "renderer/wasm.rs"]
 pub mod renderer_wasm;
-pub mod scene;
-pub mod scenegraph;
+pub use scene::{common, graph as scenegraph, heightfield, lod};
+#[path = "renderer/shader.rs"]
 pub mod shader;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::CStr;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use display::Display;
-#[cfg(not(target_arch = "wasm32"))]
-use scene::{Scene, SceneError};
+pub use ffi::platform::{
+    create_display, create_hidden_display, free_display, obj2bin, obj2compressed, obj2sqlite,
+    thread_sleep, thread_yield, window_hide, window_show,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) unsafe fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> String {
@@ -53,194 +72,6 @@ pub(crate) unsafe fn cstr_to_string(ptr: *const libc::c_char, label: &str) -> St
 pub(crate) unsafe fn cstr_to_string(_ptr: *const std::os::raw::c_char, label: &str) -> String {
     let _ = label;
     panic!("quick-3d C-string FFI is unavailable on wasm32 targets")
-}
-
-#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
-#[no_mangle]
-/// # Safety
-/// Both arguments must point to valid NUL-terminated C strings.
-pub unsafe extern "C" fn obj2sqlite(
-    wavefront_file: *const libc::c_char,
-    database_file: *const libc::c_char,
-) {
-    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
-    dbloader::obj_to_sqlite(&filename1, &filename2)
-        .unwrap_or_else(|e| panic!("Unable to convert {} to {}: {:?}", filename1, filename2, e));
-}
-
-#[cfg(not(any(feature = "sqlite", target_arch = "wasm32")))]
-#[no_mangle]
-/// # Safety
-/// Both arguments must point to valid NUL-terminated C strings.
-pub unsafe extern "C" fn obj2sqlite(
-    wavefront_file: *const libc::c_char,
-    database_file: *const libc::c_char,
-) {
-    let filename1 = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let filename2 = unsafe { cstr_to_string(database_file, "database_file") };
-    panic!(
-        "Unable to convert {} to {}, the SQLite feature is not enabled.",
-        filename1, filename2
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn scene_with_unindexed_triangles(scene: Scene) -> Scene {
-    // Legacy .bin/.bin.gz streams only encode vertex arrays without index buffers,
-    // so expand indexed OBJ meshes into triangle lists before saving.
-    let meshes = scene
-        .meshes
-        .into_iter()
-        .map(|mut mesh| {
-            if !mesh.indices.is_empty() {
-                let mut expanded = Vec::with_capacity(mesh.indices.len());
-                for &idx in &mesh.indices {
-                    if let Some(&v) = mesh.vertices.get(idx as usize) {
-                        expanded.push(v);
-                    }
-                }
-                mesh.vertices = expanded;
-                mesh.indices.clear();
-            }
-            mesh
-        })
-        .collect();
-    Scene {
-        materials: scene.materials,
-        meshes,
-        images: scene.images,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn convert_obj_file<F>(
-    wavefront_file: *const libc::c_char,
-    out_file: *const libc::c_char,
-    kind: &str,
-    save: F,
-) where
-    F: FnOnce(&Scene, String) -> Result<(), SceneError>,
-{
-    let filename = unsafe { cstr_to_string(wavefront_file, "wavefront_file") };
-    let out_str = unsafe { cstr_to_string(out_file, "filename") };
-    let scene = Scene::from_obj_file(&filename)
-        .unwrap_or_else(|e| panic!("Unable to load OBJ file {}: {:?}", filename, e));
-    let legacy_scene = scene_with_unindexed_triangles(scene);
-    save(&legacy_scene, out_str.clone())
-        .unwrap_or_else(|e| panic!("Unable to save {} {}: {:?}", kind, out_str, e));
-    println!("Saved {}", out_str);
-}
-
-/// `extern void obj2bin(const char* wavefront, const char* filename);`
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-/// # Safety
-/// Both arguments must point to valid NUL-terminated C strings.
-pub unsafe extern "C" fn obj2bin(
-    wavefront_file: *const libc::c_char,
-    binfile: *const libc::c_char,
-) {
-    unsafe {
-        convert_obj_file(wavefront_file, binfile, "binary file", |scene, path| {
-            scene.to_binary_file(path)
-        });
-    }
-}
-
-/// `extern void obj2compressed(const char* wavefront, const char* filename);`
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-/// # Safety
-/// Both arguments must point to valid NUL-terminated C strings.
-pub unsafe extern "C" fn obj2compressed(
-    wavefront_file: *const libc::c_char,
-    binfile: *const libc::c_char,
-) {
-    unsafe {
-        convert_obj_file(
-            wavefront_file,
-            binfile,
-            "compressed binary file",
-            |scene, path| scene.to_compressed_binary_file(path),
-        );
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-/// # Safety
-/// `title` must point to a valid NUL-terminated C string.
-pub unsafe extern "C" fn create_display(
-    screen_width: i32,
-    screen_height: i32,
-    title: *const libc::c_char,
-) -> u64 {
-    let window_title = unsafe { cstr_to_string(title, "title") };
-    let display = Display::new(
-        screen_width.max(1) as u32,
-        screen_height.max(1) as u32,
-        &window_title,
-        true,
-    )
-    .expect("Unable to create display");
-    ffi_handles::insert(ffi_handles::DISPLAY, display)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-/// # Safety
-/// `title` must point to a valid NUL-terminated C string.
-pub unsafe extern "C" fn create_hidden_display(
-    screen_width: i32,
-    screen_height: i32,
-    title: *const libc::c_char,
-) -> u64 {
-    let window_title = unsafe { cstr_to_string(title, "title") };
-    let display = Display::new(
-        screen_width.max(1) as u32,
-        screen_height.max(1) as u32,
-        &window_title,
-        false,
-    )
-    .expect("Unable to create display");
-    ffi_handles::insert(ffi_handles::DISPLAY, display)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-pub extern "C" fn free_display(handle: u64) {
-    ffi_handles::remove::<Display>(handle, ffi_handles::DISPLAY);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-pub extern "C" fn thread_sleep(ms: i32) {
-    if ms > 0 {
-        std::thread::sleep(Duration::from_millis(ms as u64));
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-pub extern "C" fn thread_yield() {
-    std::thread::yield_now();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-pub extern "C" fn window_hide(handle: u64) {
-    ffi_handles::with::<Display, _>(handle, ffi_handles::DISPLAY, |d| {
-        d.hide();
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[no_mangle]
-pub extern "C" fn window_show(handle: u64) {
-    ffi_handles::with::<Display, _>(handle, ffi_handles::DISPLAY, |d| {
-        d.show();
-    });
 }
 
 #[cfg(test)]

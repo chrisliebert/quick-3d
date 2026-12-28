@@ -1,0 +1,146 @@
+#version 450
+
+// FXAA 3.11-style luma-based edge smoothing compute pass (B-136).
+// Runs after post_composite.comp to smooth MSAA 1x silhouettes and alpha-cutout edges.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dstTex;
+
+layout(push_constant) uniform FxaaParams {
+    // x = edgeThreshold, y = edgeThresholdMin, z = subpixQuality, w = maxSearchSteps
+    vec4 params;
+} pc;
+
+float fxaaLuma(vec3 rgb) {
+    return dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 dstSize = imageSize(dstTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec2 invSize = 1.0 / max(vec2(dstSize), vec2(1.0));
+    vec2 uv = (vec2(gid) + 0.5) * invSize;
+
+    float edgeThreshold = max(pc.params.x, 0.01);
+    float edgeThresholdMin = max(pc.params.y, 0.0);
+    float subpixQuality = clamp(pc.params.z, 0.0, 1.0);
+    int maxSteps = clamp(int(pc.params.w + 0.5), 1, 16);
+
+    vec4 center = texelFetch(srcTex, gid, 0);
+    float lumaM  = fxaaLuma(center.rgb);
+    float lumaN  = fxaaLuma(texture(srcTex, uv + vec2(0.0, -invSize.y)).rgb);
+    float lumaS  = fxaaLuma(texture(srcTex, uv + vec2(0.0,  invSize.y)).rgb);
+    float lumaW  = fxaaLuma(texture(srcTex, uv + vec2(-invSize.x, 0.0)).rgb);
+    float lumaE  = fxaaLuma(texture(srcTex, uv + vec2( invSize.x, 0.0)).rgb);
+
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float lumaRange = lumaMax - lumaMin;
+
+    if (lumaRange < max(edgeThresholdMin, lumaMax * edgeThreshold)) {
+        imageStore(dstTex, gid, center);
+        return;
+    }
+
+    float lumaNW = fxaaLuma(texture(srcTex, uv + vec2(-invSize.x, -invSize.y)).rgb);
+    float lumaNE = fxaaLuma(texture(srcTex, uv + vec2( invSize.x, -invSize.y)).rgb);
+    float lumaSW = fxaaLuma(texture(srcTex, uv + vec2(-invSize.x,  invSize.y)).rgb);
+    float lumaSE = fxaaLuma(texture(srcTex, uv + vec2( invSize.x,  invSize.y)).rgb);
+
+    float lumaNS = lumaN + lumaS;
+    float lumaWE = lumaW + lumaE;
+    float lumaNWSW = lumaNW + lumaSW;
+    float lumaNENE = lumaNE + lumaSE;
+    float lumaNWNE = lumaNW + lumaNE;
+    float lumaSWSE = lumaSW + lumaSE;
+
+    float edgeHorz = abs(-2.0 * lumaW + lumaNWSW)
+                   + abs(-2.0 * lumaM + lumaNS) * 2.0
+                   + abs(-2.0 * lumaE + lumaNENE);
+    float edgeVert = abs(-2.0 * lumaN + lumaNWNE)
+                   + abs(-2.0 * lumaM + lumaWE) * 2.0
+                   + abs(-2.0 * lumaS + lumaSWSE);
+    bool isHorizontal = (edgeHorz >= edgeVert);
+
+    float luma1 = isHorizontal ? lumaN : lumaW;
+    float luma2 = isHorizontal ? lumaS : lumaE;
+    float gradient1 = luma1 - lumaM;
+    float gradient2 = luma2 - lumaM;
+    bool is1Steepest = abs(gradient1) >= abs(gradient2);
+    float gradientScaled = 0.25 * max(abs(gradient1), abs(gradient2));
+
+    float stepLength = isHorizontal ? invSize.y : invSize.x;
+    float lumaLocalAvg = 0.0;
+    if (is1Steepest) {
+        stepLength = -stepLength;
+        lumaLocalAvg = 0.5 * (luma1 + lumaM);
+    } else {
+        lumaLocalAvg = 0.5 * (luma2 + lumaM);
+    }
+
+    vec2 currentUv = uv;
+    if (isHorizontal) {
+        currentUv.y += stepLength * 0.5;
+    } else {
+        currentUv.x += stepLength * 0.5;
+    }
+
+    vec2 offset = isHorizontal ? vec2(invSize.x, 0.0) : vec2(0.0, invSize.y);
+    vec2 uv1 = currentUv - offset;
+    vec2 uv2 = currentUv + offset;
+
+    float lumaEnd1 = fxaaLuma(texture(srcTex, uv1).rgb) - lumaLocalAvg;
+    float lumaEnd2 = fxaaLuma(texture(srcTex, uv2).rgb) - lumaLocalAvg;
+    bool reached1 = abs(lumaEnd1) >= gradientScaled;
+    bool reached2 = abs(lumaEnd2) >= gradientScaled;
+
+    for (int i = 0; i < 16; ++i) {
+        if (i >= maxSteps || (reached1 && reached2)) {
+            break;
+        }
+        if (!reached1) {
+            uv1 -= offset;
+            lumaEnd1 = fxaaLuma(texture(srcTex, uv1).rgb) - lumaLocalAvg;
+            reached1 = abs(lumaEnd1) >= gradientScaled;
+        }
+        if (!reached2) {
+            uv2 += offset;
+            lumaEnd2 = fxaaLuma(texture(srcTex, uv2).rgb) - lumaLocalAvg;
+            reached2 = abs(lumaEnd2) >= gradientScaled;
+        }
+    }
+
+    float dist1 = isHorizontal ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    float dist2 = isHorizontal ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    bool isDir1 = dist1 < dist2;
+    float distFinal = min(dist1, dist2);
+    float edgeLength = max(dist1 + dist2, 1e-6);
+    float pixelOffset = -distFinal / edgeLength + 0.5;
+
+    bool isLumaCenterSmaller = lumaM < lumaLocalAvg;
+    bool correctVariation = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+    float finalOffset = correctVariation ? pixelOffset : 0.0;
+
+    // Sub-pixel aliasing blend (low-pass filter contrast ratio).
+    float lumaAvg = (2.0 * (lumaNS + lumaWE) + (lumaNWSW + lumaNENE)) * (1.0 / 12.0);
+    float subpixOffset1 = clamp(abs(lumaAvg - lumaM) / max(lumaRange, 1e-5), 0.0, 1.0);
+    float subpixOffset2 = (-2.0 * subpixOffset1 + 3.0) * subpixOffset1 * subpixOffset1;
+    float subpixOffsetFinal = subpixOffset2 * subpixOffset2 * subpixQuality;
+    finalOffset = max(finalOffset, subpixOffsetFinal);
+
+    vec2 finalUv = uv;
+    if (isHorizontal) {
+        finalUv.y += finalOffset * stepLength;
+    } else {
+        finalUv.x += finalOffset * stepLength;
+    }
+
+    vec3 outRgb = max(texture(srcTex, finalUv).rgb, vec3(0.0));
+    imageStore(dstTex, gid, vec4(outRgb, center.a));
+}

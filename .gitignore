@@ -12,3 +12,4 @@ target-wasm/
 ffi/DotNet/**/bin/
 ffi/DotNet/**/obj/
 .claude/settings.json
+shaders/*.spv

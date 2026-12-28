@@ -6,17 +6,17 @@ means it parses the file and returns summary metadata without producing a
 renderable scene. Export support and the underlying dependency writers are
 listed separately below. Formats that are feature-gated are not compiled
 unless their feature is enabled. The implementation is in
-[formats.rs](../src/formats.rs), [export.rs](../src/export.rs),
-[objloader.rs](../src/objloader.rs), [dbloader.rs](../src/dbloader.rs), and
-[scene.rs](../src/scene.rs); renderer texture conversion is in
-[renderer.rs](../src/renderer.rs).
+[formats.rs](../src/assets/formats.rs), [export.rs](../src/assets/export.rs),
+[objloader.rs](../src/assets/objloader.rs), [dbloader.rs](../src/assets/dbloader.rs), and
+[scene/mod.rs](../src/scene/mod.rs); renderer texture conversion is in
+[renderer/mod.rs](../src/renderer/mod.rs).
 
 ## Model, scene, and texture-container formats
 
 | Format | Extensions | Cargo feature | Public API | Current support |
 | :--- | :--- | :--- | :--- | :--- |
 | Wavefront | `.obj`, `.mtl` | Built in (`tobj`) | `objloader::load_obj_scene`; cached `scene::Scene::from_obj_file` | Scene load: triangulated, single-index geometry; positions, normals, UVs, diffuse values, partial PBR MTL values/maps, and resolved texture blobs. Missing normals are generated. No vertex colors, animation, or object hierarchy. |
-| glTF 2.0 | `.gltf`, `.glb` | `format-gltf` | `formats::inspect_gltf_file`, `inspect_gltf_slice`; `load_gltf_file`, `load_gltf_slice` (return `GltfModel`) | Inspection: reports scene, node, mesh, material, image, and buffer counts. Scene load: default scene's node tree with local transforms, triangle primitives, and PBR factors. Embedded buffer data only; animation clips are imported as keyframes that `GltfAnimationPlayer` can play back; no textures or skins. See [glTF import](#gltf-import). |
+| glTF 2.0 | `.gltf`, `.glb` | `format-gltf` | `formats::inspect_gltf_file`, `inspect_gltf_slice`; `load_gltf_file`, `load_gltf_slice` (return `GltfModel`) | Inspection: reports scene, node, mesh, material, image, and buffer counts. Scene load: default scene's node tree with local transforms, triangle primitives, PBR factors (`emissive`, `unlit`, `clearcoat`, `sheen`, `transmission`, `ior`), animation clips + blending/crossfade (`GltfAnimationPlayer`), skeletal skinning (`skins`), and morph targets / blend shapes (`mesh_morph_targets`). Embedded buffer data only; embedded image blobs are not yet decoded into `scene.images` (`emissive_texname`/`ao_texname` record URIs/names). See [glTF import](#gltf-import). |
 | FBX | Binary `.fbx` | `format-fbx` | `formats::inspect_fbx_file`, `inspect_fbx_slice` | Binary FBX 7.4 event parsing and node/version counts only. Other parser variants, ASCII FBX, scene conversion, animation, and material extraction are unsupported. |
 | COLLADA | `.dae` | `format-dae` | `formats::inspect_dae_file`, `inspect_dae_str` | XML document parsing and geometry/material/visual-scene counts only. No external resource resolution or Quick3D `Scene` conversion. |
 | OpenUSD | `.usda` | `format-usd` | `formats::inspect_usda_file`, `inspect_usda_str` | USDA text parsing and root/default-prim metadata only. USDC/USDZ, layer composition, external references, and scene conversion are unsupported. |

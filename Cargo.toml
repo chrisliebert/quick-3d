@@ -8,25 +8,12 @@ authors = ["chrisliebert <cbert745@gmail.com>"]
 keywords = ["3D", "Vulkan", "ash", "graphics"]
 description = "A 3D rendering framework written in Rust."
 include = [
-	"src/backend/*.rs",
-	"src/camera.rs",
-	"src/common.rs",
-	"src/dbloader.rs",
-	"src/display.rs",
-	"src/formats.rs",
-	"src/gamepad.rs",
-	"src/input.rs",
-	"src/lib.rs",
-	"src/objloader.rs",
-	"src/raytracing.rs",
-	"src/renderer.rs",
-	"src/renderer_wasm.rs",
-	"src/scene.rs",
-	"src/scenegraph.rs",
-	"src/shader.rs",
+	"src/**/*.rs",
 	"shaders/*.vert",
 	"shaders/*.frag",
-	"shaders/*.spv",
+	"shaders/*.comp",
+	"shaders/wgsl/*.wgsl",
+	"build.rs",
 	"CHANGELOG.md",
 	"Cargo.toml",
 ]
@@ -46,7 +33,10 @@ default = ["native-gpu"]
 native-gpu = ["dep:ash", "ash-loaded", "dep:ash-window", "dep:winit", "dep:raw-window-handle"]
 ash-loaded = ["ash?/loaded"]
 # WASM export bindings (B-044): opt-in so native default builds stay unchanged.
-wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook"]
+wasm-export = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:console_error_panic_hook", "dep:wasm-bindgen-futures"]
+# WebGPU rendering backend (B-160): opt-in for both native (wgpu Vulkan/DX12/Metal)
+# and wasm32 browser builds. Default `native-gpu` Vulkan path stays unchanged.
+webgpu = ["dep:wgpu", "dep:naga", "dep:raw-window-handle", "dep:pollster", "dep:web-sys"]
 
 # SQLite scene/shader loader and pure-Rust obj2sqlite export
 sqlite = ["rusqlite"]
@@ -135,6 +125,13 @@ path = "tests/ray_tracing_toggle.rs"
 harness = false
 required-features = ["native-gpu"]
 
+# Comprehensive live Vulkan GPU E2E sweep across S12-S18 features.
+[[test]]
+name = "vulkan_features_e2e"
+path = "tests/vulkan_features_e2e.rs"
+harness = false
+required-features = ["native-gpu"]
+
 # WASM export example (B-044): builds with `cargo build --lib --target
 # wasm32-unknown-unknown --no-default-features` plus the wasm feature set.
 [[example]]
@@ -143,6 +140,13 @@ path = "examples-wasm/src/lib.rs"
 crate-type = ["cdylib"]
 required-features = ["wasm-export"]
 
+# Interactive WebGPU browser viewer example (B-167).
+[[example]]
+name = "wasm_scene"
+path = "examples-wasm/src/scene.rs"
+crate-type = ["cdylib"]
+required-features = ["webgpu", "wasm-export"]
+
 [[bench]]
 name = "core_bench"
 harness = false
@@ -150,9 +154,16 @@ harness = false
 [dependencies]
 # WASM export bindings (B-044), enabled by the `wasm-export` feature.
 wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["console", "Document", "Element", "HtmlCanvasElement", "Window", "WebGl2RenderingContext", "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation"] }
 console_error_panic_hook = { version = "0.1", optional = true }
+
+# Optional WebGPU backend stack (B-160..B-162): wgpu + naga WGSL validator.
+# `webgl` enables wgpu's WebGL2 downlevel backend on wasm32 browsers lacking WebGPU (B-169).
+wgpu = { version = "31", optional = true, features = ["webgl"] }
+naga = { version = "31", optional = true, features = ["wgsl-in"] }
+pollster = { version = "1.0", optional = true }
 
 # Native Vulkan/windowing stack: ash 0.38 + default `loaded` feature pull
 # libloading, which fails to compile for wasm32 (B-043/B-045); gated by
@@ -172,7 +183,7 @@ tobj = "4.0"
 rusqlite = { version = "0.43", optional = true }
 
 # Optional pure-Rust 3D model / scene formats
-gltf = { version = "1.4", optional = true }
+gltf = { version = "1.4", optional = true, features = ["KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "extensions"] }
 fbxcel = { version = "0.9", optional = true }
 dae-parser = { version = "0.11", optional = true }
 openusd = { version = "0.6", optional = true }

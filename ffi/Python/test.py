@@ -47,6 +47,41 @@ EXPECTED_EXPORTS = (
     "renderer_set_ray_tracing_enabled",
     "renderer_is_ray_tracing_enabled",
     "renderer_is_ray_tracing_supported",
+    "renderer_is_webgpu_available",
+    "renderer_set_preferred_backend",
+    "renderer_preferred_backend",
+    "renderer_backend_kind",
+    "renderer_is_downlevel",
+    "renderer_is_device_lost",
+    "renderer_get_capabilities",
+    "renderer_set_local_lights_enabled",
+    "renderer_is_local_lights_enabled",
+    "renderer_add_point_light",
+    "renderer_add_spot_light",
+    "renderer_remove_light",
+    "renderer_set_light_transform",
+    "renderer_light_count",
+    "renderer_set_shadow_cascades",
+    "renderer_shadow_cascade_count",
+    "renderer_set_tonemapping_enabled",
+    "renderer_is_tonemapping_enabled",
+    "renderer_set_post_chain",
+    "renderer_set_post_pass_enabled",
+    "renderer_is_post_pass_enabled",
+    "renderer_post_pass_count",
+    "renderer_add_reflection_probe",
+    "renderer_remove_reflection_probe",
+    "renderer_bake_reflection_probes",
+    "renderer_reflection_probe_count",
+    "renderer_set_auto_instancing_enabled",
+    "renderer_is_auto_instancing_enabled",
+    "renderer_set_forward_plus_enabled",
+    "renderer_is_forward_plus_enabled",
+    "renderer_set_oit_enabled",
+    "renderer_is_oit_enabled",
+    "renderer_set_local_light_shadows_enabled",
+    "renderer_is_local_light_shadows_enabled",
+    "renderer_shader_permutation_cache_stats",
     "renderer_upload_texture",
     "renderer_remove_texture",
     "renderer_add_material",
@@ -60,6 +95,11 @@ EXPECTED_EXPORTS = (
     "renderer_set_mesh_instances",
     "renderer_clear_mesh_instances",
     "renderer_mesh_instance_count",
+    "renderer_set_mesh_skin_influences",
+    "renderer_clear_mesh_skin_influences",
+    "renderer_set_mesh_skin_index",
+    "renderer_set_skin_palette",
+    "renderer_clear_skin_palette",
     "renderer_clear_overlay",
     "renderer_pick_ray",
     "renderer_resize",
@@ -181,6 +221,19 @@ def verify_headless() -> None:
     q3d.free_console_buffer(None)
     q3d.thread_sleep(10)
     q3d.thread_yield()
+
+    # Backend selection & capability queries (B-170)
+    assert isinstance(q3d.renderer_is_webgpu_available(), bool)
+    prev_backend = q3d.renderer_preferred_backend()
+    assert q3d.renderer_set_preferred_backend(q3d.BACKEND_AUTO) is True
+    assert q3d.renderer_preferred_backend() == q3d.BACKEND_AUTO
+    assert q3d.renderer_set_preferred_backend(99) is False
+    assert q3d.renderer_set_preferred_backend(q3d.BACKEND_WEBGPU) == q3d.renderer_is_webgpu_available()
+    assert q3d.renderer_set_preferred_backend(prev_backend) is True
+    assert q3d.renderer_backend_kind(0) == q3d.BACKEND_AUTO
+    assert q3d.renderer_is_downlevel(0) is False
+    assert q3d.renderer_is_device_lost(0) is False
+    assert q3d.renderer_get_capabilities(0) is None
 
 
 def _write_minimal_q3d2_scene(path: Path) -> None:

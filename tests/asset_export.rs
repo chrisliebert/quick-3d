@@ -23,6 +23,7 @@ fn mesh(name: &str, positions: [[f32; 3]; 3], normal: [f32; 3], translation: Vec
         radius: 1.0,
         center: [0.0, 0.0, 0.0],
         matrix: RefCell::new(Mat4::from_translation(translation)),
+        lods: Vec::new(),
     }
 }
 
@@ -244,6 +245,7 @@ fn mesh_with(name: &str, positions: Vec<[f32; 3]>, indices: Vec<u32>, matrix: Ma
         radius: count,
         center: [0.0, 0.0, 0.0],
         matrix: RefCell::new(matrix),
+        lods: Vec::new(),
     }
 }
 
@@ -300,10 +302,7 @@ impl FailingWriter {
 impl std::io::Write for FailingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.written >= self.fail_after {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "simulated writer failure",
-            ));
+            return Err(std::io::Error::other("simulated writer failure"));
         }
         let allowed = (self.fail_after - self.written).min(buf.len());
         self.written += allowed;

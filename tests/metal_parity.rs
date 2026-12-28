@@ -40,6 +40,7 @@ fn quad_mesh(name: &str, transform: Mat4) -> Mesh {
             Vertex8f32::from_f64(-1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0),
         ],
         indices: vec![0, 1, 2, 0, 2, 3],
+        lods: Vec::new(),
         material_index: 0,
         radius: std::f32::consts::SQRT_2,
         center: [0.0, 0.0, 0.0],
@@ -487,6 +488,15 @@ fn render_stats_is_publicly_constructible_and_default() {
         reflections_pass_rendered: true,
         ray_tracing_active: false,
         msaa_samples: 4,
+        active_lights: 0,
+        shadow_cascades: 0,
+        hdr_target: false,
+        reflection_probes: 0,
+        lod_selections: 0,
+        auto_batches: 0,
+        forward_plus: false,
+        local_shadow_lights: 0,
+        post_passes: Vec::new(),
     };
     assert_eq!(
         stats.total_objects - stats.culled_objects,

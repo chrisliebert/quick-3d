@@ -137,9 +137,7 @@ fn encode_bmp(width: u32, height: u32, bpp: u16, rgba_top_down: &[[u8; 4]]) -> V
                 out.push(a);
             }
         }
-        for _ in raw_row..padded_row {
-            out.push(0);
-        }
+        out.resize(out.len() + (padded_row - raw_row), 0);
     }
     out
 }
@@ -183,7 +181,7 @@ fn png_rgb_and_rgba_preserve_channels_and_alpha() {
     ];
     let rgb_png = encode_png(2, 2, 2, &rgb_pixels);
     let rgb_img = decode_image_bytes("albedo_rgb.png", &rgb_png).expect("decode RGB PNG");
-    assert_eq!(rgb_img.color().has_alpha(), false);
+    assert!(!rgb_img.color().has_alpha());
     assert_eq!(
         rgb_img.to_rgba8().as_raw(),
         &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 128, 64, 32, 255,]

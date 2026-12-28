@@ -90,7 +90,7 @@ No runtime shader files are required on Android unless you want to hot-swap or o
 
 In [`app/build.gradle.kts`](examples/android/app/build.gradle.kts):
 
-1. `syncQuick3dAssets` copies `../../../../test.bin.gz` and `../../../../shaders/*.spv` into `build/generated/quick3dAssets/` so binary files are never duplicated in git.
+1. `syncQuick3dAssets` copies `../../../../test.bin.gz` (and optional pre-compiled override `.spv` files from `target/` if desired) into `build/generated/quick3dAssets/` so binary files are never duplicated in git. Note that `build.rs` compiles `shaders/*.{vert,frag,comp}` into `$OUT_DIR/shaders/*.spv` automatically; default shaders are embedded into the binary and do not need to be copied from `shaders/`.
 2. `androidResources { noCompress += listOf("spv", "gz", "bin") }` keeps assets uncompressed in the APK (allowing `AAssetManager` file-descriptor access if desired).
 
 Because Android APK assets live inside the ZIP archive rather than on the POSIX filesystem, [`rust/src/lib.rs`](examples/android/rust/src/lib.rs) provides two options:
@@ -98,13 +98,13 @@ Because Android APK assets live inside the ZIP archive rather than on the POSIX 
 1. **Extract to internal storage (`Scene::from_compressed_binary_file`)**: copy `test.bin.gz` from `app.asset_manager().open(...)` into `app.internal_data_path()` (`filesDir`) on first run and pass that path string to `Scene::from_compressed_binary_file(...)`.
 2. **Stream directly from `AAsset` (`Scene::decode_from_reader`)**: wrap `app.asset_manager().open(...)` in `flate2::read::ZlibDecoder` and pass it straight to `Scene::decode_from_reader(&mut decoder)` without writing to `filesDir`.
 
-> **Wavefront `.obj` cache note:** `Scene::from_obj_file` (`src/scene.rs`) writes `Q3D2` caches to relative `cache/<name>_<hash>.q3d2.bin` under the process working directory. On Android, `/` is read-only — either call `std::env::set_current_dir(&internal_data_path)` before loading `.obj` assets or pre-convert scenes on desktop to `.bin.gz` / `.q3d2.bin`.
+> **Wavefront `.obj` cache note:** `Scene::from_obj_file` (`src/scene/mod.rs`) writes `Q3D2` caches to relative `cache/<name>_<hash>.q3d2.bin` under the process working directory. On Android, `/` is read-only — either call `std::env::set_current_dir(&internal_data_path)` before loading `.obj` assets or pre-convert scenes on desktop to `.bin.gz` / `.q3d2.bin`.
 
 ---
 
 ## 4. Vulkan Validation Layers on Android
 
-`quick3d`'s `VulkanState::new` (`src/renderer.rs`) initializes Vulkan 1.2 (`vk::make_api_version(0, 1, 2, 0)`), queries platform surface extensions with `ash_window::enumerate_required_extensions` (`VK_KHR_surface` + `VK_KHR_android_surface` on Android), and leaves `enabled_layer_names` empty by default.
+`quick3d`'s `VulkanState::new` (`src/backend/vulkan/`) initializes Vulkan 1.2 (`vk::make_api_version(0, 1, 2, 0)`), queries platform surface extensions with `ash_window::enumerate_required_extensions` (`VK_KHR_surface` + `VK_KHR_android_surface` on Android), and leaves `enabled_layer_names` empty by default.
 
 ### Option A — Dynamic Injection via `adb` (Recommended for Debug APKs)
 
@@ -138,7 +138,7 @@ Place `libVkLayer_khronos_validation.so` under `app/src/debug/jniLibs/<abi>/` (k
 
 ### `surface_alpha` / `composite_alpha`
 
-In `src/renderer.rs` (`create_swapchain`), `quick3d` selects the first supported swapchain composite alpha mode in this order:
+In `src/backend/vulkan/` (`create_swapchain`), `quick3d` selects the first supported swapchain composite alpha mode in this order:
 
 ```rust
 [
@@ -164,10 +164,10 @@ Android's `ANativeWindow` (and therefore `RawWindowHandle::AndroidNdk` used by `
 
 1. **`resumed(&mut self, event_loop: &ActiveEventLoop)`**: create the `winit::window::Window` and initialize Vulkan (`VkSurfaceKHR`, `VkSwapchainKHR`, `Renderer::new`).
 2. **`suspended(&mut self, _event_loop: &ActiveEventLoop)`**: drop `Renderer` (destroying the swapchain and surface via `device_wait_idle`) **before** dropping `Window` and returning from `TerminateWindow`, otherwise Vulkan surface destruction races with Android destroying `ANativeWindow`.
-3. **Orientation / `VK_SUBOPTIMAL_KHR` & `pre_transform`**: `src/renderer.rs` sets `pre_transform(caps.current_transform)` during swapchain creation and handles `suboptimal` / `ERROR_OUT_OF_DATE_KHR` in `render_frame` by flagging `swapchain_dirty = true` and recreating the swapchain. Match `WindowEvent::Resized(new_size)` with `camera = camera.set_aspect(new_size.width as f32, new_size.height as f32)`, and note `render_frame` already skips rendering cleanly when `inner_size()` is `(0, 0)` while backgrounded.
+3. **Orientation / `VK_SUBOPTIMAL_KHR` & `pre_transform`**: `src/backend/vulkan/` sets `pre_transform(caps.current_transform)` during swapchain creation and handles `suboptimal` / `ERROR_OUT_OF_DATE_KHR` in `render_frame` by flagging `swapchain_dirty = true` and recreating the swapchain. Match `WindowEvent::Resized(new_size)` with `camera = camera.set_aspect(new_size.width as f32, new_size.height as f32)`, and note `render_frame` already skips rendering cleanly when `inner_size()` is `(0, 0)` while backgrounded.
 
 **Important `quick3d 0.2.0` `Display` note:**
-In `quick3d 0.2.0`, `quick3d::display::Display::new` (`src/display.rs`) calls desktop `EventLoop::new()`, which panics on Android because `winit 0.30` requires `EventLoop::builder().with_android_app(app).build()` inside `android_main(app: AndroidApp)`. To run `Renderer::new(&display, scene)` and `renderer.render(&display, &shader, &camera)` directly inside [`android_main`](examples/android/rust/src/lib.rs), expose an Android-friendly window wrapper on `Display` in `src/display.rs` (for example, storing `event_loop: Option<EventLoop<()>>` and adding `Display::from_window(window: Window) -> Self` alongside `Display::new`). The same requirement applies if invoking the C FFI (`quick3d.h` `create_display` / `create_renderer_from_compressed_binary`) from JNI.
+In `quick3d 0.2.0`, `quick3d::display::Display::new` (`src/platform/display.rs`) calls desktop `EventLoop::new()`, which panics on Android because `winit 0.30` requires `EventLoop::builder().with_android_app(app).build()` inside `android_main(app: AndroidApp)`. To run `Renderer::new(&display, scene)` and `renderer.render(&display, &shader, &camera)` directly inside [`android_main`](examples/android/rust/src/lib.rs), expose an Android-friendly window wrapper on `Display` in `src/platform/display.rs` (for example, storing `event_loop: Option<EventLoop<()>>` and adding `Display::from_window(window: Window) -> Self` alongside `Display::new`). The same requirement applies if invoking the C FFI (`quick3d.h` `create_display` / `create_renderer_from_compressed_binary`) from JNI.
 
 ### Touch Input Mapping
 

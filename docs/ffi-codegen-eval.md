@@ -1,5 +1,7 @@
 # FFI Header Codegen Evaluation (`genbind`) — GH #13
 
+> **Historical evaluation snapshot:** Measurements below (`52/52` exports) were recorded when integrating `genbind` `v0.2.2`. The checked-in [`quick3d.h`](../quick3d.h) now exports **118** `extern` functions (see [`ffi.md`](ffi.md) and [`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md)).
+
 ## Recommendation
 
 **Use [`chrisliebert/rust-genbind`](https://github.com/chrisliebert/rust-genbind) (latest release: [`v0.2.2`](https://github.com/chrisliebert/rust-genbind/releases/tag/v0.2.2), commit `f4a8e9b`) — do *not* adopt `cbindgen`.**
@@ -27,7 +29,7 @@ Output summary compared against hand-maintained [`quick3d.h`](../quick3d.h):
 - **Default vs `--features sqlite` diff (`#12` resolved):** Only `typedef struct DBLoader DBLoader;` and 4 signatures (`free_db_loader`, `create_db_loader`, `create_renderer_from_db_loader`, `get_shader_from_dbloader`) differed (`void*` vs `DBLoader*`).
 - **Remaining differences vs hand-written `quick3d.h`:**
   - `genbind` emits typed opaque pointers (`const Display*`, `Renderer*`, `Camera*`, etc.) rather than `typedef void* T;`.
-  - `key_pressed` / `key_released` in `src/input.rs` take `libc::c_int` instead of `KeyCode`, so `--exported-only` treats `KeyCode` as unreachable and omits the `149`-variant enum (changing those two parameter types to `KeyCode` causes `--exported-only` to emit it).
+  - `key_pressed` / `key_released` in `src/platform/input.rs` take `libc::c_int` instead of `KeyCode`, so `--exported-only` treats `KeyCode` as unreachable and omits the `149`-variant enum (changing those two parameter types to `KeyCode` causes `--exported-only` to emit it).
   - `shader_default` / `get_shader_*` emit `const void* _display` (matching the unused `_display` parameter type).
 
 ## Upstream Issues on `chrisliebert/rust-genbind`

@@ -1,0 +1,224 @@
+#version 450
+
+// Relaxed precision guard (B-138): depth/fog ray reconstruction stays highp (fp32);
+// bloom/AO/color blend intermediates use Q3D_MP when enabled.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
+// Post-processing composite pass (B-092): combines HDR lit color with the
+// multi-mip blurred bloom chain and half-resolution SSAO buffer.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const int BLOOM_MIP_COUNT = 5;
+
+layout(set = 0, binding = 0) uniform sampler2D hdrTex;
+layout(set = 0, binding = 1) uniform sampler2D bloomMips[BLOOM_MIP_COUNT];
+layout(set = 0, binding = 2) uniform sampler2D ssaoTex;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D outTex;
+layout(set = 0, binding = 4) uniform sampler2D oitAccumTex;
+layout(set = 0, binding = 5) uniform sampler2D oitRevealTex;
+layout(set = 0, binding = 6) uniform sampler2D depthTex;
+layout(set = 0, binding = 7) uniform FogUniforms {
+    mat4 invViewProj;
+    // xyz = world-space camera position, w = unused
+    vec4 cameraPos;
+    // xyz = normalized direction toward sun, w = fogActive (0.0 or 1.0)
+    vec4 sunDirAndActive;
+    // rgb = linear base fog color, w = exponential distance density
+    vec4 colorAndDensity;
+    // x = startDistance, y = maxOpacity, z = heightDensity, w = heightFalloff
+    vec4 heightAndStart;
+    // x = heightBase, y = aerialPerspective, z = sunIntensity, w = sunExponent
+    vec4 heightBaseAndAerial;
+    // rgb = linear horizon tint color, w = unused
+    vec4 horizonColor;
+    // rgb = linear sun scattering tint color, w = unused
+    vec4 sunColor;
+} fogUbo;
+
+layout(push_constant) uniform PostCompositeParams {
+    // x = bloomIntensity, y = activeBloomMips, z = bloomActive, w = ssaoActive
+    vec4 params;
+    // x = oitActive, y = tonemapActive, z = exposure (linear multiplier), w = tonemapMode (0=None, 1=Aces, 2=Agx, 3=Reinhard)
+    vec4 oitParams;
+} pc;
+
+// Distance + height exponential fog with aerial perspective and horizon/sun tinting (B-134).
+vec3 applyExponentialFog(vec3 sceneColor, vec2 uv, float depth) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = fogUbo.invViewProj * ndc;
+    float invW = 1.0 / max(abs(worldH.w), 1e-6);
+    vec3 worldPos = worldH.xyz * invW;
+    vec3 toPixel = worldPos - fogUbo.cameraPos.xyz;
+    float dist = length(toPixel);
+    vec3 viewDir = toPixel / max(dist, 1e-6);
+
+    float density = max(fogUbo.colorAndDensity.w, 0.0);
+    float startDistance = max(fogUbo.heightAndStart.x, 0.0);
+    float maxOpacity = clamp(fogUbo.heightAndStart.y, 0.0, 1.0);
+    float heightDensity = max(fogUbo.heightAndStart.z, 0.0);
+    float heightFalloff = max(fogUbo.heightAndStart.w, 0.0);
+    float heightBase = fogUbo.heightBaseAndAerial.x;
+    float aerial = clamp(fogUbo.heightBaseAndAerial.y, 0.0, 1.0);
+    float sunIntensity = max(fogUbo.heightBaseAndAerial.z, 0.0);
+    float sunExponent = max(fogUbo.heightBaseAndAerial.w, 1.0);
+
+    bool isSky = depth >= 0.99999;
+    float fogAmount = 0.0;
+    float horizonMix = pow(clamp(1.0 - abs(viewDir.y), 0.0, 1.0), 4.0) * aerial;
+    if (isSky) {
+        fogAmount = clamp(horizonMix * (1.0 - clamp(viewDir.y, 0.0, 1.0)), 0.0, maxOpacity * aerial);
+    } else {
+        float effectiveDist = max(dist - startDistance, 0.0);
+        float opticalDepth = effectiveDist * density;
+        if (heightDensity > 0.0 && effectiveDist > 0.0) {
+            float y0 = fogUbo.cameraPos.y - heightBase;
+            float y1 = worldPos.y - heightBase;
+            float dy = y1 - y0;
+            float avgHeightDensity;
+            if (heightFalloff > 1e-5 && abs(heightFalloff * dy) > 1e-4) {
+                float e0 = exp(-clamp(heightFalloff * y0, -20.0, 20.0));
+                float e1 = exp(-clamp(heightFalloff * y1, -20.0, 20.0));
+                avgHeightDensity = (e0 - e1) / (heightFalloff * dy);
+            } else {
+                avgHeightDensity = exp(-clamp(heightFalloff * 0.5 * (y0 + y1), -20.0, 20.0));
+            }
+            opticalDepth += heightDensity * effectiveDist * max(avgHeightDensity, 0.0);
+        }
+        fogAmount = clamp(1.0 - exp(-max(opticalDepth, 0.0)), 0.0, maxOpacity);
+    }
+
+    vec3 fogColor = mix(
+        max(fogUbo.colorAndDensity.rgb, vec3(0.0)),
+        max(fogUbo.horizonColor.rgb, vec3(0.0)),
+        clamp(horizonMix, 0.0, 1.0)
+    );
+    if (sunIntensity > 0.0) {
+        vec3 sunDir = normalize(fogUbo.sunDirAndActive.xyz);
+        float sunCos = max(dot(viewDir, sunDir), 0.0);
+        fogColor += max(fogUbo.sunColor.rgb, vec3(0.0)) * (pow(sunCos, sunExponent) * sunIntensity);
+    }
+
+    return mix(sceneColor, fogColor, fogAmount);
+}
+
+// Narkowicz ACES filmic approximation (linear input, linear output in [0, 1]).
+vec3 acesTonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// AgX filmic approximation (linear input, linear output in [0, 1]).
+vec3 agxTonemap(vec3 color) {
+    const mat3 agxInset = mat3(
+        0.84247906, 0.04232824, 0.04237565,
+        0.07843360, 0.87846864, 0.07843360,
+        0.07922375, 0.07916613, 0.87914297
+    );
+    const mat3 agxOutset = mat3(
+         1.19687900, -0.05289685, -0.05297163,
+        -0.09802088,  1.15190313, -0.09804345,
+        -0.09902974, -0.09896118,  1.15107368
+    );
+    color = agxInset * max(color, vec3(0.0));
+    color = clamp(color, 1e-10, 1e10);
+    color = clamp((log2(color) - (-12.47393)) / (4.026069 - (-12.47393)), 0.0, 1.0);
+    vec3 x2 = color * color;
+    vec3 x4 = x2 * x2;
+    color =
+         15.5     * x4 * x2
+        - 40.14   * x4 * color
+        + 31.96   * x4
+        -  6.868  * x2 * color
+        +  0.4298 * x2
+        +  0.1191 * color
+        -  0.00232;
+    color = agxOutset * max(color, vec3(0.0));
+    return clamp(pow(max(color, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+}
+
+// Reinhard tonemap operator (linear input, linear output in [0, 1]).
+vec3 reinhardTonemap(vec3 x) {
+    x = max(x, vec3(0.0));
+    return x / (vec3(1.0) + x);
+}
+
+void main() {
+    ivec2 dstSize = imageSize(outTex);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dstSize.x || gid.y >= dstSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(dstSize);
+    vec4 src = texelFetch(hdrTex, gid, 0);
+    Q3D_MP vec3 color = max(src.rgb, vec3(0.0));
+
+    if (pc.params.w > 0.5) {
+        // 3x3 tent filter smooths half-res SSAO interleaved gradient noise so
+        // rotating/moving the camera does not shimmer across flat surfaces.
+        vec2 aoTexel = 1.0 / max(vec2(textureSize(ssaoTex, 0)), vec2(1.0));
+        Q3D_MP float ao =
+            texture(ssaoTex, uv + vec2(-aoTexel.x, -aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(      0.0,  -aoTexel.y)).r * 2.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x, -aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(-aoTexel.x,       0.0)).r * 2.0 +
+            texture(ssaoTex, uv).r                                * 4.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x,       0.0)).r * 2.0 +
+            texture(ssaoTex, uv + vec2(-aoTexel.x,  aoTexel.y)).r * 1.0 +
+            texture(ssaoTex, uv + vec2(      0.0,   aoTexel.y)).r * 2.0 +
+            texture(ssaoTex, uv + vec2( aoTexel.x,  aoTexel.y)).r * 1.0;
+        color *= clamp(ao / 16.0, 0.0, 1.0);
+    }
+
+    if (pc.oitParams.x > 0.5) {
+        float reveal = clamp(texelFetch(oitRevealTex, gid, 0).r, 0.0, 1.0);
+        if (reveal < 0.9999) {
+            vec4 accum = texelFetch(oitAccumTex, gid, 0);
+            vec3 avgColor = max(accum.rgb, vec3(0.0)) / max(accum.a, 1e-5);
+            color = mix(avgColor, color, reveal);
+        }
+    }
+
+    if (pc.params.z > 0.5) {
+        int mipCount = clamp(int(pc.params.y), 1, BLOOM_MIP_COUNT);
+        Q3D_MP vec3 bloom = vec3(0.0);
+        for (int i = 0; i < BLOOM_MIP_COUNT; ++i) {
+            if (i < mipCount) {
+                bloom += max(texture(bloomMips[i], uv).rgb, vec3(0.0));
+            }
+        }
+        color += (bloom / float(mipCount)) * max(pc.params.x, 0.0);
+    }
+
+    // Distance + height exponential fog with aerial perspective in linear HDR (B-134).
+    if (fogUbo.sunDirAndActive.w > 0.5) {
+        float depth = texelFetch(depthTex, gid, 0).r;
+        color = applyExponentialFog(color, uv, depth);
+    }
+
+    // Apply linear exposure multiplier before tonemapping.
+    color *= max(pc.oitParams.z, 0.0);
+
+    // Tonemap strictly last so SSAO, OIT, and bloom all composite in linear HDR space.
+    if (pc.oitParams.y > 0.5) {
+        int mode = int(pc.oitParams.w + 0.5);
+        if (mode == 1) {
+            color = acesTonemap(color);
+        } else if (mode == 2) {
+            color = agxTonemap(color);
+        } else if (mode == 3) {
+            color = reinhardTonemap(color);
+        }
+    }
+
+    imageStore(outTex, gid, vec4(max(color, vec3(0.0)), src.a));
+}

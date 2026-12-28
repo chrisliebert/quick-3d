@@ -42,7 +42,24 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            glslang-tools
+
+      - name: Install Windows shader compiler (glslang)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command glslc -ErrorAction SilentlyContinue) -and -not (Get-Command glslangValidator -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'glslang.zip'
+            $dest = Join-Path $env:RUNNER_TEMP 'glslang'
+            Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $bin = Join-Path $dest 'bin'
+            if ((Test-Path (Join-Path $bin 'glslang.exe')) -and -not (Test-Path (Join-Path $bin 'glslangValidator.exe'))) {
+              Copy-Item (Join-Path $bin 'glslang.exe') (Join-Path $bin 'glslangValidator.exe')
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
+          }
 
       - name: Setup Rust toolchain (stable, Edition 2021)
         uses: dtolnay/rust-toolchain@stable
@@ -63,6 +80,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install macOS shader compiler (shaderc)
+        run: brew install shaderc
 
       - name: Setup Rust toolchain (stable, Edition 2021)
         uses: dtolnay/rust-toolchain@stable
@@ -97,7 +117,8 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            glslang-tools
 
       - name: Setup Rust toolchain (stable, Edition 2021)
         uses: dtolnay/rust-toolchain@stable
@@ -107,6 +128,49 @@ jobs:
 
       - name: Run SQLite feature tests
         run: cargo test --features sqlite
+
+  all-formats-and-checks:
+    name: All formats, benches, clippy & docs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            glslang-tools
+
+      - name: Setup Rust toolchain (stable, Edition 2021, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests with all optional formats
+        run: cargo test --features all-formats
+
+      - name: Check benchmarks
+        run: cargo check --benches
+
+      - name: Run clippy
+        run: cargo clippy --lib --examples --tests --benches
+
+      - name: Build documentation
+        run: cargo doc --no-deps
 
   asset-format-e2e:
     name: Downloaded asset format end-to-end tests
@@ -128,7 +192,8 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            glslang-tools
 
       - name: Setup Rust toolchain (stable, Edition 2021)
         uses: dtolnay/rust-toolchain@stable
@@ -138,3 +203,92 @@ jobs:
 
       - name: Download assets and run end-to-end format tests
         run: python3 scripts/test_format_assets.py
+
+  wgsl-validation:
+    name: WGSL Shader Validation (naga)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            glslang-tools
+
+      - name: Setup Rust toolchain (stable, Edition 2021)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate all non-RT WGSL shaders with naga
+        run: cargo test --lib --features webgpu wgsl
+
+  webgpu-check:
+    name: WebGPU Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            glslang-tools
+
+      - name: Install Windows shader compiler (glslang)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command glslc -ErrorAction SilentlyContinue) -and -not (Get-Command glslangValidator -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'glslang.zip'
+            $dest = Join-Path $env:RUNNER_TEMP 'glslang'
+            Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $bin = Join-Path $dest 'bin'
+            if ((Test-Path (Join-Path $bin 'glslang.exe')) -and -not (Test-Path (Join-Path $bin 'glslangValidator.exe'))) {
+              Copy-Item (Join-Path $bin 'glslang.exe') (Join-Path $bin 'glslangValidator.exe')
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
+          }
+
+      - name: Install macOS shader compiler (shaderc)
+        if: runner.os == 'macOS'
+        run: brew install shaderc
+
+      - name: Setup Rust toolchain (stable, Edition 2021)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check native build with webgpu feature
+        run: cargo check --features webgpu

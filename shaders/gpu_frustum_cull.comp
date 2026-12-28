@@ -1,0 +1,168 @@
+#version 450
+
+// GPU frustum (and optional Hi-Z occlusion) culling compute shader (B-143, B-148).
+// Reads GpuCullObject bounds + draw templates and emits VkDrawIndexedIndirectCommand
+// entries (raw uint[5] stride for guaranteed 20-byte std430 packing across drivers)
+// plus per-batch atomic draw counts for vkCmdDrawIndexedIndirectCount.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct CullObject {
+    vec4 sphereCenterRadius; // offset 0
+    vec4 aabbMin;            // offset 16
+    vec4 aabbMax;            // offset 32
+    uvec4 cmd0;              // offset 48: indexCount, instanceCount, firstIndex, vertexOffset (bits)
+    uvec4 cmd1;              // offset 64: firstInstance, batchId, batchOffset, flags
+}; // 80 bytes
+
+layout(set = 0, binding = 0) uniform CullUniforms {
+    mat4 viewProj;          // Vulkan clip-space VP (previous frame VP when Hi-Z enabled)
+    vec4 frustumPlanes[6];  // Normalized inward-facing planes (nx, ny, nz, d)
+    vec4 hizParams;         // xy = base width/height, z = mip count, w = enabled (0/1)
+    uvec4 objectParams;     // x = objectCount, y = maxDraws, z = compactMode (0/1), w = flags
+} ubo;
+
+layout(set = 0, binding = 1, std430) readonly buffer CullObjects {
+    CullObject objects[];
+};
+
+// Raw 5-uint stride per VkDrawIndexedIndirectCommand (20 bytes exact).
+layout(set = 0, binding = 2, std430) writeonly buffer IndirectCommands {
+    uint commands[];
+};
+
+layout(set = 0, binding = 3, std430) buffer DrawCounts {
+    uint drawCounts[];
+};
+
+layout(set = 0, binding = 4) uniform sampler2D hizPyramid;
+
+bool sphereInFrustum(vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        vec4 p = ubo.frustumPlanes[i];
+        if (dot(p.xyz, center) + p.w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool aabbInFrustum(vec3 aabbMin, vec3 aabbMax) {
+    for (int i = 0; i < 6; ++i) {
+        vec4 p = ubo.frustumPlanes[i];
+        vec3 positive = vec3(
+            p.x >= 0.0 ? aabbMax.x : aabbMin.x,
+            p.y >= 0.0 ? aabbMax.y : aabbMin.y,
+            p.z >= 0.0 ? aabbMax.z : aabbMin.z
+        );
+        if (dot(p.xyz, positive) + p.w < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hizOccluded(vec3 aabbMin, vec3 aabbMax) {
+    vec3 corners[8];
+    corners[0] = vec3(aabbMin.x, aabbMin.y, aabbMin.z);
+    corners[1] = vec3(aabbMax.x, aabbMin.y, aabbMin.z);
+    corners[2] = vec3(aabbMin.x, aabbMax.y, aabbMin.z);
+    corners[3] = vec3(aabbMax.x, aabbMax.y, aabbMin.z);
+    corners[4] = vec3(aabbMin.x, aabbMin.y, aabbMax.z);
+    corners[5] = vec3(aabbMax.x, aabbMin.y, aabbMax.z);
+    corners[6] = vec3(aabbMin.x, aabbMax.y, aabbMax.z);
+    corners[7] = vec3(aabbMax.x, aabbMax.y, aabbMax.z);
+
+    float minU = 1e9;
+    float minV = 1e9;
+    float maxU = -1e9;
+    float maxV = -1e9;
+    float minZ = 1e9;
+
+    for (int i = 0; i < 8; ++i) {
+        vec4 clip = ubo.viewProj * vec4(corners[i], 1.0);
+        if (clip.w <= 1e-5) {
+            // Straddles or lies behind near plane: conservatively keep visible.
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        minU = min(minU, uv.x);
+        minV = min(minV, uv.y);
+        maxU = max(maxU, uv.x);
+        maxV = max(maxV, uv.y);
+        minZ = min(minZ, ndc.z);
+    }
+
+    vec2 uvMin = clamp(vec2(minU, minV), vec2(0.0), vec2(1.0));
+    vec2 uvMax = clamp(vec2(maxU, maxV), vec2(0.0), vec2(1.0));
+    float zMin = clamp(minZ, 0.0, 1.0);
+
+    float spanX = max(uvMax.x - uvMin.x, 0.0) * max(ubo.hizParams.x, 1.0);
+    float spanY = max(uvMax.y - uvMin.y, 0.0) * max(ubo.hizParams.y, 1.0);
+    float span = max(max(spanX, spanY), 1.0);
+    float maxMip = max(ubo.hizParams.z - 1.0, 0.0);
+    float mip = clamp(ceil(log2(span)), 0.0, maxMip);
+
+    float d00 = textureLod(hizPyramid, vec2(uvMin.x, uvMin.y), mip).r;
+    float d10 = textureLod(hizPyramid, vec2(uvMax.x, uvMin.y), mip).r;
+    float d01 = textureLod(hizPyramid, vec2(uvMin.x, uvMax.y), mip).r;
+    float d11 = textureLod(hizPyramid, vec2(uvMax.x, uvMax.y), mip).r;
+    float occDepth = max(max(d00, d10), max(d01, d11));
+
+    // Standard Vulkan [0, 1] depth convention: occluded when closest z > farthest occluder.
+    const float HIZ_BIAS = 1e-4;
+    return zMin > (occDepth + HIZ_BIAS);
+}
+
+void writeCommand(uint slot, uvec4 cmd0, uint firstInstance, uint instanceCount) {
+    uint base = slot * 5u;
+    commands[base + 0u] = cmd0.x;
+    commands[base + 1u] = instanceCount;
+    commands[base + 2u] = cmd0.z;
+    commands[base + 3u] = cmd0.w;
+    commands[base + 4u] = firstInstance;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ubo.objectParams.x) {
+        return;
+    }
+
+    CullObject obj = objects[idx];
+    uint flags = obj.cmd1.w;
+    bool forceVisible = (flags & 1u) != 0u;
+    bool visible = obj.cmd0.x > 0u && obj.cmd0.y > 0u;
+
+    if (visible && !forceVisible) {
+        float radius = obj.sphereCenterRadius.w;
+        if (radius > 0.0) {
+            visible = sphereInFrustum(obj.sphereCenterRadius.xyz, radius);
+        }
+        if (visible) {
+            visible = aabbInFrustum(obj.aabbMin.xyz, obj.aabbMax.xyz);
+        }
+        if (visible && ubo.hizParams.w > 0.5) {
+            visible = !hizOccluded(obj.aabbMin.xyz, obj.aabbMax.xyz);
+        }
+    }
+
+    if (ubo.objectParams.z != 0u) {
+        // Compacted mode for vkCmdDrawIndexedIndirectCount.
+        if (visible) {
+            uint batchId = obj.cmd1.y;
+            uint batchOffset = obj.cmd1.z;
+            uint localSlot = atomicAdd(drawCounts[batchId], 1u);
+            uint outSlot = batchOffset + localSlot;
+            if (outSlot < ubo.objectParams.y) {
+                writeCommand(outSlot, obj.cmd0, obj.cmd1.x, obj.cmd0.y);
+            }
+        }
+    } else {
+        // In-place fallback mode for vkCmdDrawIndexedIndirect.
+        if (idx < ubo.objectParams.y) {
+            writeCommand(idx, obj.cmd0, obj.cmd1.x, visible ? obj.cmd0.y : 0u);
+        }
+    }
+}
