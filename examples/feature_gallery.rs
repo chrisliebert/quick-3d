@@ -53,8 +53,9 @@ fn create_renderer(
     height: u32,
     cfg: HeadlessConfig,
     skip_if_missing: bool,
+    prepare_scene: Option<fn(&mut quick3d::scene::Scene)>,
 ) -> Option<Renderer> {
-    let scene = match gallery::try_load_scene(scene_path) {
+    let mut scene = match gallery::try_load_scene(scene_path) {
         Ok(Some(s)) => s,
         Ok(None) if skip_if_missing => {
             eprintln!("SKIP   profile scene '{scene_path}' not present (see docs/beach-scene.md)");
@@ -63,6 +64,9 @@ fn create_renderer(
         Ok(None) => panic!("required scene '{scene_path}' not found"),
         Err(e) => panic!("failed to load {scene_path}: {e}"),
     };
+    if let Some(prep) = prepare_scene {
+        prep(&mut scene);
+    }
     let r = match backend.to_ascii_lowercase().as_str() {
         "vulkan" | "auto" => Renderer::new_headless_with_config(width, height, scene, cfg)
             .expect("failed to create headless Vulkan renderer"),
@@ -100,6 +104,7 @@ fn render_feature(
         height,
         cfg,
         profile.skip_if_missing,
+        feature.prepare_scene,
     )?;
     if feature.requires_rt && !renderer.is_ray_tracing_supported() {
         eprintln!(

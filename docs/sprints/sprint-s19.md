@@ -6,11 +6,11 @@
 | Dates | unscheduled |
 | Capacity | 2 concurrent lanes |
 | Status | active |
-| Updated | 2026-12-28T21:41Z |
+| Updated | 2026-12-28T21:43Z |
 
 ## Progress
 
-- **Items:** 21 total — 19 done (90%), 1 claimed, 1 open (1 ready, 0 blocked)
+- **Items:** 21 total — 21 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
 
 ## Committed items
 
@@ -35,13 +35,13 @@
 | B-189 | P1 | build | done | antigravity @ 2026-12-28T20:43Z | - | GH #48 Phase 6: Add Linux headless software-rasterizer CI job (Lavapipe + WebGPU) in .github/workflows/ci.yml and update docs/backends.md + SKILL.md |
 | B-191 | P1 | core | done | antigravity @ 2026-12-28T21:41Z | - | Make GPU particle simulation/draw order 100% deterministic (FIFO spawn cursor + direct slot draw, zero atomic races) so gallery_particles passes Q3D_GALLERY_EXACT=1 |
 | B-187 | P2 | core | done | antigravity @ 2026-12-28T19:23Z | - | GH #56: Fix inverted DirectionalLight directions, procedural fog scale, and beach area_lights exposure in feature gallery |
-| B-192 | P2 | core | claimed | antigravity @ 2026-12-28T21:41Z | - | Add overlapping translucent glass panes to gallery OIT preset with real delta guard over baseline |
-| B-193 | P2 | core | open | - | ready | Migrate examples/rtx_compare.rs Shot command off blind 2s wall-clock sleep to readiness-driven deterministic settle frames |
+| B-192 | P2 | core | done | antigravity @ 2026-12-28T21:42Z | - | Add overlapping translucent glass panes to gallery OIT preset with real delta guard over baseline |
+| B-193 | P2 | core | done | antigravity @ 2026-12-28T21:43Z | - | Migrate examples/rtx_compare.rs Shot command off blind 2s wall-clock sleep to readiness-driven deterministic settle frames |
 
 ## Streams
 
 - **build** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `.github/**`, `wercker.yml`
-- **core** (16 items: 14 done, 1 claimed, 1 open / 1 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
+- **core** (16 items: 16 done, 0 claimed, 0 open / 0 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
 - **docs** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
 - **tests** (3 items: 3 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`
 

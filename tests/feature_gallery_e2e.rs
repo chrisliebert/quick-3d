@@ -105,9 +105,12 @@ fn capture_once(
     prev_camera: Option<fn(u32, u32, BoundingSphere, bool) -> Camera>,
 ) -> Option<(CapturedImage, bool)> {
     let profile = &PROCEDURAL_PROFILE;
-    let scene = gallery::try_load_scene(profile.scene_path)
+    let mut scene = gallery::try_load_scene(profile.scene_path)
         .unwrap_or_else(|e| panic!("failed to load '{}': {e}", profile.scene_path))
         .unwrap_or_else(|| panic!("committed procedural scene '{}' missing", profile.scene_path));
+    if let Some(prep) = feature.prepare_scene {
+        prep(&mut scene);
+    }
 
     let cfg = HeadlessConfig {
         adapter: HeadlessAdapter::Auto,

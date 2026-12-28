@@ -7,11 +7,12 @@
 //! lighting, shadows, reflections, hardware ray tracing, GI, decals,
 //! particles, and post-processing effects read clearly at a glance.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use glam::{Mat4, Vec3};
 use quick3d::camera::Camera;
-use quick3d::common::BoundingSphere;
+use quick3d::common::{AlphaMode, BoundingSphere, Material, Mesh, Vertex8f32};
 use quick3d::renderer::{
     BloomConfig, DecalBlendMode, DecalDesc, DepthOfFieldConfig, DirectionalLight, FogConfig,
     FxaaConfig, FxaaQuality, GiProbeGridConfig, LutConfig, MotionBlurConfig, OverlayBatch,
@@ -98,6 +99,9 @@ pub struct GalleryFeature {
     pub min_mean_delta: f64,
     /// Minimum max per-pixel RGB delta required when `apply_contrast` is present.
     pub min_max_delta: u8,
+    /// Optional scene mutation run before creating the headless `Renderer`
+    /// (e.g., adding overlapping translucent panes for the OIT gallery shot).
+    pub prepare_scene: Option<fn(&mut Scene)>,
     /// Configures the feature on a freshly created headless `Renderer`.
     pub apply: fn(&Renderer, &Shader, &Camera),
     /// Optional contrasting configuration used by E2E tests to verify the
@@ -529,6 +533,72 @@ fn apply_reflection_probe_off(renderer: &Renderer, _shader: &Shader, _camera: &C
     renderer.set_reflections_enabled(false);
 }
 
+fn make_glass_pane(name: &str, center: Vec3, half_w: f32, half_h: f32, mat_idx: usize) -> Mesh {
+    let vertices = vec![
+        Vertex8f32 { position: [-half_w, -half_h, 0.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 0.0] },
+        Vertex8f32 { position: [ half_w, -half_h, 0.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 0.0] },
+        Vertex8f32 { position: [ half_w,  half_h, 0.0], normal: [0.0, 0.0, 1.0], texcoord: [1.0, 1.0] },
+        Vertex8f32 { position: [-half_w,  half_h, 0.0], normal: [0.0, 0.0, 1.0], texcoord: [0.0, 1.0] },
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    Mesh {
+        name: name.to_owned(),
+        vertices,
+        indices,
+        lods: Vec::new(),
+        material_index: mat_idx,
+        radius: (half_w * half_w + half_h * half_h).sqrt(),
+        center: [0.0; 3],
+        matrix: RefCell::new(Mat4::from_translation(center)),
+    }
+}
+
+fn prepare_oit_scene(scene: &mut Scene) {
+    let is_proc = scene.meshes.iter().any(|m| m.name == "Torus");
+    let (p_back, p_front, hw, hh) = if is_proc {
+        (Vec3::new(0.2, 1.4, 3.8), Vec3::new(1.1, 1.2, 4.8), 1.45, 1.15)
+    } else {
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        for m in &scene.meshes {
+            let t = m.matrix.borrow().w_axis.truncate() + Vec3::from_array(m.center);
+            min_p = min_p.min(t);
+            max_p = max_p.max(t);
+        }
+        let center = (min_p + max_p) * 0.5;
+        let span = (max_p - min_p).length().max(1.0);
+        (
+            center + Vec3::new(-span * 0.08, span * 0.06, span * 0.14),
+            center + Vec3::new(span * 0.04, span * 0.04, span * 0.22),
+            span * 0.10,
+            span * 0.08,
+        )
+    };
+
+    let mut mat_red = Material::new("GalleryOitRedGlass", [0.95, 0.22, 0.16], "");
+    mat_red.opacity = 0.52;
+    mat_red.alpha_mode = AlphaMode::Blend;
+    mat_red.double_sided = true;
+    mat_red.roughness_factor = 0.12;
+    let red_idx = scene.materials.len();
+    scene.materials.push(mat_red);
+
+    let mut mat_cyan = Material::new("GalleryOitCyanGlass", [0.14, 0.72, 0.98], "");
+    mat_cyan.opacity = 0.52;
+    mat_cyan.alpha_mode = AlphaMode::Blend;
+    mat_cyan.double_sided = true;
+    mat_cyan.roughness_factor = 0.12;
+    let cyan_idx = scene.materials.len();
+    scene.materials.push(mat_cyan);
+
+    scene
+        .meshes
+        .push(make_glass_pane("GalleryOitPaneBack", p_back, hw, hh, red_idx));
+    scene
+        .meshes
+        .push(make_glass_pane("GalleryOitPaneFront", p_front, hw, hh, cyan_idx));
+}
+
 fn apply_oit_on(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
     renderer.set_oit_enabled(true);
     renderer.set_post_pass_enabled(PostPass::Oit, true);
@@ -823,6 +893,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: None,
         min_mean_delta: 0.0,
         min_max_delta: 0,
+        prepare_scene: None,
         apply: apply_baseline,
         apply_contrast: None,
         camera: overview_camera,
@@ -840,6 +911,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: None,
         min_mean_delta: 0.0,
         min_max_delta: 0,
+        prepare_scene: None,
         apply: apply_baseline,
         apply_contrast: None,
         camera: ortho_camera,
@@ -857,6 +929,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("skybox enabled"),
         min_mean_delta: 2.0,
         min_max_delta: 20,
+        prepare_scene: None,
         apply: apply_skybox_off,
         apply_contrast: Some(apply_skybox_on),
         camera: overview_camera,
@@ -875,6 +948,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("shadows off"),
         min_mean_delta: 0.5,
         min_max_delta: 16,
+        prepare_scene: None,
         apply: apply_shadows_on,
         apply_contrast: Some(apply_shadows_off),
         camera: overview_camera,
@@ -892,6 +966,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("default single sun"),
         min_mean_delta: 3.0,
         min_max_delta: 24,
+        prepare_scene: None,
         apply: apply_multi_directional,
         apply_contrast: Some(apply_baseline),
         camera: overview_camera,
@@ -909,6 +984,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("local lights disabled"),
         min_mean_delta: 0.5,
         min_max_delta: 16,
+        prepare_scene: None,
         apply: apply_local_lights_on,
         apply_contrast: Some(apply_local_lights_off),
         camera: overview_camera,
@@ -926,6 +1002,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("area lights disabled"),
         min_mean_delta: 0.4,
         min_max_delta: 8,
+        prepare_scene: None,
         apply: apply_area_lights_on,
         apply_contrast: Some(apply_area_lights_off),
         camera: overview_camera,
@@ -943,6 +1020,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("local shadows off"),
         min_mean_delta: 0.15,
         min_max_delta: 10,
+        prepare_scene: None,
         apply: apply_local_shadows_on,
         apply_contrast: Some(apply_local_shadows_off),
         camera: beach_closeup_camera,
@@ -960,6 +1038,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("GI disabled"),
         min_mean_delta: 0.1,
         min_max_delta: 5,
+        prepare_scene: None,
         apply: apply_gi_probes_on,
         apply_contrast: Some(apply_gi_probes_off),
         camera: beach_closeup_camera,
@@ -978,6 +1057,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("reflections disabled"),
         min_mean_delta: 0.1,
         min_max_delta: 8,
+        prepare_scene: None,
         apply: apply_reflections_ssr_on,
         apply_contrast: Some(apply_reflections_ssr_off),
         camera: reflections_camera,
@@ -995,6 +1075,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("RT off (raster/SSR)"),
         min_mean_delta: 0.01,
         min_max_delta: 2,
+        prepare_scene: None,
         apply: apply_ray_tracing_on,
         apply_contrast: Some(apply_ray_tracing_off),
         camera: reflections_camera,
@@ -1012,6 +1093,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("reflections disabled"),
         min_mean_delta: 0.1,
         min_max_delta: 8,
+        prepare_scene: None,
         apply: apply_reflection_probe_on,
         apply_contrast: Some(apply_reflection_probe_off),
         camera: reflections_camera,
@@ -1027,8 +1109,9 @@ pub const FEATURES: &[GalleryFeature] = &[
         requires_rt: false,
         deterministic: true,
         delta_label: Some("OIT disabled"),
-        min_mean_delta: 0.0,
-        min_max_delta: 0,
+        min_mean_delta: 0.05,
+        min_max_delta: 2,
+        prepare_scene: Some(prepare_oit_scene),
         apply: apply_oit_on,
         apply_contrast: Some(apply_oit_off),
         camera: overview_camera,
@@ -1047,6 +1130,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("exposure 1.0"),
         min_mean_delta: 4.0,
         min_max_delta: 24,
+        prepare_scene: None,
         apply: apply_tonemap_exposure_boost,
         apply_contrast: Some(apply_tonemap_exposure_default),
         camera: overview_camera,
@@ -1064,6 +1148,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("tonemap none"),
         min_mean_delta: 2.0,
         min_max_delta: 20,
+        prepare_scene: None,
         apply: apply_tonemap_agx,
         apply_contrast: Some(apply_tonemap_none),
         camera: overview_camera,
@@ -1081,6 +1166,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("tonemap ACES"),
         min_mean_delta: 1.0,
         min_max_delta: 12,
+        prepare_scene: None,
         apply: apply_tonemap_reinhard,
         apply_contrast: Some(apply_tonemap_exposure_default),
         camera: overview_camera,
@@ -1098,6 +1184,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("fog disabled"),
         min_mean_delta: 2.0,
         min_max_delta: 20,
+        prepare_scene: None,
         apply: apply_fog_on,
         apply_contrast: Some(apply_fog_off),
         camera: overview_camera,
@@ -1115,6 +1202,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("bloom & SSAO zeroed"),
         min_mean_delta: 0.4,
         min_max_delta: 12,
+        prepare_scene: None,
         apply: apply_bloom_ssao_on,
         apply_contrast: Some(apply_bloom_ssao_off),
         camera: overview_camera,
@@ -1132,6 +1220,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("DoF disabled"),
         min_mean_delta: 0.5,
         min_max_delta: 16,
+        prepare_scene: None,
         apply: apply_dof_on,
         apply_contrast: Some(apply_dof_off),
         camera: beach_closeup_camera,
@@ -1149,6 +1238,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("motion blur disabled"),
         min_mean_delta: 0.5,
         min_max_delta: 16,
+        prepare_scene: None,
         apply: apply_motion_blur_on,
         apply_contrast: Some(apply_motion_blur_off),
         camera: overview_camera,
@@ -1166,6 +1256,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("LUT disabled"),
         min_mean_delta: 2.0,
         min_max_delta: 20,
+        prepare_scene: None,
         apply: apply_lut_on,
         apply_contrast: Some(apply_lut_off),
         camera: overview_camera,
@@ -1183,6 +1274,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("FXAA disabled"),
         min_mean_delta: 0.05,
         min_max_delta: 8,
+        prepare_scene: None,
         apply: apply_fxaa_on,
         apply_contrast: Some(apply_fxaa_off),
         camera: overview_camera,
@@ -1201,6 +1293,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("decals disabled"),
         min_mean_delta: 0.1,
         min_max_delta: 10,
+        prepare_scene: None,
         apply: apply_decals_on,
         apply_contrast: Some(apply_decals_off),
         camera: beach_closeup_camera,
@@ -1218,6 +1311,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("particles disabled"),
         min_mean_delta: 0.05,
         min_max_delta: 12,
+        prepare_scene: None,
         apply: apply_particles_on,
         apply_contrast: Some(apply_particles_off),
         camera: beach_closeup_camera,
@@ -1235,6 +1329,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         delta_label: Some("empty overlay"),
         min_mean_delta: 0.2,
         min_max_delta: 20,
+        prepare_scene: None,
         apply: apply_overlay_grid_on,
         apply_contrast: Some(apply_overlay_grid_off),
         camera: overview_camera,

@@ -16,7 +16,7 @@ Every feature pairs those renders with a minimal Rust snippet from
 [`examples/common/gallery.rs`](../examples/common/gallery.rs), a CLI command via
 [`examples/feature_gallery.rs`](../examples/feature_gallery.rs), and a dedicated
 `#[test]` that verifies non-blank output, repeat determinism
-(`pixel_sha256_match`, except GPU-atomic `particles`), behavioral delta against
+(`pixel_sha256_match`), behavioral delta against
 a contrasting toggle state, and golden-image regression comparison (emitting
 `diff_heatmap.png`, `side_by_side.png`, and `compare_report.json` under
 `target/e2e_diffs/gallery/procedural/<id>/` on failure).
@@ -64,7 +64,7 @@ $env:Q3D_GALLERY_EXACT = "1"; cargo test --test feature_gallery_e2e
 | [Screen-Space Reflections](#screen-space-reflections) | Reflections & RT | 1× | - | [`reflections_ssr.png`](screenshots/gallery/procedural/reflections_ssr.png) | [`reflections_ssr.png`](screenshots/gallery/beach/reflections_ssr.png) | `gallery_reflections_ssr` | vs `reflections disabled` |
 | [Hardware Ray Tracing](#hardware-ray-tracing) | Reflections & RT | 1× | yes | [`ray_tracing.png`](screenshots/gallery/procedural/ray_tracing.png) | [`ray_tracing.png`](screenshots/gallery/beach/ray_tracing.png) | `gallery_ray_tracing` | vs `RT off` (`ray_tracing_active`) |
 | [Baked Reflection Probe (PCC)](#baked-reflection-probe-pcc) | Reflections & RT | 1× | - | [`reflection_probe.png`](screenshots/gallery/procedural/reflection_probe.png) | [`reflection_probe.png`](screenshots/gallery/beach/reflection_probe.png) | `gallery_reflection_probe` | vs `reflections disabled` |
-| [Weighted Blended OIT](#weighted-blended-oit) | Reflections & RT | 1× | - | [`oit.png`](screenshots/gallery/procedural/oit.png) | [`oit.png`](screenshots/gallery/beach/oit.png) | `gallery_oit` | non-blank + determinism + golden |
+| [Weighted Blended OIT](#weighted-blended-oit) | Reflections & RT | 1× | - | [`oit.png`](screenshots/gallery/procedural/oit.png) | [`oit.png`](screenshots/gallery/beach/oit.png) | `gallery_oit` | vs `OIT disabled` |
 | [HDR Exposure (ACES)](#hdr-exposure-aces) | Post-Processing | 1× | - | [`tonemap_exposure.png`](screenshots/gallery/procedural/tonemap_exposure.png) | [`tonemap_exposure.png`](screenshots/gallery/beach/tonemap_exposure.png) | `gallery_tonemap_exposure` | vs `exposure 1.0` |
 | [AgX Tonemapper](#agx-tonemapper) | Post-Processing | 1× | - | [`tonemap_agx.png`](screenshots/gallery/procedural/tonemap_agx.png) | [`tonemap_agx.png`](screenshots/gallery/beach/tonemap_agx.png) | `gallery_tonemap_agx` | vs `tonemap none` |
 | [Reinhard Tonemapper](#reinhard-tonemapper) | Post-Processing | 1× | - | [`tonemap_reinhard.png`](screenshots/gallery/procedural/tonemap_reinhard.png) | [`tonemap_reinhard.png`](screenshots/gallery/beach/tonemap_reinhard.png) | `gallery_tonemap_reinhard` | vs `tonemap ACES` |
@@ -75,7 +75,7 @@ $env:Q3D_GALLERY_EXACT = "1"; cargo test --test feature_gallery_e2e
 | [3D LUT Color Grading](#3d-lut-color-grading) | Post-Processing | 1× | - | [`color_grading_lut.png`](screenshots/gallery/procedural/color_grading_lut.png) | [`color_grading_lut.png`](screenshots/gallery/beach/color_grading_lut.png) | `gallery_color_grading_lut` | vs `LUT disabled` |
 | [FXAA Anti-Aliasing](#fxaa-anti-aliasing) | Post-Processing | 1× | - | [`fxaa.png`](screenshots/gallery/procedural/fxaa.png) | [`fxaa.png`](screenshots/gallery/beach/fxaa.png) | `gallery_fxaa` | vs `FXAA disabled` |
 | [Clustered Screen-Space Decals](#clustered-screen-space-decals) | World Effects | 1× | - | [`decals.png`](screenshots/gallery/procedural/decals.png) | [`decals.png`](screenshots/gallery/beach/decals.png) | `gallery_decals` | vs `decals disabled` |
-| [GPU Compute Particles](#gpu-compute-particles) | World Effects | 1× | - | [`particles.png`](screenshots/gallery/procedural/particles.png) | [`particles.png`](screenshots/gallery/beach/particles.png) | `gallery_particles` | vs `particles disabled` (tolerant) |
+| [GPU Compute Particles](#gpu-compute-particles) | World Effects | 1× | - | [`particles.png`](screenshots/gallery/procedural/particles.png) | [`particles.png`](screenshots/gallery/beach/particles.png) | `gallery_particles` | vs `particles disabled` (exact) |
 | [MSAA Overlay Grid & Axes](#msaa-overlay-grid--axes) | Tools & Debug | 4× | - | [`overlay_grid.png`](screenshots/gallery/procedural/overlay_grid.png) | [`overlay_grid.png`](screenshots/gallery/beach/overlay_grid.png) | `gallery_overlay_grid` | vs `empty overlay` (GH #51 guard) |
 
 ---
@@ -504,7 +504,7 @@ renderer.add_decal(desc);
 | :---: | :---: |
 | ![Procedural GPU Compute Particles](screenshots/gallery/procedural/particles.png) | ![Beach GPU Compute Particles](screenshots/gallery/beach/particles.png) |
 
-Additive sparks and alpha-blended mist simulated on the GPU (`fixed_dt = 1/60`). Validated with tolerant similarity (`ssim >= 0.90`, `rmse <= 15.0`) because `shaders/particle_update.comp` uses `atomicAdd` spawn ordering.
+Additive sparks and alpha-blended mist simulated on the GPU (`fixed_dt = 1/60`) with a deterministic FIFO ring spawn cursor and direct slot-order rendering — verified bit-exact under `Q3D_GALLERY_EXACT=1`.
 
 ```rust
 renderer.set_particles_enabled(true);

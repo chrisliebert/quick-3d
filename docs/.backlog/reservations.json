@@ -1,8 +1,1 @@
-{
-  "core": {
-    "lane": "L-polish",
-    "agent": "antigravity",
-    "scope": "src/**,shaders/**,examples/**,tests/**,docs/**",
-    "since": "2026-12-28T21:40Z"
-  }
-}
+{}
