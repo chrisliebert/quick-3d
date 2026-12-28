@@ -488,6 +488,15 @@ fn render_stats_is_publicly_constructible_and_default() {
         reflections_pass_rendered: true,
         ray_tracing_active: false,
         msaa_samples: 4,
+        active_lights: 0,
+        shadow_cascades: 0,
+        hdr_target: false,
+        reflection_probes: 0,
+        lod_selections: 0,
+        auto_batches: 0,
+        forward_plus: false,
+        local_shadow_lights: 0,
+        post_passes: Vec::new(),
     };
     assert_eq!(
         stats.total_objects - stats.culled_objects,
