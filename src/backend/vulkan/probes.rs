@@ -315,8 +315,9 @@ impl VulkanState {
                 self.probe_pipeline_layout,
                 3,
                 &[self.skin_descriptor_sets[frame]],
-                &[],
+                &[0],
             );
+            let mut last_probe_morph_offset = 0u32;
             for (idx, info) in mesh_infos.iter().enumerate() {
                 if !info.alive || info.index_count == 0 {
                     continue;
@@ -384,6 +385,14 @@ impl VulkanState {
                     self.last_mesh_matrices[idx],
                     self.last_mesh_normal_cols[idx],
                     info.material_diffuse,
+                );
+                self.bind_morph_offset_if_changed(
+                    cmd,
+                    self.probe_pipeline_layout,
+                    3,
+                    frame,
+                    idx,
+                    &mut last_probe_morph_offset,
                 );
                 self.device.cmd_push_constants(
                     cmd,

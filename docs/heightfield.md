@@ -209,15 +209,42 @@ changes as heights change.
 - Each brush stroke followed by a renderer update therefore rebuilds and
   re-uploads the whole mesh.
 
+### Sprint S17: Chunked Quadtree / Geomipmap LOD (`B-151`)
+
+[`src/scene/heightfield.rs`](../src/scene/heightfield.rs) adds a chunked
+quadtree terrain LOD system integrated with `CullBvh` and dirty-chunk tracking
+for incremental brush deformation:
+
+| Type / Method | Purpose |
+| :--- | :--- |
+| `TerrainLodConfig` | Configures `chunk_size` (default `16`), `max_lod` (default `3`, step `1 << k`), `distance_thresholds` (`[64.0, 128.0, 256.0]`), and `skirt_depth` (default `2.0`, `0.0` disables skirts). |
+| `TerrainChunkKey`, `TerrainChunk` | Identifies each chunk in the grid and stores its mesh bounds, active LOD, and dirty flag. |
+| `TerrainQuadtree`, `TerrainQuadtreeNode` | Spatial quadtree constructed with `TerrainQuadtree::build(&heightfield, config)`. |
+| `TerrainQuadtree::select_chunk_lods(camera_pos)` | Selects per-chunk LOD indices by distance threshold and returns `(TerrainChunkKey, usize)` pairs. |
+| `TerrainQuadtree::build_chunk_mesh(...)` | Builds a chunk `Mesh` at the selected LOD with vertical **crack-preventing edge skirts** around chunk perimeters to eliminate T-junction gaps between neighboring LOD levels. |
+| `TerrainQuadtree::build_cull_bvh()` | Produces a `(SceneGraph, Vec<usize>, CullBvh)` for SIMD frustum culling over terrain chunks. |
+| `Heightfield::deform_brush_tracking(...)` / `Heightfield::set_sample_tracking(...)` | Deforms samples while reporting the modified grid rect so `mark_dirty_rect` / `mark_dirty_world_circle` and `refresh_dirty_chunks(&heightfield)` rebuild only affected chunks instead of the full heightfield. |
+
+### Sprint S17: Multi-Layer Texture Splatting (`B-151`)
+
+Multi-layer terrain blending is supported directly on CPU with normalized layer weights:
+
+| Type / Method | Purpose |
+| :--- | :--- |
+| `TerrainSplatLayer` | Describes one layer (`name`, `albedo_texname`, `normal_texname`, `roughness_texname`, fallback linear `albedo`, `roughness`, `uv_scale`). |
+| `TerrainSplatMap` | Row-major per-sample layer weight map matching heightfield dimensions (`TerrainSplatMap::new(...)`, `set_weights(row, col, layer_weights)`). |
+| `TerrainSplatSample` | Blended output (albedo, normal/roughness weighting) evaluated at a surface point. |
+| `sample_splat_blend` / `blend_splat_at` | Samples and blends active splat layers cleanly across normalized weights for CPU evaluation or GPU material upload. |
+
 ### Deferred / out of scope
 
 - **Physics and collision:** no rigid-body, character-controller, or physics
   engine integration; queries are geometric only.
 - **Image-file heightmap decoding:** no loader converts PNG/JPEG/etc. images
   into height samples; callers supply `Vec<f32>` samples directly.
-- **Partial GPU uploads:** deformation does not stream dirty regions or partial
-  buffer sub-uploads; changes reach the GPU only through the full-mesh
-  `Renderer::update_mesh` path.
+- **GPU sub-buffer streaming:** `TerrainQuadtree` tracks dirty chunks on the
+  CPU, while renderer uploads currently use the full-mesh `Renderer::update_mesh`
+  API per chunk mesh.
 
 ## Usage example
 

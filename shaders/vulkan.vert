@@ -54,6 +54,85 @@ layout(set = 3, binding = 1, std430) readonly buffer SkinInfluences {
     SkinInfluence skinInfluences[];
 };
 
+// Morph target / blend shape buffers (B-158), bound alongside skinning at set 3.
+// Binding 2 is a dynamic UBO whose offset selects the active mesh's morph parameters;
+// offset 0 holds targetCount == 0 (fast-path no-op for non-morphed meshes).
+struct MorphDelta {
+    vec4 posDelta;
+    vec4 normDelta;
+    vec4 tanDelta;
+};
+
+layout(set = 3, binding = 2, std140) uniform MorphParams {
+    uvec4 params; // x = targetCount, y = vertexCount, z = baseVertex, w = deltaBase
+    uvec4 extra;  // x = weightBase
+} morphParams;
+
+layout(set = 3, binding = 3, std430) readonly buffer MorphDeltas {
+    MorphDelta morphDeltas[];
+};
+
+layout(set = 3, binding = 4, std430) readonly buffer MorphWeights {
+    float morphWeights[];
+};
+
+void applyMorphTargets(
+    vec3 inPos,
+    vec3 inNorm,
+    vec3 inTan,
+    out vec3 outPos,
+    out vec3 outNorm,
+    out vec3 outTan
+) {
+    outPos = inPos;
+    outNorm = inNorm;
+    outTan = inTan;
+    uint targetCount = morphParams.params.x;
+    if (targetCount == 0u) {
+        return;
+    }
+    uint vertexCount = morphParams.params.y;
+    int localVertSigned = int(gl_VertexIndex) - int(morphParams.params.z);
+    if (localVertSigned < 0 || uint(localVertSigned) >= vertexCount) {
+        return;
+    }
+    uint localVert = uint(localVertSigned);
+    uint deltaBase = morphParams.params.w;
+    uint weightBase = morphParams.extra.x;
+    vec3 dPos = vec3(0.0);
+    vec3 dNorm = vec3(0.0);
+    vec3 dTan = vec3(0.0);
+    bool touchedNorm = false;
+    bool touchedTan = false;
+    for (uint t = 0u; t < targetCount; ++t) {
+        float w = morphWeights[weightBase + t];
+        if (abs(w) <= 1e-6) {
+            continue;
+        }
+        MorphDelta d = morphDeltas[deltaBase + t * vertexCount + localVert];
+        dPos += d.posDelta.xyz * w;
+        if (dot(d.normDelta.xyz, d.normDelta.xyz) > 0.0) {
+            dNorm += d.normDelta.xyz * w;
+            touchedNorm = true;
+        }
+        if (dot(d.tanDelta.xyz, d.tanDelta.xyz) > 0.0) {
+            dTan += d.tanDelta.xyz * w;
+            touchedTan = true;
+        }
+    }
+    outPos = inPos + dPos;
+    if (touchedNorm) {
+        vec3 n = inNorm + dNorm;
+        float nl = dot(n, n);
+        outNorm = (nl > 1e-12) ? normalize(n) : inNorm;
+    }
+    if (touchedTan) {
+        vec3 tg = inTan + dTan;
+        float tl = dot(tg, tg);
+        outTan = (tl > 1e-12) ? normalize(tg) : inTan;
+    }
+}
+
 void applySkinning(
     vec3 inPos,
     vec3 inNorm,
@@ -102,10 +181,15 @@ void applySkinning(
 }
 
 void main() {
+    vec3 morphPos;
+    vec3 morphNorm;
+    vec3 morphTan;
+    applyMorphTargets(inPosition, inNormal, inTangent.xyz, morphPos, morphNorm, morphTan);
+
     vec3 localPos;
     vec3 localNormal;
     vec3 localTangent;
-    applySkinning(inPosition, inNormal, inTangent.xyz, localPos, localNormal, localTangent);
+    applySkinning(morphPos, morphNorm, morphTan, localPos, localNormal, localTangent);
 
     mat4 instModel = mat4(inInstCol0, inInstCol1, inInstCol2, inInstCol3);
     mat4 worldMat = pcs.model * instModel;

@@ -52,6 +52,50 @@ layout(set = 1, binding = 1, std430) readonly buffer SkinInfluences {
     SkinInfluence skinInfluences[];
 };
 
+// Morph target / blend shape buffers (B-158), bound alongside skinning at set 1 in shadow pipeline.
+struct MorphDelta {
+    vec4 posDelta;
+    vec4 normDelta;
+    vec4 tanDelta;
+};
+
+layout(set = 1, binding = 2, std140) uniform MorphParams {
+    uvec4 params; // x = targetCount, y = vertexCount, z = baseVertex, w = deltaBase
+    uvec4 extra;  // x = weightBase
+} morphParams;
+
+layout(set = 1, binding = 3, std430) readonly buffer MorphDeltas {
+    MorphDelta morphDeltas[];
+};
+
+layout(set = 1, binding = 4, std430) readonly buffer MorphWeights {
+    float morphWeights[];
+};
+
+vec3 applyMorphTargetsPos(vec3 inPos) {
+    uint targetCount = morphParams.params.x;
+    if (targetCount == 0u) {
+        return inPos;
+    }
+    uint vertexCount = morphParams.params.y;
+    int localVertSigned = int(gl_VertexIndex) - int(morphParams.params.z);
+    if (localVertSigned < 0 || uint(localVertSigned) >= vertexCount) {
+        return inPos;
+    }
+    uint localVert = uint(localVertSigned);
+    uint deltaBase = morphParams.params.w;
+    uint weightBase = morphParams.extra.x;
+    vec3 dPos = vec3(0.0);
+    for (uint t = 0u; t < targetCount; ++t) {
+        float w = morphWeights[weightBase + t];
+        if (abs(w) <= 1e-6) {
+            continue;
+        }
+        dPos += morphDeltas[deltaBase + t * vertexCount + localVert].posDelta.xyz * w;
+    }
+    return inPos + dPos;
+}
+
 vec3 applySkinningPos(vec3 inPos) {
     if (pcs.normalCol0.w <= 0.5) {
         return inPos;
@@ -84,7 +128,8 @@ vec3 applySkinningPos(vec3 inPos) {
 }
 
 void main() {
-    vec3 localPos = applySkinningPos(inPosition);
+    vec3 morphedPos = applyMorphTargetsPos(inPosition);
+    vec3 localPos = applySkinningPos(morphedPos);
     mat4 instModel = mat4(inInstCol0, inInstCol1, inInstCol2, inInstCol3);
     // pcs.materialDiffuse.x selects the cascade layer being rendered (0 when single-cascade);
     // values >= 1000 address local-light shadow face (x - 1000) of light slot materialDiffuse.y.

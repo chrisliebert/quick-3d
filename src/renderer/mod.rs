@@ -28,6 +28,10 @@ pub use crate::backend::vulkan::{
 };
 pub use crate::culling::*;
 pub use crate::ffi::renderer::*;
+pub use crate::gi;
+pub use crate::gi::*;
+pub use crate::particles;
+pub use crate::particles::*;
 pub use ibl::*;
 pub use post::*;
 pub use types::*;
@@ -527,6 +531,77 @@ impl Renderer {
     /// Returns whether clustered decal evaluation is enabled.
     pub fn is_decals_enabled(&self) -> bool {
         self.backend.borrow().is_decals_enabled()
+    }
+
+    /// Configure the SH L2 Global Illumination probe volume (B-157).
+    pub fn set_gi_grid_config(&self, config: GiProbeGridConfig) {
+        self.backend.borrow_mut().set_gi_grid_config(config);
+    }
+
+    /// Returns the active SH L2 Global Illumination probe volume configuration (B-157).
+    pub fn gi_grid_config(&self) -> GiProbeGridConfig {
+        self.backend.borrow().gi_grid_config()
+    }
+
+    /// Bake/update SH L2 Global Illumination probes from the current scene lighting (B-157).
+    pub fn bake_gi_probes(&self) -> Result<(), RendererError> {
+        self.backend.borrow_mut().bake_gi_probes()
+    }
+
+    /// Enable or disable indirect diffuse GI probe sampling (B-157).
+    pub fn set_gi_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_gi_enabled(enabled);
+    }
+
+    /// Returns whether indirect diffuse GI probe sampling is enabled (B-157).
+    pub fn is_gi_enabled(&self) -> bool {
+        self.backend.borrow().is_gi_enabled()
+    }
+
+    /// Set indirect diffuse GI irradiance multiplier (B-157).
+    pub fn set_gi_intensity(&self, intensity: f32) {
+        self.backend.borrow_mut().set_gi_intensity(intensity);
+    }
+
+    /// Returns the total number of probes in the active GI probe volume (B-157).
+    pub fn gi_probe_count(&self) -> usize {
+        self.backend.borrow().gi_probe_count()
+    }
+
+    /// Add a GPU compute particle, billboard, or ribbon emitter (B-152).
+    pub fn add_particle_emitter(&self, config: ParticleEmitterConfig) -> Option<ParticleEmitterId> {
+        self.backend.borrow_mut().add_particle_emitter(config)
+    }
+
+    /// Remove a particle emitter by [`ParticleEmitterId`] (B-152).
+    pub fn remove_particle_emitter(&self, id: ParticleEmitterId) -> bool {
+        self.backend.borrow_mut().remove_particle_emitter(id)
+    }
+
+    /// Update a live particle emitter's configuration (B-152).
+    pub fn set_particle_emitter_config(
+        &self,
+        id: ParticleEmitterId,
+        config: ParticleEmitterConfig,
+    ) -> bool {
+        self.backend
+            .borrow_mut()
+            .set_particle_emitter_config(id, config)
+    }
+
+    /// Number of live particle emitters registered in the backend (B-152).
+    pub fn particle_emitter_count(&self) -> usize {
+        self.backend.borrow().particle_emitter_count()
+    }
+
+    /// Enable or disable global GPU particle simulation and rendering (B-152).
+    pub fn set_particles_enabled(&self, enabled: bool) {
+        self.backend.borrow_mut().set_particles_enabled(enabled);
+    }
+
+    /// Returns whether GPU particle simulation and rendering are enabled (B-152).
+    pub fn is_particles_enabled(&self) -> bool {
+        self.backend.borrow().is_particles_enabled()
     }
 
     /// Add a dynamic directional light (up to [`MAX_DIRECTIONAL_LIGHTS`]).
@@ -1702,6 +1777,55 @@ impl Renderer {
         self.set_mesh_skin_index(id, mesh_skin.skin_index)?;
         self.set_mesh_skin_influences(id, &influences)?;
         self.set_skin_palette(mesh_skin.skin_index, &palette)?;
+        Ok(())
+    }
+
+    /// Upload or replace morph targets (blend shapes) for a live mesh (`B-158`).
+    /// Passing an empty slice clears morph targets and disables morphing for the mesh.
+    pub fn set_mesh_morph_targets(
+        &mut self,
+        id: MeshId,
+        targets: &[crate::common::MorphTarget],
+    ) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        self.backend
+            .borrow_mut()
+            .set_mesh_morph_targets(slot_idx, targets)
+    }
+
+    /// Clear morph targets from a live mesh (`B-158`).
+    pub fn clear_mesh_morph_targets(&mut self, id: MeshId) -> Result<(), RendererError> {
+        self.set_mesh_morph_targets(id, &[])
+    }
+
+    /// Update runtime morph target weights for a live mesh (`B-158`).
+    pub fn set_morph_weights(&mut self, id: MeshId, weights: &[f32]) -> Result<(), RendererError> {
+        let slot_idx = self
+            .mesh_slots
+            .validate(id.index, id.generation)
+            .ok_or_else(|| RendererError::VulkanError("stale or invalid MeshId".to_string()))?;
+        self.backend
+            .borrow_mut()
+            .set_morph_weights(slot_idx, weights)
+    }
+
+    /// Upload morph targets and default weights from a [`crate::formats::GltfModel`] mesh (`B-158`).
+    #[cfg(feature = "format-gltf")]
+    pub fn upload_gltf_mesh_morph_targets(
+        &mut self,
+        id: MeshId,
+        model: &crate::formats::GltfModel,
+        gltf_mesh_index: usize,
+    ) -> Result<(), RendererError> {
+        let targets = model.mesh_morph_targets(gltf_mesh_index);
+        self.set_mesh_morph_targets(id, targets)?;
+        let weights = model.mesh_morph_weights(gltf_mesh_index);
+        if !weights.is_empty() {
+            self.set_morph_weights(id, weights)?;
+        }
         Ok(())
     }
 

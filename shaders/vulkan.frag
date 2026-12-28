@@ -144,6 +144,18 @@ layout(std430, set = 1, binding = 8) readonly buffer DecalClusterGrid {
 layout(std430, set = 1, binding = 9) readonly buffer DecalClusterIndices {
     uint data[];
 } decalClusterIndices;
+struct GiProbe {
+    vec4 coeffs[9];
+};
+layout(std140, set = 1, binding = 10) uniform GiUniforms {
+    vec4 originSpacingX;
+    vec4 spacingYzBiasHyst;
+    uvec4 dimensions;
+    vec4 params; // x = enabled, y = intensity, z = rayCount, w = frameIndex
+} giUniforms;
+layout(std430, set = 1, binding = 11) readonly buffer GiProbeBuffer {
+    GiProbe probes[];
+} giProbes;
 
 // Legacy set 2 binding kept for pipeline layout compatibility.
 layout(std430, set = 2, binding = 1) readonly buffer TileLightLists {
@@ -159,6 +171,64 @@ layout(push_constant) uniform PushConstants {
 } pcs;
 
 const float PI = 3.14159265359;
+
+vec3 evaluateGiProbeSh(int probeIdx, vec3 normal) {
+    float x = normal.x;
+    float y = normal.y;
+    float z = normal.z;
+    const float c0 = 0.28209479;
+    const float c1 = 0.48860251;
+    const float c2_0 = 1.09254843;
+    const float c2_1 = 0.31539157;
+    const float c2_2 = 0.54627422;
+    const float a0 = 3.14159265;
+    const float a1 = 2.09439510;
+    const float a2 = 0.78539816;
+    float invPi = 1.0 / PI;
+    vec3 res = vec3(0.0);
+    res += giProbes.probes[probeIdx].coeffs[0].rgb * (c0 * a0 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[1].rgb * (c1 * y * a1 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[2].rgb * (c1 * z * a1 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[3].rgb * (c1 * x * a1 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[4].rgb * (c2_0 * x * y * a2 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[5].rgb * (c2_0 * y * z * a2 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[6].rgb * (c2_1 * (3.0 * z * z - 1.0) * a2 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[7].rgb * (c2_0 * x * z * a2 * invPi);
+    res += giProbes.probes[probeIdx].coeffs[8].rgb * (c2_2 * (x * x - y * y) * a2 * invPi);
+    return max(res, vec3(0.0));
+}
+
+vec3 evaluateGiIrradiance(vec3 worldPos, vec3 normal) {
+    int count = giProbes.probes.length();
+    if (giUniforms.params.x < 0.5 || count <= 0 || giUniforms.dimensions.w == 0u) {
+        return vec3(0.0);
+    }
+    vec3 biased = worldPos + normal * max(giUniforms.spacingYzBiasHyst.z, 0.0);
+    vec3 origin = giUniforms.originSpacingX.xyz;
+    vec3 spacing = max(vec3(giUniforms.originSpacingX.w, giUniforms.spacingYzBiasHyst.x, giUniforms.spacingYzBiasHyst.y), vec3(0.05));
+    int dx = int(max(giUniforms.dimensions.x, 1u));
+    int dy = int(max(giUniforms.dimensions.y, 1u));
+    int dz = int(max(giUniforms.dimensions.z, 1u));
+    vec3 g = clamp((biased - origin) / spacing, vec3(0.0), vec3(float(dx - 1), float(dy - 1), float(dz - 1)));
+    ivec3 p0 = ivec3(floor(g));
+    ivec3 p1 = min(p0 + ivec3(1), ivec3(dx - 1, dy - 1, dz - 1));
+    vec3 f = clamp(g - vec3(p0), vec3(0.0), vec3(1.0));
+    int i000 = min((p0.z * dy + p0.y) * dx + p0.x, count - 1);
+    int i100 = min((p0.z * dy + p0.y) * dx + p1.x, count - 1);
+    int i010 = min((p0.z * dy + p1.y) * dx + p0.x, count - 1);
+    int i110 = min((p0.z * dy + p1.y) * dx + p1.x, count - 1);
+    int i001 = min((p1.z * dy + p0.y) * dx + p0.x, count - 1);
+    int i101 = min((p1.z * dy + p0.y) * dx + p1.x, count - 1);
+    int i011 = min((p1.z * dy + p1.y) * dx + p0.x, count - 1);
+    int i111 = min((p1.z * dy + p1.y) * dx + p1.x, count - 1);
+    vec3 c00 = mix(evaluateGiProbeSh(i000, normal), evaluateGiProbeSh(i100, normal), f.x);
+    vec3 c10 = mix(evaluateGiProbeSh(i010, normal), evaluateGiProbeSh(i110, normal), f.x);
+    vec3 c01 = mix(evaluateGiProbeSh(i001, normal), evaluateGiProbeSh(i101, normal), f.x);
+    vec3 c11 = mix(evaluateGiProbeSh(i011, normal), evaluateGiProbeSh(i111, normal), f.x);
+    vec3 c0 = mix(c00, c10, f.y);
+    vec3 c1 = mix(c01, c11, f.y);
+    return mix(c0, c1, f.z) * max(giUniforms.params.y, 0.0);
+}
 
 const vec2 poissonDisk[16] = vec2[](
     vec2(-0.94201624, -0.39906216),
@@ -946,6 +1016,10 @@ void main() {
     vec3 R = reflect(-V, N);
     Q3D_MP vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
     Q3D_MP vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * (1.0 - transmission) * albedo * irradiance;
+    if (giUniforms.params.x > 0.5) {
+        vec3 giIrr = evaluateGiIrradiance(fragWorldPos, N);
+        diffuseIBL += (1.0 - F_ibl) * (1.0 - metallic) * (1.0 - transmission) * albedo * giIrr;
+    }
 
     // Roughness selects the prefiltered mip: level 0 is mirror-sharp, the
     // coarsest level is a wide-cone average (diffuse-like) radiance.

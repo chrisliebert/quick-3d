@@ -1253,6 +1253,11 @@ fn test_post_shaders_spirv_valid() {
         ("fxaa.comp", FXAA_SPV),
         ("gpu_frustum_cull.comp", cull::GPU_FRUSTUM_CULL_SPV),
         ("hiz_downsample.comp", cull::HIZ_DOWNSAMPLE_SPV),
+        ("gi_probe_update.comp", gi::GI_PROBE_UPDATE_SPV),
+        ("gi_probe_update_rt.comp", gi::GI_PROBE_UPDATE_RT_SPV),
+        ("particle_update.comp", particles::PARTICLE_UPDATE_SPV),
+        ("particle.vert", particles::PARTICLE_VERT_SPV),
+        ("particle.frag", particles::PARTICLE_FRAG_SPV),
         ("vulkan_oit.frag", VULKAN_OIT_FRAG_SPV),
     ] {
         assert!(!bytes.is_empty() && bytes.len() % 4 == 0, "{name} invalid size");

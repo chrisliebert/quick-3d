@@ -24,8 +24,10 @@ use crate::shader::Shader;
 pub(crate) mod batching;
 pub(crate) mod cull;
 mod descriptors;
+pub(crate) mod gi;
 mod hdr;
 mod overlay;
+pub(crate) mod particles;
 mod pipelines;
 pub(crate) mod post;
 pub(crate) mod probes;
@@ -332,6 +334,13 @@ pub(crate) struct VulkanState {
     decal_indices_mapped: [*mut u8; MAX_FRAMES_IN_FLIGHT],
     decal_pack_scratch: Vec<DecalUniforms>,
 
+    // SH L2 Global Illumination probe volume & compute update pass (B-157)
+    gi: gi::VulkanGiResources,
+
+    // GPU compute particle, billboard, and ribbon emitter system (B-152)
+    particles: particles::VulkanParticleResources,
+    last_particle_instant: Option<std::time::Instant>,
+
     // 4-bone GPU skeletal skinning resources (B-096)
     skin_descriptor_set_layout: vk::DescriptorSetLayout,
     skin_descriptor_pool: vk::DescriptorPool,
@@ -347,6 +356,20 @@ pub(crate) struct VulkanState {
     skin_slot_ranges: Vec<Option<(u32, u32)>>,
     skin_influences_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
     skin_palettes_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
+
+    // Double-buffered glTF morph target / blend shape resources (B-158)
+    morph_params_stride: usize,
+    morph_params_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    morph_params_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    morph_delta_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    morph_delta_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    morph_weight_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    morph_weight_caps: [usize; MAX_FRAMES_IN_FLIGHT],
+    mesh_morph_data: Vec<Option<(Vec<GpuMorphDelta>, u32, u32)>>,
+    mesh_morph_weights: Vec<Vec<f32>>,
+    mesh_morph_dyn_offsets: Vec<u32>,
+    morph_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
+    morph_weights_dirty: [bool; MAX_FRAMES_IN_FLIGHT],
 
     // Editor overlay resources (grid, selection wireframes, always-on-top gizmos)
     overlay_pipeline_layout: vk::PipelineLayout,
@@ -495,6 +518,7 @@ impl VulkanState {
         let anisotropy_enabled = dev_features.sampler_anisotropy == vk::TRUE;
         let device_max_anisotropy = dev_props.limits.max_sampler_anisotropy.max(1.0);
         let device_max_lod_bias = dev_props.limits.max_sampler_lod_bias.max(0.0);
+        let min_ubo_align = dev_props.limits.min_uniform_buffer_offset_alignment.max(1) as usize;
         let sampler_config = SamplerConfig::default().clamp_to_limits(
             anisotropy_enabled,
             device_max_anisotropy,
@@ -725,7 +749,8 @@ impl VulkanState {
             skin_palette_caps,
             skin_influence_buffers,
             skin_influence_caps,
-        ) = create_skin_descriptor_resources(&instance, physical_device, &device)?;
+            morph_gpu,
+        ) = create_skin_descriptor_resources(&instance, physical_device, &device, min_ubo_align)?;
         let (pipeline_layout, graphics_pipeline, graphics_pipeline_double_sided, blend_pipeline) =
             create_main_pipeline(
             &device,
@@ -798,7 +823,7 @@ impl VulkanState {
                 .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(16 + MAX_FRAMES_IN_FLIGHT as u32 * 14),
+                .descriptor_count(16 + MAX_FRAMES_IN_FLIGHT as u32 * 24),
         ];
         if ray_tracing_supported {
             pool_sizes.push(
@@ -1284,6 +1309,23 @@ impl VulkanState {
                 dibuf,
             );
         }
+        let mut gi = gi::VulkanGiResources::new(
+            &instance,
+            physical_device,
+            &device,
+            &reflection_descriptor_sets,
+            &light_ssbo_buffers,
+        )?;
+        if ray_tracing.supported {
+            let _ = gi.ensure_rt_pipeline(&device, ray_tracing.descriptor_set_layout);
+        }
+        let particles = particles::VulkanParticleResources::new(
+            &instance,
+            physical_device,
+            &device,
+            render_pass,
+            msaa_samples,
+        )?;
         {
             let cmd = begin_single_time_commands(&device, command_pool)?;
             let mut barriers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT * 2);
@@ -1938,6 +1980,9 @@ impl VulkanState {
                 decal_indices_buffers,
                 decal_indices_mapped,
                 decal_pack_scratch: Vec::with_capacity(DEFAULT_DECAL_CAPACITY),
+                gi,
+                particles,
+                last_particle_instant: None,
                 skin_descriptor_set_layout,
                 skin_descriptor_pool,
                 skin_descriptor_sets,
@@ -1952,6 +1997,18 @@ impl VulkanState {
                 skin_slot_ranges: vec![None; scene.meshes.len()],
                 skin_influences_dirty: [false; MAX_FRAMES_IN_FLIGHT],
                 skin_palettes_dirty: [false; MAX_FRAMES_IN_FLIGHT],
+                morph_params_stride: morph_gpu.params_stride,
+                morph_params_buffers: morph_gpu.params_buffers,
+                morph_params_caps: morph_gpu.params_caps,
+                morph_delta_buffers: morph_gpu.delta_buffers,
+                morph_delta_caps: morph_gpu.delta_caps,
+                morph_weight_buffers: morph_gpu.weight_buffers,
+                morph_weight_caps: morph_gpu.weight_caps,
+                mesh_morph_data: vec![None; scene.meshes.len()],
+                mesh_morph_weights: vec![Vec::new(); scene.meshes.len()],
+                mesh_morph_dyn_offsets: vec![0; scene.meshes.len()],
+                morph_dirty: [false; MAX_FRAMES_IN_FLIGHT],
+                morph_weights_dirty: [false; MAX_FRAMES_IN_FLIGHT],
                 overlay_pipeline_layout,
                 overlay_depth_line_pipeline,
                 overlay_xray_line_pipeline,
@@ -2806,6 +2863,7 @@ impl VulkanState {
             self.forward_plus_sets[frame],
             new_buf,
         );
+        self.gi.refresh_light_binding(&self.device, frame, new_buf);
         Ok(new_ptr)
     }
 
@@ -3264,7 +3322,7 @@ impl VulkanState {
                 self.shadow_pipeline_layout,
                 1,
                 &[self.skin_descriptor_sets[frame_idx]],
-                &[],
+                &[0],
             );
             self.device.cmd_set_viewport(
                 cmd,
@@ -3291,6 +3349,7 @@ impl VulkanState {
             );
         }
         let mut cur_local_shadow_ds = false;
+        let mut last_local_morph_offset = 0u32;
         for &slot in light_slots {
             let light = match self.light_table.get(slot) {
                 Some(l) => l,
@@ -3376,6 +3435,14 @@ impl VulkanState {
                             // face = x - 1000, light slot = y.
                             [1000.0 + face as f32, slot as f32, 0.0, 0.0],
                         );
+                        self.bind_morph_offset_if_changed(
+                            cmd,
+                            self.shadow_pipeline_layout,
+                            1,
+                            frame_idx,
+                            idx,
+                            &mut last_local_morph_offset,
+                        );
                         self.device.cmd_push_constants(
                             cmd,
                             self.shadow_pipeline_layout,
@@ -3438,7 +3505,7 @@ impl VulkanState {
                 self.shadow_pipeline_layout,
                 1,
                 &[self.skin_descriptor_sets[frame_idx]],
-                &[],
+                &[0],
             );
             self.device.cmd_set_viewport(
                 cmd,
@@ -3465,6 +3532,7 @@ impl VulkanState {
             );
         }
         let mut cur_shadow_ds = false;
+        let mut last_shadow_morph_offset = 0u32;
         for cascade in 0..cascade_count {
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(self.shadow_render_pass)
@@ -3539,6 +3607,14 @@ impl VulkanState {
                         [[0.0; 4]; 3],
                         // x selects the cascade whose light-space matrix transforms this draw.
                         [cascade as f32, 0.0, 0.0, 0.0],
+                    );
+                    self.bind_morph_offset_if_changed(
+                        cmd,
+                        self.shadow_pipeline_layout,
+                        1,
+                        frame_idx,
+                        idx,
+                        &mut last_shadow_morph_offset,
                     );
                     self.device.cmd_push_constants(
                         cmd,
@@ -4471,6 +4547,19 @@ impl VulkanState {
                 cull_count_buf = fb.count_buf;
             }
         }
+        let mut gi_retired = Vec::new();
+        self.gi.sync_frame(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            frame,
+            self.reflection_descriptor_sets[frame],
+            self.light_ssbo_buffers[frame].0,
+            &mut gi_retired,
+        )?;
+        for (buffer, memory) in gi_retired {
+            self.retired_buffers[frame].push(RetiredBuffer { buffer, memory });
+        }
         unsafe {
             self.device.begin_command_buffer(cmd, &begin_info)?;
             if need_shadow_pass {
@@ -4629,6 +4718,50 @@ impl VulkanState {
                     );
                 }
             }
+            if self.gi.grid.config.enabled {
+                let (sun_dir, sun_color, sun_intensity) = self
+                    .dir_light_table
+                    .entries()
+                    .into_iter()
+                    .next()
+                    .map(|(_, l)| (l.direction, l.color, l.intensity))
+                    .unwrap_or((Vec3::new(0.3, 0.8, 0.4).normalize(), [1.0, 0.96, 0.88], 2.5));
+                let rt_ds = (rt_active && self.ray_tracing.active())
+                    .then_some(self.ray_tracing.descriptor_set);
+                self.gi.record_update_pass(
+                    &self.device,
+                    cmd,
+                    frame,
+                    sun_dir,
+                    sun_color,
+                    sun_intensity,
+                    self.light_pack_scratch.len() as u32,
+                    rt_ds,
+                );
+            }
+            let particle_dt = {
+                let now = std::time::Instant::now();
+                let dt = self
+                    .last_particle_instant
+                    .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.1))
+                    .unwrap_or(1.0 / 60.0);
+                self.last_particle_instant = Some(now);
+                dt
+            };
+            let mut particle_retired = Vec::new();
+            self.particles.sync_and_record_compute(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                cmd,
+                frame,
+                camera,
+                particle_dt,
+                &mut particle_retired,
+            )?;
+            for (buffer, memory) in particle_retired {
+                self.retired_buffers[frame].push(RetiredBuffer { buffer, memory });
+            }
             self.device
                 .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
             self.device.cmd_set_viewport(cmd, 0, &[viewport]);
@@ -4670,8 +4803,9 @@ impl VulkanState {
                 lit_layout,
                 3,
                 &[self.skin_descriptor_sets[frame]],
-                &[],
+                &[0],
             );
+            let mut last_morph_offset = 0u32;
             let mut using_shared_buffers = true;
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
@@ -4811,6 +4945,14 @@ impl VulkanState {
                     self.last_mesh_matrices[mesh_idx],
                     self.last_mesh_normal_cols[mesh_idx],
                     info.material_diffuse,
+                );
+                self.bind_morph_offset_if_changed(
+                    cmd,
+                    lit_layout,
+                    3,
+                    frame,
+                    mesh_idx,
+                    &mut last_morph_offset,
                 );
                 self.device.cmd_push_constants(
                     cmd,
@@ -5143,8 +5285,9 @@ impl VulkanState {
                     lit_layout,
                     3,
                     &[self.skin_descriptor_sets[frame]],
-                    &[],
+                    &[0],
                 );
+                let mut last_morph_offset_t = 0u32;
                 let mut using_shared_t = false;
                 let mut last_bound_ds_t: Option<vk::DescriptorSet> = None;
                 for &(_, mesh_idx) in &self.transparent_scratch {
@@ -5234,6 +5377,14 @@ impl VulkanState {
                         self.last_mesh_normal_cols[mesh_idx],
                         info.material_diffuse,
                     );
+                    self.bind_morph_offset_if_changed(
+                        cmd,
+                        lit_layout,
+                        3,
+                        frame,
+                        mesh_idx,
+                        &mut last_morph_offset_t,
+                    );
                     self.device.cmd_push_constants(
                         cmd,
                         lit_layout,
@@ -5260,6 +5411,7 @@ impl VulkanState {
                 }
             }
 
+            self.particles.record_draw(&self.device, cmd, frame);
             self.device.cmd_end_render_pass(cmd);
             self.capture_reflection_history(cmd, frame, image_index);
 
@@ -5326,8 +5478,9 @@ impl VulkanState {
                         self.pipeline_layout,
                         3,
                         &[self.skin_descriptor_sets[frame]],
-                        &[],
+                        &[0],
                     );
+                    let mut last_morph_offset_oit = 0u32;
                     let mut using_shared_oit = false;
                     let mut last_bound_ds_oit: Option<vk::DescriptorSet> = None;
                     for &(_, mesh_idx) in &self.transparent_scratch {
@@ -5401,6 +5554,14 @@ impl VulkanState {
                             self.last_mesh_matrices[mesh_idx],
                             self.last_mesh_normal_cols[mesh_idx],
                             info.material_diffuse,
+                        );
+                        self.bind_morph_offset_if_changed(
+                            cmd,
+                            self.pipeline_layout,
+                            3,
+                            frame,
+                            mesh_idx,
+                            &mut last_morph_offset_oit,
                         );
                         self.device.cmd_push_constants(
                             cmd,
@@ -5827,6 +5988,8 @@ impl Drop for VulkanState {
                     self.device.free_memory(*mem, None);
                 }
             }
+            self.particles.destroy(&self.device);
+            self.gi.destroy(&self.device);
             self.device
                 .destroy_descriptor_set_layout(self.forward_plus_set_layout, None);
             self.device
@@ -5845,6 +6008,33 @@ impl Drop for VulkanState {
                 }
             }
             for (buf, mem, ptr) in self.skin_influence_buffers {
+                if buf != vk::Buffer::null() {
+                    if !ptr.is_null() {
+                        self.device.unmap_memory(mem);
+                    }
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
+            for (buf, mem, ptr) in self.morph_params_buffers {
+                if buf != vk::Buffer::null() {
+                    if !ptr.is_null() {
+                        self.device.unmap_memory(mem);
+                    }
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
+            for (buf, mem, ptr) in self.morph_delta_buffers {
+                if buf != vk::Buffer::null() {
+                    if !ptr.is_null() {
+                        self.device.unmap_memory(mem);
+                    }
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
+            for (buf, mem, ptr) in self.morph_weight_buffers {
                 if buf != vk::Buffer::null() {
                     if !ptr.is_null() {
                         self.device.unmap_memory(mem);
@@ -6344,6 +6534,81 @@ impl RendererBackend for VulkanState {
         self.decals_enabled
     }
 
+    fn set_gi_grid_config(&mut self, config: crate::renderer::gi::GiProbeGridConfig) {
+        self.gi.set_config(config);
+    }
+
+    fn gi_grid_config(&self) -> crate::renderer::gi::GiProbeGridConfig {
+        self.gi.grid.config.clone()
+    }
+
+    fn bake_gi_probes(&mut self) -> Result<(), RendererError> {
+        let (sun_dir, sun_color, sun_intensity) = self
+            .dir_light_table
+            .entries()
+            .into_iter()
+            .next()
+            .map(|(_, l)| (l.direction, l.color, l.intensity))
+            .unwrap_or((Vec3::new(0.3, 0.8, 0.4).normalize(), [1.0, 0.96, 0.88], 2.5));
+        let local_lights: Vec<(Vec3, [f32; 3], f32, f32)> = self
+            .light_table
+            .lights
+            .iter()
+            .flatten()
+            .map(|l| (l.position, l.color, l.intensity, l.range))
+            .collect();
+        self.gi
+            .request_bake(sun_dir, sun_color, sun_intensity, &local_lights);
+        Ok(())
+    }
+
+    fn set_gi_enabled(&mut self, enabled: bool) {
+        self.gi.set_enabled(enabled);
+    }
+
+    fn is_gi_enabled(&self) -> bool {
+        self.gi.grid.config.enabled
+    }
+
+    fn set_gi_intensity(&mut self, intensity: f32) {
+        self.gi.set_intensity(intensity);
+    }
+
+    fn gi_probe_count(&self) -> usize {
+        self.gi.grid.probe_count()
+    }
+
+    fn add_particle_emitter(
+        &mut self,
+        config: crate::particles::ParticleEmitterConfig,
+    ) -> Option<crate::particles::ParticleEmitterId> {
+        self.particles.add_emitter(config)
+    }
+
+    fn remove_particle_emitter(&mut self, id: crate::particles::ParticleEmitterId) -> bool {
+        self.particles.remove_emitter(id)
+    }
+
+    fn set_particle_emitter_config(
+        &mut self,
+        id: crate::particles::ParticleEmitterId,
+        config: crate::particles::ParticleEmitterConfig,
+    ) -> bool {
+        self.particles.set_emitter_config(id, config)
+    }
+
+    fn particle_emitter_count(&self) -> usize {
+        self.particles.system.emitter_count()
+    }
+
+    fn set_particles_enabled(&mut self, enabled: bool) {
+        self.particles.system.set_enabled(enabled);
+    }
+
+    fn is_particles_enabled(&self) -> bool {
+        self.particles.system.is_enabled()
+    }
+
     fn add_directional_light(&mut self, light: DirectionalLight) -> Option<usize> {
         let slot = self.dir_light_table.add(light)?;
         self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
@@ -6536,6 +6801,18 @@ impl RendererBackend for VulkanState {
         if let Some(slot) = self.skin_slot_ranges.get_mut(slot_idx) {
             *slot = None;
         }
+        if let Some(slot) = self.mesh_morph_data.get_mut(slot_idx) {
+            if slot.take().is_some() {
+                self.morph_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+                self.morph_weights_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+            }
+        }
+        if let Some(slot) = self.mesh_morph_weights.get_mut(slot_idx) {
+            slot.clear();
+        }
+        if let Some(slot) = self.mesh_morph_dyn_offsets.get_mut(slot_idx) {
+            *slot = 0;
+        }
         self.ray_tracing.dirty = true;
     }
 
@@ -6592,6 +6869,50 @@ impl RendererBackend for VulkanState {
         }
         self.mesh_skin_indices[slot_idx] = skin_index;
         self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+    }
+
+    fn set_mesh_morph_targets(
+        &mut self,
+        slot_idx: usize,
+        targets: &[crate::common::MorphTarget],
+    ) -> Result<(), RendererError> {
+        if self.mesh_morph_data.len() <= slot_idx {
+            self.mesh_morph_data.resize_with(slot_idx + 1, || None);
+        }
+        if self.mesh_morph_weights.len() <= slot_idx {
+            self.mesh_morph_weights.resize_with(slot_idx + 1, Vec::new);
+        }
+        if self.mesh_morph_dyn_offsets.len() <= slot_idx {
+            self.mesh_morph_dyn_offsets.resize(slot_idx + 1, 0);
+        }
+        if targets.is_empty() {
+            self.mesh_morph_data[slot_idx] = None;
+            self.mesh_morph_weights[slot_idx].clear();
+            self.mesh_morph_dyn_offsets[slot_idx] = 0;
+        } else {
+            let (packed, target_count, vertex_count) = pack_morph_deltas(targets);
+            let default_weights: Vec<f32> = targets.iter().map(|t| t.default_weight).collect();
+            self.mesh_morph_data[slot_idx] = Some((packed, target_count, vertex_count));
+            self.mesh_morph_weights[slot_idx] = default_weights;
+        }
+        self.morph_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.morph_weights_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        Ok(())
+    }
+
+    fn set_morph_weights(
+        &mut self,
+        slot_idx: usize,
+        weights: &[f32],
+    ) -> Result<(), RendererError> {
+        if self.mesh_morph_weights.len() <= slot_idx {
+            self.mesh_morph_weights.resize_with(slot_idx + 1, Vec::new);
+        }
+        self.mesh_morph_weights[slot_idx] = weights.to_vec();
+        self.morph_weights_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        Ok(())
     }
 
     fn set_mesh_instances(

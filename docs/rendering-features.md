@@ -1,19 +1,34 @@
 # Runtime Rendering Features
 
-Runtime toggles and resources added in Sprint S12 and exposed through the C ABI in
-Sprint S13 (`B-115`), motivated and benchmarked against other engines in the
+Runtime toggles and resources added across Sprints S12–S17 (with the S13 C ABI
+audit in `B-115`), motivated and benchmarked against OGRE 14.6, OGRE-Next
+2.3/3.0, OpenSceneGraph, and VulkanSceneGraph in the
 [feature deep dive](research/alt-framework-feature-deep-dive.md). For the full
-111-export C ABI audit and per-language wrapper parity matrix, see
-[`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md). Every name below is taken
-from the current implementation:
-[`src/renderer/mod.rs`](../src/renderer/mod.rs), [`src/backend/vulkan/`](../src/backend/vulkan/), [`src/renderer/forward_plus.rs`](../src/renderer/forward_plus.rs),
-[`src/scene/lod.rs`](../src/scene/lod.rs), [`src/scene/common.rs`](../src/scene/common.rs), [`src/scene/mod.rs`](../src/scene/mod.rs),
-[`quick3d.h`](../quick3d.h), and [`ffi/Python/quick3dwrapper.py`](../ffi/Python/quick3dwrapper.py).
+111-export C ABI audit and per-language wrapper parity matrix (including S15–S16
+wrapper sync gaps), see [`ffi/c-abi-coverage.md`](../ffi/c-abi-coverage.md).
+Every name below is taken from the current implementation:
+[`src/renderer/mod.rs`](../src/renderer/mod.rs),
+[`src/renderer/post.rs`](../src/renderer/post.rs),
+[`src/renderer/types.rs`](../src/renderer/types.rs),
+[`src/renderer/forward_plus.rs`](../src/renderer/forward_plus.rs),
+[`src/renderer/culling.rs`](../src/renderer/culling.rs),
+[`src/renderer/gi.rs`](../src/renderer/gi.rs),
+[`src/renderer/particles.rs`](../src/renderer/particles.rs),
+[`src/renderer/shader.rs`](../src/renderer/shader.rs),
+[`src/backend/vulkan/`](../src/backend/vulkan/),
+[`src/platform/camera.rs`](../src/platform/camera.rs),
+[`src/assets/gltf/animation.rs`](../src/assets/gltf/animation.rs),
+[`src/scene/lod.rs`](../src/scene/lod.rs),
+[`src/scene/common.rs`](../src/scene/common.rs),
+[`src/scene/graph.rs`](../src/scene/graph.rs),
+[`src/scene/mod.rs`](../src/scene/mod.rs),
+[`quick3d.h`](../quick3d.h), and
+[`ffi/Python/quick3dwrapper.py`](../ffi/Python/quick3dwrapper.py).
 
-Vulkan GLSL sources (`shaders/*.{vert,frag,comp}`) are compiled automatically at
-build time by [`build.rs`](../build.rs) into `$OUT_DIR/shaders/*.spv` via `glslc`
-or `glslangValidator` (`--target-env=vulkan1.2`), with no committed `.spv` files
-required.
+Vulkan GLSL sources (25 `shaders/*.{vert,frag,comp}` files) are compiled
+automatically at build time by [`build.rs`](../build.rs) into
+`$OUT_DIR/shaders/*.spv` via `glslc` or `glslangValidator`
+(`--target-env=vulkan1.2`), with no committed `.spv` files required.
 
 Rust examples assume `use glam::Vec3;` and an existing `renderer: Renderer`,
 `shader: Shader`, `camera: Camera`. C ABI examples use the handle-based
@@ -24,14 +39,18 @@ re-upload the scene.
 
 ---
 
-## Point & Spot Lights (Local Lights)
+## Point, Spot & Area Lights (Dynamic Light SSBO)
 
-Renders up to `MAX_LIGHTS = 16` point and spot lights alongside the fixed
-directional light in the lit pass. Lights live in a fixed-capacity
-`LightTable`; `add_point_light` / `add_spot_light` return the light id, or
-`None`/`-1` when all 16 slots are in use. Spot cones are specified as
-half-angles in radians (`inner_cone` fully lit, `outer_cone` falloff edge).
-Point/spot contribution to the lit pass can be toggled with
+Renders dynamic point, spot, rect, and tube lights (`LightType::{Point, Spot, Rect, Tube}`
+in [`src/renderer/types.rs`](../src/renderer/types.rs)) alongside up to
+`MAX_DIRECTIONAL_LIGHTS = 4` directional lights. As of Sprint S16 (`B-141`,
+`B-155`), local lights live in a dynamic GPU storage buffer backed by
+`LightTable`, with `DEFAULT_LIGHT_CAPACITY = 128` scalable up to
+`MAX_LIGHTS = 1024` (replacing the earlier 16-slot fixed UBO array).
+`add_point_light`, `add_spot_light`, `add_rect_light`, and `add_tube_light`
+return the light id, or `None`/`-1` when capacity is exhausted. Spot cones are
+specified as half-angles in radians (`inner_cone` fully lit, `outer_cone`
+falloff edge). Point/spot/area contribution to the lit pass can be toggled with
 `set_local_lights_enabled` (default enabled).
 
 Defaults: 0 lights, local lights enabled.
@@ -297,16 +316,18 @@ available and independent.
 
 ---
 
-## Forward+ Tile Light Culling
+## Forward3D Clustered Light Culling
 
-A Vulkan compute pass (`shaders/vulkan_light_cull.comp`) builds per-tile light
-lists over a 16×16 screen-tile grid (`TILE_SIZE = 16`,
-`TILE_LIST_STRIDE = 32` u32 words per tile in `src/renderer/forward_plus.rs`); the lit
-fragment shader iterates only its tile's lights instead of all 16. CPU
-reference helpers (`cull_tile_lights`, `build_tile_light_lists`) match the
-compute shader exactly and are unit tested. The Metal backend uses per-object
-light lists (`cull_object_lights`) as the parity path. Forward+ is inactive
-when there are no local lights or during the ray-tracing lit path.
+Sprint S16 (`B-147`) upgraded Forward+ from 2D screen tiles to 3D depth-sliced
+clustered (froxel) culling in `shaders/vulkan_light_cull.comp`: a `16×16`
+pixel tile grid (`TILE_SIZE = 16`) × `Z_SLICES = 16` logarithmic depth slices
+(`MAX_LIGHTS_PER_CLUSTER = 128`, `MAX_LIGHTS = 1024` in
+[`src/renderer/forward_plus.rs`](../src/renderer/forward_plus.rs)). The
+cluster lists feed `vulkan.frag`, `vulkan_oit.frag`, and `vulkan_rt.frag` for
+local point, spot, rect, and tube lights as well as clustered decals. CPU
+reference helpers live alongside the compute pass for exact unit testing.
+The Metal backend uses per-object light lists (`cull_object_lights`) as its
+parity path. Forward3D is inactive when there are no local lights.
 
 Defaults: enabled. Has no effect when no local lights are active.
 
@@ -486,9 +507,60 @@ All 10 exports added in Sprint S13 (`B-115`) are declared in
 
 ---
 
+## Sprint S15 Additions (Quick Wins & Lighting Foundations)
+
+All 12/12 Sprint S15 features landed across Vulkan, shared CPU modules, and Metal parity stubs:
+
+| Feature | Key APIs / Types | Details |
+| :--- | :--- | :--- |
+| **Backface culling & double-sided** (`B-129`) | `Material::double_sided` | Default `vk::CullModeFlags::BACK` with a `NONE` pipeline variant for cutout, transparent, and `double_sided` meshes across OBJ/glTF loaders, Vulkan, and Metal. |
+| **Anisotropic filtering** (`B-130`) | `SamplerConfig`, `Renderer::set_sampler_anisotropy`, `set_sampler_mip_lod_bias`, `set_sampler_config` | Queries device `sampler_anisotropy`/`max_anisotropy` (default `anisotropy: 16.0`, clamped safely to device limits) and exposes configurable mip LOD bias. |
+| **Multi-directional lights** (`B-131`) | `MAX_DIRECTIONAL_LIGHTS = 4`, `DirectionalLight`, `DirectionalLightTable`, `Renderer::add_directional_light` | Up to 4 dynamic directional lights with direction, color, intensity, and shadow-casting flag across `FrameUniforms`, `vulkan.frag`, `vulkan_rt.frag`, `vulkan_oit.frag`, and `skybox.frag` sun alignment. |
+| **Full `Camera` API** (`B-132`) | `Camera::orthographic`, `orthographic_size`, `set_fov`, `set_clip_planes`, `move_up`, `move_down`, `position`, `forward`, `right`, `up`, `target`, `fov`, `near`, `far`, `is_orthographic` | Exact `frustum_query` extraction, C ABI/WASM safe (`src/platform/camera.rs`). |
+| **Exposure, tonemapper & post configs** (`B-133`) | `TonemapMode::{Aces, Agx, Reinhard, None}`, `Renderer::set_tonemap_mode`, `set_exposure`, `BloomConfig`, `Renderer::set_bloom_config`, `SsaoConfig`, `Renderer::set_ssao_config` | Wired directly into `shaders/post_composite.comp`, `bloom_*.comp`, and `ssao.comp`. |
+| **Linear HDR distance & height fog** (`B-134`) | `FogConfig`, `Renderer::set_fog_config`, `set_fog_enabled` | Exponential distance + height fog with aerial perspective reconstructed from `depthTex` + inverse projection inside `shaders/post_composite.comp`, with horizon/sun tinting. |
+| **Emissive, AO & unlit materials** (`B-135`) | `Material::{emissive_factor, emissive_texname, ao_texname, unlit}` | Serde-defaulted for backward compatibility with legacy `.bin`/`.bin.gz`/`Q3D2`/`Q3D3` caches; parsed from OBJ/MTL and glTF and shaded across `vulkan.frag`, `vulkan_rt.frag`, and `vulkan_oit.frag` with 1×1 fallback textures. |
+| **FXAA anti-aliasing** (`B-136`) | `PostPass::Fxaa`, `FxaaConfig`, `FxaaQuality`, `Renderer::set_fxaa_config`, `set_fxaa_enabled` | Compute pass (`shaders/fxaa.comp`) in the compositor chain for MSAA 1x and alpha-cutout edge smoothing. |
+| **Parallax Corrected Cubemaps (PCC)** (`B-137`) | `Renderer::add_reflection_probe_with_bounds` | Stores proxy AABB min/max bounds per `ReflectionProbe` and performs ray-box parallax correction when sampling probe cubemaps in `vulkan.frag` and `vulkan_rt.frag`. |
+| **Relaxed shader precision** (`B-138`) | `ShaderPrecision`, `Q3D_RELAXED_PRECISION` | Guards `mediump` / 16-bit paths via `Q3D_RELAXED_PRECISION=1` across `vulkan.frag`, `vulkan_oit.frag`, `bloom_*.comp`, `ssao.comp`, and `post_composite.comp`. |
+
+---
+
+## Sprint S16 Additions (Forward3D, Area Lights, PBR Extensions, AZDO & Post)
+
+All 11/11 Sprint S16 features landed:
+
+| Feature | Key APIs / Types | Details |
+| :--- | :--- | :--- |
+| **Dynamic light SSBO** (`B-141`) | `DEFAULT_LIGHT_CAPACITY = 128`, `MAX_LIGHTS = 1024`, `LightTable` | Replaces the legacy 16-slot UBO array with a scalable GPU storage buffer across Vulkan GLSL shaders and Metal parity hooks. |
+| **Forward3D clustered culling** (`B-147`) | `TILE_SIZE = 16`, `Z_SLICES = 16`, `MAX_LIGHTS_PER_CLUSTER = 128` | `16×16` tiles × `16` logarithmic Z slices (froxel grid) computed in `shaders/vulkan_light_cull.comp`, feeding `vulkan.frag`, `vulkan_oit.frag`, and `vulkan_rt.frag`. |
+| **PBR clear coat, sheen & transmission** (`B-142`) | `Material::{clearcoat_factor, clearcoat_roughness, clearcoat_normal_texname, sheen_color, sheen_roughness, transmission_factor, ior}` | Serde-defaulted glTF PBR extensions shaded in `vulkan.frag` and `vulkan_rt.frag` (with background color sampling for refraction). |
+| **Multi-draw indirect & GPU frustum culling** (`B-143`) | [`src/renderer/culling.rs`](../src/renderer/culling.rs), `DrawIndexedIndirectCommand`, `GpuCullObject`, `GpuCullUniforms`, `Renderer::set_gpu_culling_enabled`, `draw_indirect_count_supported` | `shaders/gpu_frustum_cull.comp` emits `VkDrawIndexedIndirectCommand` + atomic count buffer; uses `cmd_draw_indexed_indirect_count` when supported with fallback. |
+| **Hi-Z occlusion culling** (`B-148`) | `Renderer::set_hiz_culling_enabled`, `CullBvh::collect_visible_with_hiz`, `hiz_build_pyramid_cpu`, `hiz_cull_aabb` | `shaders/hiz_downsample.comp` builds the previous-frame depth pyramid mip chain feeding GPU Hi-Z culling and `CullBvh` fallback. |
+| **True `MAX_FRAMES_IN_FLIGHT = 2` overlap** (`B-145`) | Double-buffered per-frame render/post targets | Eliminates full `in_flight_fences` serialization by double-buffering HDR color, depth, SSAO, bloom, and scratch resources. Measured on `rtx_compare.exe`: **440.0 → 470.0 FPS (+6.8%)**. |
+| **Rect & tube area lights** (`B-155`) | `LightType::{Rect, Tube}`, `Renderer::add_rect_light`, `add_tube_light` | Analytical representative-point/LTC shading integrated directly into the dynamic light SSBO and Forward3D cluster loop. |
+| **Clustered screen-space decals** (`B-156`) | `DecalTable`, `DecalDesc`, `DecalBlendMode::{Alpha, Multiply, Additive}`, `Renderer::add_decal`, `remove_decal`, `set_decal_transform`, `set_decals_enabled` | Oriented box projection (`DEFAULT_DECAL_CAPACITY = 64`, `MAX_DECALS = 256`) for albedo/normal/roughness blending fed by the Forward3D cluster grid. |
+| **3D LUT color grading, DoF & Motion Blur** (`B-144`) | `PostPass::{ColorGrading, DepthOfField, MotionBlur}`, `LutConfig`, `DepthOfFieldConfig`, `MotionBlurConfig`, `Renderer::set_lut_config`, `set_lut_data`, `set_dof_config`, `set_motion_blur_config` | Optional compute passes (`shaders/post_lut.comp`, `shaders/post_dof.comp`, `shaders/post_motion_blur.comp`) integrated into the compositor chain. |
+
+---
+
+## Sprint S17 Additions (Animation Blending, Morph Targets, GI & Particles)
+
+Core S17 features landed in [`src/assets/gltf/animation.rs`](../src/assets/gltf/animation.rs), [`src/scene/common.rs`](../src/scene/common.rs), [`src/renderer/gi.rs`](../src/renderer/gi.rs), and [`src/renderer/particles.rs`](../src/renderer/particles.rs) (see [heightfield guide](heightfield.md) for S17 terrain LOD and splatting):
+
+| Feature | Key APIs / Types | Details |
+| :--- | :--- | :--- |
+| **Animation blending & crossfade** (`B-150`) | `GltfAnimationPlayer`, `AnimationLayer`, `RotationBlendMode`, `AnimationBlendMode` | Weighted dual-clip layers, additive layer masks, normalized slerp/nlerp rotation blending, TRS blending, and timed crossfade transitions. |
+| **glTF morph targets / blend shapes** (`B-158`) | `MorphTarget`, `MorphTargetDelta`, `Renderer::set_mesh_morph_targets`, `set_morph_weights`, `GltfAnimationPlayer::set_morph_weights` | Parses position/normal/tangent deltas and weight animation channels; accumulates deltas via GPU SSBO in both `shaders/vulkan.vert` and `shaders/vulkan_shadow_depth.vert`. |
+| **Baked & real-time GI probe volume** (`B-157`) | `quick3d::gi`, `GiProbeGrid`, `GiProbeGridConfig`, `ShL2`, `Renderer::set_gi_grid_config`, `set_gi_enabled`, `set_gi_intensity` | SH L2 irradiance probe grid (up to `MAX_GI_PROBES = 4096`, default `4×2×4`) with trilinear interpolation, `shaders/gi_probe_update.comp` compute updates, and optional `shaders/gi_probe_update_rt.comp` ray-query dynamic bounce updates when RT is supported. |
+| **GPU compute particles, billboards & ribbons** (`B-152`) | `quick3d::particles`, `ParticleSystem`, `ParticleEmitterConfig`, `ParticleRenderMode`, `ParticleBlendMode`, `Renderer::add_particle_emitter`, `set_particle_emitter_config`, `set_particles_enabled` | Compute emit/update pass (`shaders/particle_update.comp`, up to `MAX_PARTICLE_EMITTERS = 64` and `MAX_TOTAL_PARTICLES = 65_536`), indirect draw (`ParticleDrawIndirectCommand`), and `shaders/particle.vert`/`particle.frag` alpha/OIT rendering. |
+
+---
+
 ## Backend Support
 
 These features are implemented on the Vulkan backend; the Metal backend
 exposes the same runtime API surface and reflects the toggles in its
-`RenderStats` (see the [backends guide](backends.md) for the parity matrix and
-current Metal status). WASM builds carry the API and stats as no-ops.
+`RenderStats` (see the [backends guide](backends.md) for the parity matrix,
+the 6 compiled MSL libraries, and current macOS verification status). WASM
+builds carry the API and stats as no-ops.

@@ -35,6 +35,36 @@ struct VertexSkinInfluence {
     float weights[4];
 };
 
+// Mirrors Rust `#[repr(C)] renderer::types::GpuMorphDelta` (48 bytes).
+struct MorphDelta {
+    float4 position;
+    float4 normal;
+    float4 tangent;
+};
+
+// Mirrors Rust `#[repr(C)] renderer::types::GpuMorphParams` (32 bytes).
+struct MorphParams {
+    uint4 params; // x = target_count, y = vertex_count, z = base_vertex, w = delta_base
+    uint4 extra;  // x = weight_base, yzw = reserved
+};
+
+struct SkinParams {
+    uint4 params; // x = has_skinning (0/1), y = joint_count, z = base_vertex, w = palette_base
+};
+
+// Mirrors Rust `#[repr(C)] gi::GpuGiUniforms` (64 bytes, B-157).
+struct GiUniforms {
+    float4 originSpacingX;
+    float4 spacingYzBiasHyst;
+    uint4 dimensions;
+    float4 params; // x = enabled, y = intensity, z = rayCount, w = frameIndex
+};
+
+// Mirrors Rust `#[repr(C)] gi::GpuGiProbeData` (144 bytes, B-157).
+struct GiProbeData {
+    float4 coeffs[9];
+};
+
 struct LightUniforms {
     float4 position;   // xyz = world position, w = range
     float4 color;      // rgb = color, w = intensity
@@ -337,6 +367,106 @@ static float3 acesTonemap(float3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// Apply target-major morph targets (B-158) before skeletal skinning.
+static void applyMorphTargets(
+    thread float3& pos,
+    thread float3& norm,
+    thread float3& tan,
+    uint vid,
+    constant MorphParams& mp,
+    device const MorphDelta* deltas,
+    device const float* weights)
+{
+    uint targetCount = mp.params.x;
+    uint vertexCount = mp.params.y;
+    uint baseVertex = mp.params.z;
+    if (targetCount == 0u || vertexCount == 0u || deltas == nullptr || weights == nullptr) {
+        return;
+    }
+    if (vid < baseVertex) {
+        return;
+    }
+    uint localVid = vid - baseVertex;
+    if (localVid >= vertexCount) {
+        return;
+    }
+    uint deltaBase = mp.params.w;
+    uint weightBase = mp.extra.x;
+    for (uint t = 0u; t < targetCount; ++t) {
+        float w = weights[weightBase + t];
+        if (abs(w) < 1e-6) {
+            continue;
+        }
+        device const MorphDelta& d = deltas[deltaBase + t * vertexCount + localVid];
+        pos += d.position.xyz * w;
+        norm += d.normal.xyz * w;
+        tan += d.tangent.xyz * w;
+    }
+}
+
+// 4-bone linear blend skinning matching `shaders/vulkan.vert` (B-064 / B-096).
+static void applySkinning(
+    thread float3& pos,
+    thread float3& norm,
+    thread float3& tan,
+    uint vid,
+    constant SkinParams& sp,
+    device const VertexSkinInfluence* influences,
+    device const float4x4* palette)
+{
+    if (sp.params.x == 0u || sp.params.y == 0u || influences == nullptr || palette == nullptr) {
+        return;
+    }
+    uint infIdx = (vid >= sp.params.z) ? (vid - sp.params.z) : 0u;
+    VertexSkinInfluence inf = influences[infIdx];
+    float wSum = inf.weights[0] + inf.weights[1] + inf.weights[2] + inf.weights[3];
+    if (wSum <= 1e-6) {
+        return;
+    }
+    float4x4 skinMat = float4x4(0.0);
+    uint jointCount = min(sp.params.y, MAX_SKIN_JOINTS);
+    uint palBase = sp.params.w;
+    for (uint k = 0u; k < 4u; ++k) {
+        float w = inf.weights[k] / wSum;
+        if (w <= 0.0) {
+            continue;
+        }
+        uint j = min((uint)inf.joints[k], jointCount - 1u);
+        skinMat += palette[palBase + j] * w;
+    }
+    float3x3 skin3 = float3x3(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
+    pos = (skinMat * float4(pos, 1.0)).xyz;
+    norm = skin3 * norm;
+    tan = skin3 * tan;
+}
+
+// Evaluate SH L2 diffuse irradiance for a single probe (B-157 parity with vulkan.frag).
+static float3 evaluateGiProbeSh(device const GiProbeData& probe, float3 normal) {
+    const float c0 = 0.28209479;
+    const float c1 = 0.48860251;
+    const float c2_0 = 1.09254843;
+    const float c2_1 = 0.31539157;
+    const float c2_2 = 0.54627422;
+    const float a0 = 3.14159265;
+    const float a1 = 2.09439510;
+    const float a2 = 0.78539816;
+    float invPi = 1.0 / PI;
+    float x = normal.x;
+    float y = normal.y;
+    float z = normal.z;
+    float3 res = float3(0.0);
+    res += probe.coeffs[0].rgb * (c0 * a0 * invPi);
+    res += probe.coeffs[1].rgb * (c1 * y * a1 * invPi);
+    res += probe.coeffs[2].rgb * (c1 * z * a1 * invPi);
+    res += probe.coeffs[3].rgb * (c1 * x * a1 * invPi);
+    res += probe.coeffs[4].rgb * (c2_0 * x * y * a2 * invPi);
+    res += probe.coeffs[5].rgb * (c2_0 * y * z * a2 * invPi);
+    res += probe.coeffs[6].rgb * (c2_1 * (3.0 * z * z - 1.0) * a2 * invPi);
+    res += probe.coeffs[7].rgb * (c2_0 * x * z * a2 * invPi);
+    res += probe.coeffs[8].rgb * (c2_2 * (x * x - y * y) * a2 * invPi);
+    return max(res, float3(0.0));
+}
+
 vertex VertexOut quick3d_lit_vertex(
     device const VertexPbr* vertices [[buffer(0)]],
     device const float4x4* instance_models [[buffer(1)]],
@@ -371,6 +501,55 @@ vertex VertexOut quick3d_lit_vertex(
     out.worldNormal = normalMat * (instMat3 * norm);
     float3x3 worldMat3 = float3x3(worldMat[0].xyz, worldMat[1].xyz, worldMat[2].xyz);
     out.worldTangent = float4(worldMat3 * tan.xyz, tan.w);
+    out.uv = float2(tc.x, 1.0 - tc.y);
+    return out;
+}
+
+// Skinned + morph-target lit vertex entry point (B-096 / B-158 / B-153 parity).
+// Kept separate from `quick3d_lit_vertex` so existing Metal draw encoders do not
+// bind unused skin/morph buffer slots.
+vertex VertexOut quick3d_lit_vertex_skinned(
+    device const VertexPbr* vertices [[buffer(0)]],
+    device const float4x4* instance_models [[buffer(1)]],
+    constant FrameUniforms& uniforms [[buffer(3)]],
+    constant DrawBlock& draw [[buffer(4)]],
+    device const VertexSkinInfluence* skin_influences [[buffer(8)]],
+    device const float4x4* skin_palette [[buffer(9)]],
+    constant SkinParams& skin_params [[buffer(10)]],
+    constant MorphParams& morph_params [[buffer(11)]],
+    device const MorphDelta* morph_deltas [[buffer(12)]],
+    device const float* morph_weights [[buffer(13)]],
+    uint vid [[vertex_id]],
+    uint instance_id [[instance_id]])
+{
+    VertexOut out;
+    float4x4 instModel = instance_models[instance_id];
+    float4x4 worldMat = draw.model * instModel;
+    float3 pos = float3(vertices[vid].position);
+    float3 norm = float3(vertices[vid].normal);
+    float2 tc = float2(vertices[vid].texcoord);
+    float4 tan = float4(vertices[vid].tangent);
+    float3 tan3 = tan.xyz;
+    applyMorphTargets(pos, norm, tan3, vid, morph_params, morph_deltas, morph_weights);
+    applySkinning(pos, norm, tan3, vid, skin_params, skin_influences, skin_palette);
+    float4 world = worldMat * float4(pos, 1.0);
+    float4 viewPos = uniforms.view * world;
+    out.position = uniforms.cameraSpaceMatrix * uniforms.projection * viewPos;
+    out.worldPos = world.xyz;
+    out.lightSpacePos = uniforms.lightSpaceMatrix * world;
+    float3x3 normalMat = float3x3(
+        draw.normalCols[0].xyz,
+        draw.normalCols[1].xyz,
+        draw.normalCols[2].xyz
+    );
+    float3x3 instMat3 = float3x3(
+        instModel[0].xyz,
+        instModel[1].xyz,
+        instModel[2].xyz
+    );
+    out.worldNormal = normalMat * (instMat3 * norm);
+    float3x3 worldMat3 = float3x3(worldMat[0].xyz, worldMat[1].xyz, worldMat[2].xyz);
+    out.worldTangent = float4(worldMat3 * tan3, tan.w);
     out.uv = float2(tc.x, 1.0 - tc.y);
     return out;
 }
@@ -830,6 +1009,119 @@ fragment float4 quick3d_overlay_fragment(OverlayVertexOut in [[stage_in]])
 }
 "#;
 
+/// Weighted-blended Order-Independent Transparency accumulation and resolve pass
+/// (mirrors `shaders/vulkan_oit.frag`, B-097 / B-153).
+#[cfg(target_os = "macos")]
+pub const OIT_RESOLVE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct OitOut {
+    float4 accum [[color(0)]];
+    float reveal [[color(1)]];
+};
+
+struct OitVertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex OitVertexOut quick3d_oit_fullscreen_vertex(uint vid [[vertex_id]]) {
+    float2 pos = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);
+    OitVertexOut out;
+    out.position = float4(pos, 0.0, 1.0);
+    out.uv = float2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    return out;
+}
+
+fragment float4 quick3d_oit_resolve_fragment(
+    OitVertexOut in [[stage_in]],
+    texture2d<float> accumTex [[texture(0)]],
+    texture2d<float> revealTex [[texture(1)]],
+    sampler linearSampler [[sampler(0)]])
+{
+    float4 accum = accumTex.sample(linearSampler, in.uv);
+    float reveal = clamp(revealTex.sample(linearSampler, in.uv).r, 0.0, 1.0);
+    float denom = max(accum.a, 1e-4);
+    float3 avgColor = accum.rgb / denom;
+    return float4(max(avgColor, float3(0.0)), 1.0 - reveal);
+}
+"#;
+
+/// HDR bloom downsample and SSAO post-processing compute kernels
+/// (mirrors `shaders/bloom_downsample.comp` and `shaders/ssao.comp`, B-092 / B-153).
+#[cfg(target_os = "macos")]
+pub const POST_EFFECTS_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct BloomParams {
+    float4 params; // x = threshold, y = intensity, z = softKnee, w = mipLevel
+};
+
+struct SsaoParams {
+    float4 params; // x = radius, y = bias, z = strength, w = enabled
+};
+
+kernel void quick3d_bloom_downsample(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> dstTex [[texture(1)]],
+    constant BloomParams& bp [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = dstTex.get_width();
+    uint h = dstTex.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float3 c = srcTex.sample(s, uv).rgb;
+    float lum = max(c.r, max(c.g, c.b));
+    float threshold = max(bp.params.x, 0.0);
+    float contrib = (lum > threshold && lum > 1e-5) ? (lum - threshold) / lum : 0.0;
+    dstTex.write(float4(c * contrib, 1.0), gid);
+}
+
+kernel void quick3d_ssao_resolve(
+    texture2d<float, access::sample> depthTex [[texture(0)]],
+    texture2d<float, access::write> aoTex [[texture(1)]],
+    constant SsaoParams& sp [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = aoTex.get_width();
+    uint h = aoTex.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    if (sp.params.w < 0.5) {
+        aoTex.write(float4(1.0), gid);
+        return;
+    }
+    constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float2 texel = 1.0 / float2(max(w, 1u), max(h, 1u));
+    float centerDepth = depthTex.sample(s, uv).r;
+    if (centerDepth >= 0.9999) {
+        aoTex.write(float4(1.0), gid);
+        return;
+    }
+    float radiusPx = clamp(sp.params.x * 4.0, 1.0, 8.0);
+    float bias = max(sp.params.y, 0.0005);
+    float occ = 0.0;
+    const float2 offsets[8] = {
+        float2( 1,  0), float2(-1,  0), float2( 0,  1), float2( 0, -1),
+        float2( 1,  1), float2(-1,  1), float2( 1, -1), float2(-1, -1)
+    };
+    for (int i = 0; i < 8; ++i) {
+        float d = depthTex.sample(s, uv + offsets[i] * texel * radiusPx).r;
+        occ += (d + bias < centerDepth) ? 1.0 : 0.0;
+    }
+    float ao = clamp(1.0 - (occ / 8.0) * clamp(sp.params.z, 0.0, 2.0), 0.0, 1.0);
+    aoTex.write(float4(ao, ao, ao, 1.0), gid);
+}
+"#;
+
 /// Every quick3d MSL library source, in compile order. Each entry is a
 /// self-contained MSL translation unit compiled via
 /// `MTLCompileOptions` + `newLibraryWithSource:options:error:`.
@@ -841,5 +1133,7 @@ pub fn all_msl_libraries() -> Vec<(&'static str, &'static str)> {
         ("quick3d_shadow_depth", SHADOW_DEPTH_MSL),
         ("quick3d_skybox", SKYBOX_MSL),
         ("quick3d_overlay", OVERLAY_MSL),
+        ("quick3d_oit", OIT_RESOLVE_MSL),
+        ("quick3d_post_effects", POST_EFFECTS_MSL),
     ]
 }

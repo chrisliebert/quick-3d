@@ -9,8 +9,8 @@ multiple GPU backends without changing user code.
 
 | Backend | Target Platforms | Status |
 | :--- | :--- | :--- |
-| **Vulkan 1.2** (`ash 0.38`) | Linux, Windows, Android | **Supported** (default on Linux, Windows, Android) |
-| **Apple Metal** (`objc2-metal 0.3`) | macOS (Apple Silicon / Cocoa) | **Active (Lit + Skybox + Alpha)** — default backend in `Renderer::new`, `Renderer::from_window_handle`, and `Renderer::from_raw_handles` on macOS (`CAMetalLayer`, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, MSL shaders, `CullBvh`/`RenderStats`); shadows, MSAA > 1 resolve targets, and overlays remain in progress |
+| **Vulkan 1.2** (`ash 0.38`) | Linux, Windows, Android | **Supported** (default on Linux, Windows, Android) — full S12–S17 pipeline incl. Forward3D, indirect/Hi-Z culling, `MAX_FRAMES_IN_FLIGHT = 2` overlap, GI probes, morph targets, and GPU particles |
+| **Apple Metal** (`objc2-metal 0.3`) | macOS (Apple Silicon / Cocoa) | **Active (S12–S17 parity sweep landed; macOS unverified on Windows)** — default backend on macOS (`CAMetalLayer`, triple-buffered rings, `Depth32Float`, `RGBA8Unorm` textures, procedural/cubemap skybox, `AlphaMode::Mask`/`Blend`, 6 MSL libraries incl. `quick3d_lit_vertex_skinned`, `OIT_RESOLVE_MSL`, `POST_EFFECTS_MSL`, and `RendererBackend` hooks for S12–S17 configs); **macOS `rustc` compilation & `macos-latest` CI execution remain unverified on Windows** |
 | **WASM** (`wasm32-unknown-unknown`) | Web browsers | **Supported (lib + demo)** — `quick3d` lib builds with `--no-default-features`, plus `wasm_triangle` WebGL2 example (`--features wasm-export`); full `Renderer` web backend parity is **Planned** |
 
 > Items marked **In progress** or **Planned** below are not yet wired into the
@@ -33,14 +33,21 @@ cargo run --example example test.bin.gz
 
 Key implementation details (all working today):
 
-* Triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), `D32_SFLOAT` shadow depth pass, toggled with `Renderer::set_shadows_enabled` (default enabled).
-* `FrameUniforms` UBO at `set 0, binding 2`; GLSL SPIR-V shaders under `shaders/`.
-* Procedural Rayleigh/Mie skybox plus cubemap skybox loading (`textures/skybox/`).
-* Scene reflections: skybox/environment sampling plus previous-frame SSR, toggled with `Renderer::set_reflections_enabled` (default enabled).
-* Hardware ray tracing: Vulkan BLAS/TLAS + ray-query shadows/reflections, toggled with `Renderer::set_ray_tracing_enabled` (default disabled). Requires `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`.
+* **True double-buffered frame overlap (`MAX_FRAMES_IN_FLIGHT = 2`, `B-145`)**: per-frame render and post targets (HDR color, depth, SSAO, bloom, and scratch buffers) are double-buffered instead of draining all `in_flight_fences` every frame (**440.0 → 470.0 FPS**, **+6.8%** measured on `rtx_compare.exe`).
+* Triple-buffered swapchain, MSAA (`4x`/`2x`/`1x`), `D32_SFLOAT` cascaded shadow depth pass (1–3 cascades) plus local-light cube-array shadows, toggled with `Renderer::set_shadows_enabled` and `Renderer::set_local_light_shadows_enabled`.
+* Default backface culling (`vk::CullModeFlags::BACK`, with `NONE` pipeline variant for cutout/transparent/`Material::double_sided` meshes) and configurable anisotropic filtering (`SamplerConfig`, queried `max_anisotropy` + mip LOD bias).
+* `FrameUniforms` UBO (`set 0, binding 2`) supporting up to `MAX_DIRECTIONAL_LIGHTS = 4` dynamic directional lights; **25 GLSL SPIR-V shaders** under `shaders/` compiled at build time by [`build.rs`](../build.rs).
+* **Forward3D clustered culling & dynamic SSBOs (`B-141`, `B-147`, `B-155`, `B-156`)**: dynamic light storage buffer (`DEFAULT_LIGHT_CAPACITY = 128`, scalable to `MAX_LIGHTS = 1024`) supporting point, spot, rect, and tube area lights (`LightType`), plus clustered screen-space decals (`DecalTable`, `DecalDesc`, `DecalBlendMode`). `shaders/vulkan_light_cull.comp` culls into `16×16` tiles × `Z_SLICES = 16` logarithmic depth slices feeding `vulkan.frag`, `vulkan_oit.frag`, and `vulkan_rt.frag`.
+* **Multi-draw indirect & Hi-Z occlusion culling (`B-143`, `B-148`)**: [`src/renderer/culling.rs`](../src/renderer/culling.rs) + `shaders/gpu_frustum_cull.comp` emit `VkDrawIndexedIndirectCommand` + atomic draw count (`cmd_draw_indexed_indirect_count` where supported with fallback), paired with previous-frame depth pyramid mip generation in `shaders/hiz_downsample.comp` and `CullBvh::collect_visible_with_hiz`.
+* **Morph targets (`B-158`)**: GPU SSBO delta accumulation in both `shaders/vulkan.vert` and `shaders/vulkan_shadow_depth.vert` (`set_mesh_morph_targets`, `set_morph_weights`).
+* **GI probe volume (`B-157`)**: SH L2 irradiance grid ([`src/renderer/gi.rs`](../src/renderer/gi.rs), `GiProbeGrid`) updated by `shaders/gi_probe_update.comp`, with optional `shaders/gi_probe_update_rt.comp` ray-query dynamic bounce updates when RT is supported.
+* **GPU compute particles (`B-152`)**: emit/update compute pass ([`src/renderer/particles.rs`](../src/renderer/particles.rs), `shaders/particle_update.comp`), indirect draw, and `shaders/particle.vert`/`particle.frag` billboard/ribbon rendering with alpha/OIT blending.
+* **Compositor & post-processing (`B-133`, `B-134`, `B-136`, `B-138`, `B-144`)**: FP16 linear HDR target, exposure & `TonemapMode` (`Aces`/`Agx`/`Reinhard`/`None`), `BloomConfig`, `SsaoConfig`, linear HDR distance/height `FogConfig`, `PostPass::Fxaa` (`fxaa.comp`), `PostPass::ColorGrading` (`post_lut.comp`), `PostPass::DepthOfField` (`post_dof.comp`), `PostPass::MotionBlur` (`post_motion_blur.comp`), and optional `Q3D_RELAXED_PRECISION` (`ShaderPrecision::Relaxed`).
+* Procedural Rayleigh/Mie skybox plus cubemap skybox loading (`textures/skybox/`), baked PCC reflection probes (`add_reflection_probe_with_bounds`), and SSR reflections.
+* Hardware ray tracing: Vulkan BLAS/TLAS + ray-query shadows/reflections/RT bounce GI, toggled with `Renderer::set_ray_tracing_enabled` (default disabled). Requires `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`.
 * SIMD BVH frustum culling (`frustum_query 0.1.4` via `CullBvh`).
 
-Local lights, cascaded shadows, HDR + ACES tonemapping, reflection probes, mesh LOD, automatic instancing, and Forward+ tile light culling are documented in the [rendering features guide](rendering-features.md).
+All S12–S17 runtime APIs are documented in the [rendering features guide](rendering-features.md).
 
 See the [README](../README.md) for controls, asset formats, and shader recompilation.
 
@@ -125,10 +132,13 @@ What is implemented and running on screen today:
   * Compiled at runtime by the Metal framework via
     `MTLDevice::newLibraryWithSource:options:error:` (`compile_all_msl_libraries`),
     avoiding MoltenVK or external SPIR-V transpiler dependencies.
-  * `all_msl_libraries()` compiles 4 libraries: `quick3d_lit` and
-    `quick3d_skybox` (both active in `render_frame`), plus
-    `quick3d_shadow_depth` and `quick3d_overlay` (compiled and unit-tested,
-    not yet wired into `render_frame`).
+  * Following the Sprint S17 parity sweep (`B-153`), `all_msl_libraries()` compiles **6 MSL libraries**:
+    `quick3d_lit` (including `quick3d_lit_vertex_skinned` for 4-bone GPU skeletal skinning),
+    `quick3d_shadow_depth`, `quick3d_skybox`, `quick3d_overlay`,
+    `quick3d_oit` (`OIT_RESOLVE_MSL`), and `quick3d_post_effects` (`POST_EFFECTS_MSL` for bloom/SSAO/post compute).
+* **S12–S17 `RendererBackend` parity hooks ([`src/backend/metal/mod.rs`](../src/backend/metal/mod.rs))**:
+  * `MetalSurface` implements the runtime configuration hooks for Forward+/Forward3D (`set_forward_plus_enabled`), local-light shadows (`set_local_light_shadows_enabled`), OIT (`set_oit_enabled`), tonemapping/exposure (`set_tonemapping_enabled`, `set_tonemap_mode`, `set_exposure`), post configs (`set_bloom_config`, `set_ssao_config`, `set_fog_config`, `set_fxaa_config`, `set_lut_config`, `set_dof_config`, `set_motion_blur_config`), multi-directional lights (`add_directional_light`), reflection probes (`add_reflection_probe`), decals (`add_decal`), GPU skinning (`set_skin_palette`), morph targets (`set_mesh_morph_targets`, `set_morph_weights`), GI probes (`set_gi_grid_config`, `set_gi_enabled`, `set_gi_intensity`), and particles (`set_particle_emitter_config`, `set_particles_enabled`).
+  * **Verification caveat:** Because Sprint S15–S17 development ran on a Windows host, **macOS `rustc` compilation of `src/backend/metal/` and `macos-latest` GitHub Actions CI execution remain unverified on Windows.** Re-verify with `MTL_DEBUG_LAYER=1 cargo test` on macOS or check the `build-and-test-macos` CI job before releasing macOS changes.
 * **Scene graph, `CullBvh`, and `RenderStats` parity**:
   * `MetalSurface::render_frame` syncs moved mesh matrices, refits `CullBvh`,
     performs SIMD frustum culling (`frustum_query`), and populates `RenderStats`
@@ -185,7 +195,13 @@ What is implemented and running on screen today:
 | MSAA (`4x`/`2x`/`1x`) | Supported | *In progress* | Runs at `1x` (`msaa_samples: 1`); `4x`/`2x` resolve targets not yet wired in `render_frame` |
 | Directional shadow mapping (Poisson PCF) | Supported | *Planned* | `quick3d_shadow_depth` MSL compiles; pass not yet encoded (`shadow_pass_rendered: false`) |
 | Editor overlays (`OverlayBatch`) | Supported | *Planned* | `quick3d_overlay` MSL compiles; `set_overlay_batch` / selection stubs |
-| CI job | Supported (Ubuntu, Windows) | Supported (`macos-latest`) | Headless `cargo check --examples` + `cargo test` in `.github/workflows/ci.yml` |
+| Forward3D / dynamic lights (128–1,024) | Supported | Partial (config hook) | Vulkan: `16×16×16` froxel compute pass + dynamic light SSBO (`Point`/`Spot`/`Rect`/`Tube`). Metal: per-object light lists + `set_forward_plus_enabled` hook (unverified on macOS) |
+| GPU skinning / morph targets | Supported | Partial (MSL + hooks) | Vulkan: `vulkan.vert` + `vulkan_shadow_depth.vert` SSBOs. Metal: `quick3d_lit_vertex_skinned` + `set_skin_palette` / `set_mesh_morph_targets` / `set_morph_weights` hooks (unverified on macOS) |
+| OIT, bloom, SSAO, fog, FXAA, LUT, DoF, motion blur | Supported | Partial (MSL + hooks) | Vulkan: compute compositor chain (`PostPass`). Metal: `OIT_RESOLVE_MSL` + `POST_EFFECTS_MSL` libraries + S12–S17 config hooks (unverified on macOS) |
+| GI SH L2 probes & GPU particles | Supported | Partial (config hooks) | Vulkan: `gi_probe_update*.comp` + `particle_update.comp`/indirect draw. Metal: `set_gi_*` & `set_particle*` hooks (unverified on macOS) |
+| Multi-draw indirect & Hi-Z occlusion culling | Supported | *Planned* | Vulkan: `gpu_frustum_cull.comp` + `hiz_downsample.comp` (`CullBvh::collect_visible_with_hiz`) |
+| `MAX_FRAMES_IN_FLIGHT = 2` overlap | Supported | Supported (3 rings) | Vulkan: double-buffered render/post targets (+6.8% FPS: 440.0 → 470.0 FPS). Metal: `METAL_FRAMES_IN_FLIGHT = 3` command/uniform rings |
+| CI job | Supported (Ubuntu, Windows) | *Unverified on Windows* (`macos-latest`) | Headless `cargo check --examples` + `cargo test` in `.github/workflows/ci.yml`; S15–S17 Metal edits not yet compiled on macOS |
 
 ---
 
@@ -201,11 +217,16 @@ built and verified by [`.github/workflows/wasm.yml`](../.github/workflows/wasm.y
   (`ash`, `ash-window`, `winit`, `raw-window-handle`) behind the default
   `native-gpu` feature. Passing `--no-default-features` excludes them from the
   `wasm32` dependency graph.
-* Portable CPU-side modules (`camera`, `common`, `dbloader`, `objloader`,
-  `scene`, `scenegraph`, `shader`) compile on `wasm32`, and
-  [`src/renderer/wasm.rs`](../src/renderer/wasm.rs) exposes the WASM-safe
+* Portable CPU-side modules (`camera`, `common`, `culling`, `dbloader`, `gi`,
+  `objloader`, `particles`, `scene`, `scenegraph`, `shader`) compile on `wasm32`,
+  and [`src/renderer/wasm.rs`](../src/renderer/wasm.rs) exposes the WASM-safe
   `renderer` types (`OverlayBatch`, `RenderStats`, `RendererError`,
-  `fit_directional_shadow_matrix`).
+  `TonemapMode`, `BloomConfig`, `SsaoConfig`, `FxaaConfig`, `FogConfig`,
+  `PostPass`, `fit_directional_shadow_matrix`).
+* S15–S17 CPU math/data types (expanded `Camera` API, `TerrainQuadtree`/`TerrainSplatMap`,
+  `culling` indirect/Hi-Z helpers, `gi::ShL2`/`GiProbeGrid`, and
+  `particles::ParticleSystem`) are portable; GPU rendering passes remain no-ops
+  until the planned WebGPU/WebGL2 backend (Sprint S18).
 * Enabling `--features wasm-export` pulls in `wasm-bindgen`, `js-sys`,
   `web-sys`, and `console_error_panic_hook` for the `wasm_triangle` `cdylib`
   example ([`examples-wasm/src/lib.rs`](../examples-wasm/src/lib.rs)).

@@ -7,8 +7,10 @@ pub mod animation;
 pub mod skin;
 
 pub use self::animation::{
-    GltfAnimationChannel, GltfAnimationClip, GltfAnimationPath, GltfAnimationPlayer,
-    GltfAnimationSampler, GltfInterpolation,
+    blend_trs, blend_trs_additive, blend_trs_with_mode, nlerp_quat, slerp_quat,
+    AnimationBlendMode, AnimationCrossfade, AnimationLayer, GltfAnimationChannel,
+    GltfAnimationClip, GltfAnimationPath, GltfAnimationPlayer, GltfAnimationSampler,
+    GltfInterpolation, RotationBlendMode, TrsTransform,
 };
 pub use self::skin::{GltfMeshSkin, GltfSkin};
 
@@ -84,6 +86,10 @@ pub struct GltfModel {
     /// Per-mesh skinning data parallel to `scene.meshes`.
     /// `Some(...)` when the mesh primitive has `JOINTS_0`/`WEIGHTS_0` bound to a skin.
     pub mesh_skins: Vec<Option<GltfMeshSkin>>,
+    /// Per-mesh morph targets (blend shapes) parallel to `scene.meshes` (`B-158`).
+    pub mesh_morph_targets: Vec<Vec<crate::common::MorphTarget>>,
+    /// Default morph target weights per mesh parallel to `scene.meshes` (`B-158`).
+    pub mesh_morph_weights: Vec<Vec<f32>>,
 }
 
 #[cfg(feature = "format-gltf")]
@@ -121,6 +127,37 @@ impl GltfModel {
     ) -> Option<Vec<glam::Mat4>> {
         let mesh_skin = self.mesh_skins.get(mesh_index)?.as_ref()?;
         self.compute_skin_matrices(mesh_skin.skin_index, graph, mesh_skin.mesh_node)
+    }
+
+    /// Return the morph targets for `scene.meshes[mesh_index]`, if any (`B-158`).
+    pub fn mesh_morph_targets(&self, mesh_index: usize) -> &[crate::common::MorphTarget] {
+        self.mesh_morph_targets
+            .get(mesh_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Return the default morph target weights for `scene.meshes[mesh_index]`, if any (`B-158`).
+    pub fn mesh_morph_weights(&self, mesh_index: usize) -> &[f32] {
+        self.mesh_morph_weights
+            .get(mesh_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Evaluate CPU-morphed vertices for `scene.meshes[mesh_index]` using explicit `weights` (`B-158`).
+    pub fn evaluate_morph_mesh(
+        &self,
+        mesh_index: usize,
+        weights: &[f32],
+    ) -> Option<Vec<crate::common::Vertex8f32>> {
+        let mesh = self.scene.meshes.get(mesh_index)?;
+        let targets = self.mesh_morph_targets(mesh_index);
+        Some(crate::common::apply_morph_targets_cpu(
+            &mesh.vertices,
+            targets,
+            weights,
+        ))
     }
 }
 #[cfg(feature = "format-gltf")]
@@ -246,12 +283,96 @@ fn decode_gltf_data_uri(uri: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "format-gltf")]
+fn read_gltf_morph_targets(
+    primitive: &gltf::Primitive,
+    buffers: &[Vec<u8>],
+    vertex_count: usize,
+    target_names: &[String],
+    default_weights: &[f32],
+) -> Result<(Vec<crate::common::MorphTarget>, Vec<f32>), String> {
+    use crate::common::{MorphTarget, MorphTargetDelta};
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let mut targets = Vec::new();
+    let mut weights = Vec::new();
+    for (t_idx, (pos_opt, norm_opt, tan_opt)) in reader.read_morph_targets().enumerate() {
+        let pos_deltas: Vec<[f32; 3]> = pos_opt
+            .map(|it| it.collect())
+            .unwrap_or_else(|| vec![[0.0; 3]; vertex_count]);
+        let norm_deltas: Vec<[f32; 3]> = norm_opt
+            .map(|it| it.collect())
+            .unwrap_or_else(|| vec![[0.0; 3]; vertex_count]);
+        let tan_deltas: Vec<[f32; 3]> = tan_opt
+            .map(|it| it.collect())
+            .unwrap_or_else(|| vec![[0.0; 3]; vertex_count]);
+        if pos_deltas.len() != vertex_count
+            || norm_deltas.len() != vertex_count
+            || tan_deltas.len() != vertex_count
+        {
+            return Err(format!(
+                "glTF morph target {} delta count mismatch (expected {}, got pos={}, norm={}, tan={})",
+                t_idx,
+                vertex_count,
+                pos_deltas.len(),
+                norm_deltas.len(),
+                tan_deltas.len()
+            ));
+        }
+        let mut deltas = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            deltas.push(MorphTargetDelta {
+                position: pos_deltas[i],
+                normal: norm_deltas[i],
+                tangent: tan_deltas[i],
+            });
+        }
+        let name = target_names
+            .get(t_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("morph_target_{}", t_idx));
+        let default_weight = default_weights.get(t_idx).copied().unwrap_or(0.0);
+        targets.push(MorphTarget {
+            name,
+            deltas,
+            default_weight: if default_weight.is_finite() {
+                default_weight
+            } else {
+                0.0
+            },
+        });
+        weights.push(if default_weight.is_finite() {
+            default_weight
+        } else {
+            0.0
+        });
+    }
+    Ok((targets, weights))
+}
+
+#[cfg(feature = "format-gltf")]
+fn extract_gltf_target_names(_mesh: &gltf::Mesh) -> Vec<String> {
+    // glTF `extras` parsing requires the optional `gltf/extras` + `serde_json` features;
+    // return empty so targets receive deterministic `morph_target_{index}` names.
+    Vec::new()
+}
+
+#[cfg(feature = "format-gltf")]
+type ImportedGltfPrimitive = (
+    Vec<crate::common::Vertex8f32>,
+    Vec<u32>,
+    Option<GltfMeshSkin>,
+    Vec<crate::common::MorphTarget>,
+    Vec<f32>,
+);
+
+#[cfg(feature = "format-gltf")]
 fn read_gltf_primitive(
     primitive: &gltf::Primitive,
     buffers: &[Vec<u8>],
     skin_info: Option<(usize, usize)>,
     mesh_node: Option<usize>,
-) -> Result<Option<(Vec<crate::common::Vertex8f32>, Vec<u32>, Option<GltfMeshSkin>)>, String> {
+    target_names: &[String],
+    default_weights: &[f32],
+) -> Result<Option<ImportedGltfPrimitive>, String> {
     use crate::common::Vertex8f32;
 
     if primitive.mode() != gltf::mesh::Mode::Triangles {
@@ -333,6 +454,14 @@ fn read_gltf_primitive(
         }
     };
 
+    let (morph_targets, morph_weights) = read_gltf_morph_targets(
+        primitive,
+        buffers,
+        positions.len(),
+        target_names,
+        default_weights,
+    )?;
+
     let mut vertices = Vec::with_capacity(positions.len());
     for i in 0..positions.len() {
         vertices.push(Vertex8f32 {
@@ -341,7 +470,13 @@ fn read_gltf_primitive(
             texcoord: texcoords[i],
         });
     }
-    Ok(Some((vertices, indices, mesh_skin)))
+    Ok(Some((
+        vertices,
+        indices,
+        mesh_skin,
+        morph_targets,
+        morph_weights,
+    )))
 }
 
 /// Material properties taken from a glTF PBR metallic-roughness material.
@@ -434,6 +569,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
     let mut scene_materials = Vec::new();
     let mut scene_meshes = Vec::new();
     let mut mesh_skins: Vec<Option<GltfMeshSkin>> = Vec::new();
+    let mut mesh_morph_targets: Vec<Vec<crate::common::MorphTarget>> = Vec::new();
+    let mut mesh_morph_weights: Vec<Vec<f32>> = Vec::new();
     let skin_joint_counts: Vec<usize> = doc.skins().map(|s| s.joints().count()).collect();
     let mut nodes = vec![None; doc.nodes().count()];
     let mut graph = SceneGraph::new();
@@ -450,6 +587,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
         scene_materials: &mut Vec<crate::common::Material>,
         scene_meshes: &mut Vec<crate::common::Mesh>,
         mesh_skins: &mut Vec<Option<GltfMeshSkin>>,
+        mesh_morph_targets: &mut Vec<Vec<crate::common::MorphTarget>>,
+        mesh_morph_weights: &mut Vec<Vec<f32>>,
         skin_joint_counts: &[usize],
     ) -> Result<(), String> {
         let mut out = SceneGraphNode::new(gltf_node_name(&node));
@@ -460,9 +599,23 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
             let idx = s.index();
             skin_joint_counts.get(idx).map(|&count| (idx, count))
         });
+        let (target_names, default_weights) = match node.mesh() {
+            Some(ref m) => (
+                extract_gltf_target_names(m),
+                m.weights().unwrap_or(&[]).to_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         for primitive in node.mesh().into_iter().flat_map(|mesh| mesh.primitives()) {
-            let Some((vertices, indices, mesh_skin)) =
-                read_gltf_primitive(&primitive, buffers, skin_info, Some(node_id))?
+            let Some((vertices, indices, mesh_skin, morph_targets, morph_weights)) =
+                read_gltf_primitive(
+                    &primitive,
+                    buffers,
+                    skin_info,
+                    Some(node_id),
+                    &target_names,
+                    &default_weights,
+                )?
             else {
                 continue;
             };
@@ -502,6 +655,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
                 matrix: RefCell::new(glam::Mat4::IDENTITY),
             });
             mesh_skins.push(mesh_skin);
+            mesh_morph_targets.push(morph_targets);
+            mesh_morph_weights.push(morph_weights);
             let mut mesh_node = SceneGraphNode::new(name);
             mesh_node.mesh_index = Some(mesh_index);
             mesh_node.local_center = bounds.center;
@@ -519,6 +674,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
                 scene_materials,
                 scene_meshes,
                 mesh_skins,
+                mesh_morph_targets,
+                mesh_morph_weights,
                 skin_joint_counts,
             )?;
         }
@@ -551,6 +708,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
             &mut scene_materials,
             &mut scene_meshes,
             &mut mesh_skins,
+            &mut mesh_morph_targets,
+            &mut mesh_morph_weights,
             &skin_joint_counts,
         )?;
     }
@@ -562,6 +721,8 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
         animations,
         skins,
         mesh_skins,
+        mesh_morph_targets,
+        mesh_morph_weights,
         scene: crate::scene::Scene {
             materials: scene_materials,
             meshes: scene_meshes,

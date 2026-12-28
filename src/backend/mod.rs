@@ -274,7 +274,59 @@ pub(crate) trait RendererBackend {
         0
     }
     fn set_decals_enabled(&mut self, _enabled: bool) {}
+    /// Returns whether clustered decal evaluation is enabled.
     fn is_decals_enabled(&self) -> bool {
+        false
+    }
+    /// Configure the SH L2 Global Illumination probe volume (B-157).
+    fn set_gi_grid_config(&mut self, _config: crate::gi::GiProbeGridConfig) {}
+    /// Returns the active SH L2 Global Illumination probe volume configuration (B-157).
+    fn gi_grid_config(&self) -> crate::gi::GiProbeGridConfig {
+        crate::gi::GiProbeGridConfig::default()
+    }
+    /// Bake/update SH L2 Global Illumination probes from the current lighting (B-157).
+    fn bake_gi_probes(&mut self) -> Result<(), RendererError> {
+        Ok(())
+    }
+    /// Enable or disable indirect diffuse GI sampling (B-157).
+    fn set_gi_enabled(&mut self, _enabled: bool) {}
+    /// Returns whether indirect diffuse GI sampling is enabled (B-157).
+    fn is_gi_enabled(&self) -> bool {
+        false
+    }
+    /// Set indirect diffuse GI intensity multiplier (B-157).
+    fn set_gi_intensity(&mut self, _intensity: f32) {}
+    /// Returns the total number of probes in the active GI probe volume (B-157).
+    fn gi_probe_count(&self) -> usize {
+        0
+    }
+    /// Add a GPU particle emitter (B-152).
+    fn add_particle_emitter(
+        &mut self,
+        _config: crate::particles::ParticleEmitterConfig,
+    ) -> Option<crate::particles::ParticleEmitterId> {
+        None
+    }
+    /// Remove a GPU particle emitter (B-152).
+    fn remove_particle_emitter(&mut self, _id: crate::particles::ParticleEmitterId) -> bool {
+        false
+    }
+    /// Update a live GPU particle emitter's configuration (B-152).
+    fn set_particle_emitter_config(
+        &mut self,
+        _id: crate::particles::ParticleEmitterId,
+        _config: crate::particles::ParticleEmitterConfig,
+    ) -> bool {
+        false
+    }
+    /// Number of live GPU particle emitters (B-152).
+    fn particle_emitter_count(&self) -> usize {
+        0
+    }
+    /// Enable or disable global GPU particle simulation and rendering (B-152).
+    fn set_particles_enabled(&mut self, _enabled: bool) {}
+    /// Returns whether GPU particle simulation and rendering are enabled (B-152).
+    fn is_particles_enabled(&self) -> bool {
         false
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -377,6 +429,25 @@ pub(crate) trait RendererBackend {
 
     /// Associate a mesh slot with a skin palette index (defaults to `0`; `B-096`).
     fn set_mesh_skin_index(&mut self, _slot_idx: usize, _skin_index: usize) {}
+
+    /// Upload or replace morph targets (blend shapes) for a mesh slot (`B-158`).
+    /// Passing an empty slice clears morph targets and reverts to the fast path.
+    fn set_mesh_morph_targets(
+        &mut self,
+        _slot_idx: usize,
+        _targets: &[crate::common::MorphTarget],
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+
+    /// Set runtime morph target weights for a mesh slot (`B-158`).
+    fn set_morph_weights(
+        &mut self,
+        _slot_idx: usize,
+        _weights: &[f32],
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn render_frame(

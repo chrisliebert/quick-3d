@@ -776,8 +776,34 @@ pub struct MetalSurface {
     blended_scratch: Vec<(f32, usize)>,
     /// Per-mesh 4-bone skeletal skinning influences (parity hook for B-064 / B-096).
     mesh_skin_influences: Vec<Vec<crate::common::VertexSkinInfluence>>,
+    /// Per-mesh skin palette index (B-096).
+    mesh_skin_indices: Vec<usize>,
     /// Per-skin joint matrix palettes (`inverse(mesh_world) * joint_world * IBM`).
     skin_palettes: Vec<Vec<Mat4>>,
+    /// Per-mesh morph target definitions and runtime weights (B-158 parity).
+    mesh_morph_targets: Vec<Vec<crate::common::MorphTarget>>,
+    mesh_morph_weights: Vec<Vec<f32>>,
+    /// Local point/spot shadow toggle (B-089 parity).
+    local_light_shadows_enabled: bool,
+    /// Post-processing parity configs (B-144).
+    lut_config: crate::renderer::LutConfig,
+    dof_config: crate::renderer::DepthOfFieldConfig,
+    motion_blur_config: crate::renderer::MotionBlurConfig,
+    /// Oriented-box decal registry parity (B-156).
+    decal_table: crate::renderer::DecalTable,
+    decals_enabled: bool,
+    /// Reflection probe metadata parity (B-087 / B-137).
+    reflection_probes: Vec<(
+        crate::renderer::ReflectionProbeId,
+        glam::Vec3,
+        f32,
+        Option<(glam::Vec3, glam::Vec3)>,
+    )>,
+    next_reflection_probe_id: usize,
+    /// Portable SH L2 GI probe grid parity (B-157).
+    gi_grid: crate::gi::GiProbeGrid,
+    /// Portable GPU particle emitter registry parity (B-152).
+    particle_system: crate::particles::ParticleSystem,
     draws_scratch: Vec<MetalFrameDraw>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
@@ -841,7 +867,22 @@ impl MetalSurface {
             opaque_scratch: Vec::new(),
             blended_scratch: Vec::new(),
             mesh_skin_influences: Vec::new(),
+            mesh_skin_indices: Vec::new(),
             skin_palettes: Vec::new(),
+            mesh_morph_targets: Vec::new(),
+            mesh_morph_weights: Vec::new(),
+            local_light_shadows_enabled: true,
+            lut_config: crate::renderer::LutConfig::default(),
+            dof_config: crate::renderer::DepthOfFieldConfig::default(),
+            motion_blur_config: crate::renderer::MotionBlurConfig::default(),
+            decal_table: crate::renderer::DecalTable::with_capacity(
+                crate::renderer::DEFAULT_DECAL_CAPACITY,
+            ),
+            decals_enabled: true,
+            reflection_probes: Vec::new(),
+            next_reflection_probe_id: 0,
+            gi_grid: crate::gi::GiProbeGrid::default(),
+            particle_system: crate::particles::ParticleSystem::new(),
             draws_scratch: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
@@ -1090,6 +1131,14 @@ impl RendererBackend for MetalSurface {
         self.pipeline.forward_plus_enabled
     }
 
+    fn set_local_light_shadows_enabled(&mut self, enabled: bool) {
+        self.local_light_shadows_enabled = enabled;
+    }
+
+    fn is_local_light_shadows_enabled(&self) -> bool {
+        self.local_light_shadows_enabled
+    }
+
     fn set_shadow_cascades(&mut self, cascades: u32) {
         self.pipeline.shadow_cascades =
             cascades.clamp(1, crate::renderer::MAX_SHADOW_CASCADES as u32);
@@ -1168,6 +1217,30 @@ impl RendererBackend for MetalSurface {
         self.pipeline.fxaa_config
     }
 
+    fn set_lut_config(&mut self, config: crate::renderer::LutConfig) {
+        self.lut_config = config;
+    }
+
+    fn lut_config(&self) -> crate::renderer::LutConfig {
+        self.lut_config
+    }
+
+    fn set_dof_config(&mut self, config: crate::renderer::DepthOfFieldConfig) {
+        self.dof_config = config;
+    }
+
+    fn dof_config(&self) -> crate::renderer::DepthOfFieldConfig {
+        self.dof_config
+    }
+
+    fn set_motion_blur_config(&mut self, config: crate::renderer::MotionBlurConfig) {
+        self.motion_blur_config = config;
+    }
+
+    fn motion_blur_config(&self) -> crate::renderer::MotionBlurConfig {
+        self.motion_blur_config
+    }
+
     fn set_post_chain(&mut self, chain: &[crate::renderer::PassNode]) {
         self.post_chain = crate::renderer::normalize_post_chain(chain);
     }
@@ -1214,6 +1287,195 @@ impl RendererBackend for MetalSurface {
         }
         self.skin_palettes[skin_index] = matrices.to_vec();
         Ok(())
+    }
+
+    fn set_mesh_skin_index(&mut self, slot_idx: usize, skin_index: usize) {
+        if self.mesh_skin_indices.len() <= slot_idx {
+            self.mesh_skin_indices.resize(slot_idx + 1, 0);
+        }
+        self.mesh_skin_indices[slot_idx] = skin_index;
+    }
+
+    fn set_mesh_morph_targets(
+        &mut self,
+        slot_idx: usize,
+        targets: &[crate::common::MorphTarget],
+    ) -> Result<(), RendererError> {
+        if self.mesh_morph_targets.len() <= slot_idx {
+            self.mesh_morph_targets.resize_with(slot_idx + 1, Vec::new);
+        }
+        if self.mesh_morph_weights.len() <= slot_idx {
+            self.mesh_morph_weights.resize_with(slot_idx + 1, Vec::new);
+        }
+        self.mesh_morph_targets[slot_idx] = targets.to_vec();
+        self.mesh_morph_weights[slot_idx] = targets.iter().map(|t| t.default_weight).collect();
+        Ok(())
+    }
+
+    fn set_morph_weights(
+        &mut self,
+        slot_idx: usize,
+        weights: &[f32],
+    ) -> Result<(), RendererError> {
+        if self.mesh_morph_weights.len() <= slot_idx {
+            self.mesh_morph_weights.resize_with(slot_idx + 1, Vec::new);
+        }
+        self.mesh_morph_weights[slot_idx] = weights.to_vec();
+        Ok(())
+    }
+
+    fn add_reflection_probe(
+        &mut self,
+        position: glam::Vec3,
+        radius: f32,
+    ) -> Result<crate::renderer::ReflectionProbeId, RendererError> {
+        let id = crate::renderer::ReflectionProbeId(self.next_reflection_probe_id);
+        self.next_reflection_probe_id = self.next_reflection_probe_id.saturating_add(1);
+        self.reflection_probes.push((id, position, radius.max(0.0), None));
+        Ok(id)
+    }
+
+    fn remove_reflection_probe(&mut self, id: crate::renderer::ReflectionProbeId) -> bool {
+        let before = self.reflection_probes.len();
+        self.reflection_probes.retain(|(pid, _, _, _)| *pid != id);
+        self.reflection_probes.len() != before
+    }
+
+    fn set_reflection_probe_bounds(
+        &mut self,
+        id: crate::renderer::ReflectionProbeId,
+        aabb_min: glam::Vec3,
+        aabb_max: glam::Vec3,
+    ) -> bool {
+        for (pid, _, _, bounds) in &mut self.reflection_probes {
+            if *pid == id {
+                *bounds = Some((aabb_min, aabb_max));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reflection_probe_bounds(
+        &self,
+        id: crate::renderer::ReflectionProbeId,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        self.reflection_probes
+            .iter()
+            .find(|(pid, _, _, _)| *pid == id)
+            .and_then(|(_, _, _, bounds)| *bounds)
+    }
+
+    fn add_decal(&mut self, desc: crate::renderer::DecalDesc) -> Option<crate::renderer::DecalId> {
+        self.decal_table.add(desc)
+    }
+
+    fn remove_decal(&mut self, id: crate::renderer::DecalId) -> bool {
+        self.decal_table.remove(id)
+    }
+
+    fn set_decal_transform(&mut self, id: crate::renderer::DecalId, transform: Mat4) -> bool {
+        self.decal_table.set_transform(id, transform)
+    }
+
+    fn decal_count(&self) -> usize {
+        self.decal_table.len()
+    }
+
+    fn set_decals_enabled(&mut self, enabled: bool) {
+        self.decals_enabled = enabled;
+    }
+
+    fn is_decals_enabled(&self) -> bool {
+        self.decals_enabled
+    }
+
+    fn set_gi_grid_config(&mut self, config: crate::gi::GiProbeGridConfig) {
+        self.gi_grid.resize(config);
+    }
+
+    fn gi_grid_config(&self) -> crate::gi::GiProbeGridConfig {
+        self.gi_grid.config.clone()
+    }
+
+    fn bake_gi_probes(&mut self) -> Result<(), RendererError> {
+        let (sun_dir, sun_color, sun_intensity) = self
+            .pipeline
+            .dir_light_table
+            .entries()
+            .into_iter()
+            .next()
+            .map(|(_, l)| (l.direction, l.color, l.intensity))
+            .unwrap_or((glam::Vec3::new(0.3, 0.8, 0.4).normalize(), [1.0, 0.96, 0.88], 2.5));
+        let local_lights: Vec<(glam::Vec3, [f32; 3], f32, f32)> = self
+            .pipeline
+            .light_table
+            .lights
+            .iter()
+            .flatten()
+            .map(|l| (l.position, l.color, l.intensity, l.range))
+            .collect();
+        self.gi_grid.bake_analytical(
+            [0.45, 0.62, 0.85],
+            [0.28, 0.25, 0.21],
+            sun_dir,
+            sun_color,
+            sun_intensity,
+            &local_lights,
+            0.0,
+        );
+        Ok(())
+    }
+
+    fn set_gi_enabled(&mut self, enabled: bool) {
+        self.gi_grid.config.enabled = enabled;
+    }
+
+    fn is_gi_enabled(&self) -> bool {
+        self.gi_grid.config.enabled
+    }
+
+    fn set_gi_intensity(&mut self, intensity: f32) {
+        self.gi_grid.config.intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn gi_probe_count(&self) -> usize {
+        self.gi_grid.probe_count()
+    }
+
+    fn add_particle_emitter(
+        &mut self,
+        config: crate::particles::ParticleEmitterConfig,
+    ) -> Option<crate::particles::ParticleEmitterId> {
+        self.particle_system.add_emitter(config)
+    }
+
+    fn remove_particle_emitter(&mut self, id: crate::particles::ParticleEmitterId) -> bool {
+        self.particle_system.remove_emitter(id)
+    }
+
+    fn set_particle_emitter_config(
+        &mut self,
+        id: crate::particles::ParticleEmitterId,
+        config: crate::particles::ParticleEmitterConfig,
+    ) -> bool {
+        self.particle_system.set_emitter_config(id, config)
+    }
+
+    fn particle_emitter_count(&self) -> usize {
+        self.particle_system.emitter_count()
+    }
+
+    fn set_particles_enabled(&mut self, enabled: bool) {
+        self.particle_system.set_enabled(enabled);
+    }
+
+    fn is_particles_enabled(&self) -> bool {
+        self.particle_system.is_enabled()
     }
 
     fn add_light(&mut self, light: crate::renderer::Light) -> Option<usize> {
@@ -2413,16 +2675,21 @@ mod device_runtime_tests {
         // headlessly (compile errors surface as Err, never a trap).
         let mut pipeline = MetalCommandPipeline::new_detached().unwrap();
         let count = pipeline.compile_all_msl_libraries().unwrap();
-        assert_eq!(count, 4);
-        assert_eq!(pipeline.compiled_library_count(), 4);
+        assert_eq!(count, 6);
+        assert_eq!(pipeline.compiled_library_count(), 6);
         // Each library exports its expected entry point(s).
         assert!(pipeline.function("quick3d_lit_vertex").is_some());
+        assert!(pipeline.function("quick3d_lit_vertex_skinned").is_some());
         assert!(pipeline.function("quick3d_lit_fragment").is_some());
         assert!(pipeline.function("quick3d_shadow_depth_vertex").is_some());
         assert!(pipeline.function("quick3d_skybox_vertex").is_some());
         assert!(pipeline.function("quick3d_skybox_fragment").is_some());
         assert!(pipeline.function("quick3d_overlay_vertex").is_some());
         assert!(pipeline.function("quick3d_overlay_fragment").is_some());
+        assert!(pipeline.function("quick3d_oit_fullscreen_vertex").is_some());
+        assert!(pipeline.function("quick3d_oit_resolve_fragment").is_some());
+        assert!(pipeline.function("quick3d_bloom_downsample").is_some());
+        assert!(pipeline.function("quick3d_ssao_resolve").is_some());
         assert!(pipeline.function("no_such_function_xyz").is_none());
     }
 

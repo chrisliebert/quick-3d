@@ -969,7 +969,7 @@ impl DecalBlendMode {
     }
 }
 
-/// GPU-ready oriented box decal record uploaded to the dynamic `DecalBuffer` SSBO (176 bytes, std430).
+/// GPU-ready oriented box decal record uploaded to the dynamic `DecalBuffer` SSBO (192 bytes, std430).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct DecalUniforms {
@@ -2044,6 +2044,68 @@ pub fn encode_skin_push_cols(
         }
     }
     base_normal_cols
+}
+
+/// std430-aligned per-vertex morph target delta uploaded to the Vulkan SSBO (`B-158`).
+///
+/// Size is 48 bytes (16-byte aligned, zero padding).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuMorphDelta {
+    /// xyz = position delta, w = reserved
+    pub position: [f32; 4],
+    /// xyz = normal delta, w = reserved
+    pub normal: [f32; 4],
+    /// xyz = tangent delta, w = reserved
+    pub tangent: [f32; 4],
+}
+
+impl From<crate::common::MorphTargetDelta> for GpuMorphDelta {
+    #[inline]
+    fn from(d: crate::common::MorphTargetDelta) -> Self {
+        Self {
+            position: [d.position[0], d.position[1], d.position[2], 0.0],
+            normal: [d.normal[0], d.normal[1], d.normal[2], 0.0],
+            tangent: [d.tangent[0], d.tangent[1], d.tangent[2], 0.0],
+        }
+    }
+}
+
+/// std140-aligned per-mesh morph dispatch parameters bound via `UNIFORM_BUFFER_DYNAMIC` (`B-158`).
+///
+/// Size is 32 bytes; each mesh slot in the buffer is padded to
+/// `minUniformBufferOffsetAlignment`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuMorphParams {
+    /// x = target_count (0 disables morphing), y = vertex_count, z = base_vertex, w = delta_base
+    pub params: [u32; 4],
+    /// x = weight_base, yzw = reserved
+    pub extra: [u32; 4],
+}
+
+/// Pack a slice of [`crate::common::MorphTarget`]s into a flat target-major
+/// [`GpuMorphDelta`] array (`target_index * vertex_count + vertex_index`).
+pub fn pack_morph_deltas(targets: &[crate::common::MorphTarget]) -> (Vec<GpuMorphDelta>, u32, u32) {
+    let target_count = targets.len();
+    let vertex_count = targets
+        .first()
+        .map(|t| t.deltas.len())
+        .unwrap_or(0);
+    if target_count == 0 || vertex_count == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let mut out = Vec::with_capacity(target_count * vertex_count);
+    for target in targets {
+        let len = target.deltas.len().min(vertex_count);
+        for d in &target.deltas[..len] {
+            out.push(GpuMorphDelta::from(*d));
+        }
+        for _ in len..vertex_count {
+            out.push(GpuMorphDelta::default());
+        }
+    }
+    (out, target_count as u32, vertex_count as u32)
 }
 
 pub(crate) struct SceneGpuInit {

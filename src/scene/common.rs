@@ -723,6 +723,140 @@ pub fn skin_mesh_vertices(
     out
 }
 
+/// Per-vertex morph target (blend shape) delta vector for one vertex (`B-158`).
+///
+/// Kept separate from `Vertex8f32` / `VertexPbr` and `Mesh` so legacy
+/// `.bin`/`.bin.gz`/`Q3D2`/`Q3D3` wire formats remain untouched.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+pub struct MorphTargetDelta {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 3],
+}
+
+/// One morph target (blend shape) storing per-vertex deltas parallel to a mesh's vertices (`B-158`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MorphTarget {
+    pub name: String,
+    pub deltas: Vec<MorphTargetDelta>,
+    #[serde(default)]
+    pub default_weight: f32,
+}
+
+impl MorphTarget {
+    /// Construct a morph target with default weight `0.0`.
+    pub fn new(name: impl Into<String>, deltas: Vec<MorphTargetDelta>) -> Self {
+        Self {
+            name: name.into(),
+            deltas,
+            default_weight: 0.0,
+        }
+    }
+}
+
+/// Runtime blend-shape weight vector for a mesh (`B-158`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MorphWeights {
+    pub weights: Vec<f32>,
+}
+
+/// Pure CPU reference morph target accumulator for [`Vertex8f32`] geometry (`B-158`).
+///
+/// Matches the GPU vertex shader order (applied before skeletal skinning):
+/// `p' = p + sum(w_t * dp_t)`, `n' = normalize(n + sum(w_t * dn_t))`.
+/// Targets with non-finite or negligible (`|w| <= 1e-6`) weights are skipped.
+pub fn apply_morph_targets_cpu(
+    vertices: &[Vertex8f32],
+    targets: &[MorphTarget],
+    weights: &[f32],
+) -> Vec<Vertex8f32> {
+    let mut out = vertices.to_vec();
+    if targets.is_empty() || weights.is_empty() {
+        return out;
+    }
+    let mut norm_deltas = vec![Vec3::ZERO; out.len()];
+    let mut norm_touched = vec![false; out.len()];
+    for (target, &weight) in targets.iter().zip(weights.iter()) {
+        if !weight.is_finite() || weight.abs() <= 1e-6 {
+            continue;
+        }
+        for (i, (v, d)) in out.iter_mut().zip(target.deltas.iter()).enumerate() {
+            v.position[0] += d.position[0] * weight;
+            v.position[1] += d.position[1] * weight;
+            v.position[2] += d.position[2] * weight;
+            let dn = Vec3::from(d.normal);
+            if dn.length_squared() > 0.0 {
+                norm_deltas[i] += dn * weight;
+                norm_touched[i] = true;
+            }
+        }
+    }
+    for (i, v) in out.iter_mut().enumerate() {
+        if norm_touched[i] {
+            let n = Vec3::from(v.normal) + norm_deltas[i];
+            if n.is_finite() && n.length_squared() > 1e-12 {
+                v.normal = n.normalize().to_array();
+            }
+        }
+    }
+    out
+}
+
+/// Pure CPU reference morph target accumulator including tangent deltas (`B-158`).
+pub fn apply_morph_targets_pbr_cpu(
+    vertices: &[VertexPbr],
+    targets: &[MorphTarget],
+    weights: &[f32],
+) -> Vec<VertexPbr> {
+    let mut out = vertices.to_vec();
+    if targets.is_empty() || weights.is_empty() {
+        return out;
+    }
+    let mut norm_deltas = vec![Vec3::ZERO; out.len()];
+    let mut tan_deltas = vec![Vec3::ZERO; out.len()];
+    let mut norm_touched = vec![false; out.len()];
+    let mut tan_touched = vec![false; out.len()];
+    for (target, &weight) in targets.iter().zip(weights.iter()) {
+        if !weight.is_finite() || weight.abs() <= 1e-6 {
+            continue;
+        }
+        for (i, (v, d)) in out.iter_mut().zip(target.deltas.iter()).enumerate() {
+            v.position[0] += d.position[0] * weight;
+            v.position[1] += d.position[1] * weight;
+            v.position[2] += d.position[2] * weight;
+            let dn = Vec3::from(d.normal);
+            if dn.length_squared() > 0.0 {
+                norm_deltas[i] += dn * weight;
+                norm_touched[i] = true;
+            }
+            let dt = Vec3::from(d.tangent);
+            if dt.length_squared() > 0.0 {
+                tan_deltas[i] += dt * weight;
+                tan_touched[i] = true;
+            }
+        }
+    }
+    for (i, v) in out.iter_mut().enumerate() {
+        if norm_touched[i] {
+            let n = Vec3::from(v.normal) + norm_deltas[i];
+            if n.is_finite() && n.length_squared() > 1e-12 {
+                v.normal = n.normalize().to_array();
+            }
+        }
+        if tan_touched[i] {
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]) + tan_deltas[i];
+            if t.is_finite() && t.length_squared() > 1e-12 {
+                let tn = t.normalize();
+                v.tangent[0] = tn.x;
+                v.tangent[1] = tn.y;
+                v.tangent[2] = tn.z;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod test_serde {
     use std::fmt;

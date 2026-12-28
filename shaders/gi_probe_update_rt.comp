@@ -1,0 +1,172 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Ray-query dynamic GI irradiance probe update pass (B-157).
+// Dispatched only when Vulkan KHR_ray_query / acceleration structures are active.
+// Traces Fibonacci-sphere rays against the live TLAS to attenuate occluded sky/sun
+// directions and approximate single-bounce diffuse indirect illumination.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+const float SH_C0 = 0.28209479;
+const float SH_C1 = 0.48860251;
+const float SH_C2_0 = 1.09254843;
+const float SH_C2_1 = 0.31539157;
+const float SH_C2_2 = 0.54627422;
+
+struct GiProbe {
+    vec4 coeffs[9];
+};
+
+struct LightUniforms {
+    vec4 position;
+    vec4 color;
+    vec4 direction;
+    vec4 spot;
+};
+
+layout(std140, set = 0, binding = 0) uniform GiUniforms {
+    vec4 originSpacingX;
+    vec4 spacingYzBiasHyst;
+    uvec4 dimensions;
+    vec4 params;
+} gi;
+
+layout(std430, set = 0, binding = 1) buffer GiProbeBuffer {
+    GiProbe probes[];
+} giProbes;
+
+layout(std430, set = 0, binding = 2) readonly buffer LightBuffer {
+    LightUniforms lights[];
+} lightBuffer;
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(push_constant) uniform GiPushConstants {
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyColor;
+    vec4 groundColor;
+    uvec4 counts; // x = light count, y = frame index, z = use hysteresis (0/1), w = reserved
+} pcs;
+
+vec3 fibonacciSphereDir(uint index, uint total) {
+    float n = max(float(total), 1.0);
+    float goldenAngle = PI * (3.0 - sqrt(5.0));
+    float y = 1.0 - ((float(index) + 0.5) / n) * 2.0;
+    float radius = sqrt(max(1.0 - y * y, 0.0));
+    float theta = goldenAngle * float(index);
+    return vec3(cos(theta) * radius, y, sin(theta) * radius);
+}
+
+void accumulateSh(inout vec3 c[9], vec3 dir, vec3 radiance, float weight) {
+    float x = dir.x;
+    float y = dir.y;
+    float z = dir.z;
+    float b[9];
+    b[0] = SH_C0;
+    b[1] = SH_C1 * y;
+    b[2] = SH_C1 * z;
+    b[3] = SH_C1 * x;
+    b[4] = SH_C2_0 * x * y;
+    b[5] = SH_C2_0 * y * z;
+    b[6] = SH_C2_1 * (3.0 * z * z - 1.0);
+    b[7] = SH_C2_0 * x * z;
+    b[8] = SH_C2_2 * (x * x - y * y);
+    for (int i = 0; i < 9; ++i) {
+        c[i] += radiance * (b[i] * weight);
+    }
+}
+
+bool rayOccluded(vec3 origin, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFF,
+        origin,
+        0.02,
+        dir,
+        maxDist
+    );
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= gi.dimensions.w) {
+        return;
+    }
+    uint dx = max(gi.dimensions.x, 1u);
+    uint dy = max(gi.dimensions.y, 1u);
+    uint x = idx % dx;
+    uint y = (idx / dx) % dy;
+    uint z = idx / (dx * dy);
+
+    vec3 spacing = vec3(gi.originSpacingX.w, gi.spacingYzBiasHyst.x, gi.spacingYzBiasHyst.y);
+    vec3 probePos = gi.originSpacingX.xyz + vec3(float(x), float(y), float(z)) * spacing;
+
+    vec3 sunD = pcs.sunDir.xyz;
+    float sLenSq = dot(sunD, sunD);
+    sunD = (sLenSq > 1e-12) ? (sunD * inversesqrt(sLenSq)) : normalize(vec3(0.3, 0.8, 0.4));
+    float sunIntensity = max(pcs.sunDir.w, 0.0);
+
+    uint rayCount = uint(clamp(gi.params.z, 8.0, 256.0));
+    float weight = 4.0 * PI / float(rayCount);
+    float maxBounceDist = max(max(spacing.x, spacing.y), spacing.z) * 6.0;
+
+    vec3 acc[9];
+    for (int i = 0; i < 9; ++i) {
+        acc[i] = vec3(0.0);
+    }
+
+    for (uint r = 0u; r < rayCount; ++r) {
+        vec3 dir = fibonacciSphereDir(r, rayCount);
+        bool blocked = rayOccluded(probePos, dir, maxBounceDist);
+        float up = dir.y * 0.5 + 0.5;
+        vec3 rad;
+        if (blocked) {
+            // Subtle warm bounce approximation on occluded rays to prevent dead black interiors.
+            rad = pcs.groundColor.rgb * 0.35;
+        } else {
+            rad = mix(pcs.groundColor.rgb, pcs.skyColor.rgb, up);
+            float sunDot = max(dot(dir, sunD), 0.0);
+            float sunLobe = sunDot * sunDot * sunDot * sunDot * sunIntensity * 0.25;
+            rad += pcs.sunColor.rgb * sunLobe;
+        }
+        accumulateSh(acc, dir, rad, weight);
+    }
+
+    uint lightCount = min(pcs.counts.x, uint(lightBuffer.lights.length()));
+    for (uint i = 0u; i < lightCount; ++i) {
+        LightUniforms l = lightBuffer.lights[i];
+        float range = l.position.w;
+        float intensity = l.color.w;
+        if (range <= 0.0 || intensity <= 0.0) {
+            continue;
+        }
+        vec3 toLight = l.position.xyz - probePos;
+        float dist = length(toLight);
+        if (dist >= range) {
+            continue;
+        }
+        vec3 dir = (dist > 1e-4) ? (toLight / dist) : vec3(0.0, 1.0, 0.0);
+        if (dist > 0.05 && rayOccluded(probePos, dir, dist - 0.02)) {
+            continue;
+        }
+        float nd = clamp(dist / range, 0.0, 1.0);
+        float win = max(1.0 - nd * nd, 0.0);
+        float atten = (win * win) / (1.0 + dist * dist);
+        accumulateSh(acc, dir, l.color.rgb * (intensity * atten), 1.0);
+    }
+
+    float hyst = (pcs.counts.z != 0u) ? clamp(gi.spacingYzBiasHyst.w, 0.0, 0.999) : 0.0;
+    float wNew = 1.0 - hyst;
+    for (int i = 0; i < 9; ++i) {
+        vec3 prev = giProbes.probes[idx].coeffs[i].rgb;
+        giProbes.probes[idx].coeffs[i] = vec4(prev * hyst + acc[i] * wNew, 1.0);
+    }
+}
