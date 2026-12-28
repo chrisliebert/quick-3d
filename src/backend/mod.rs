@@ -84,8 +84,68 @@ pub(crate) trait RendererBackend {
         1
     }
     fn set_tonemapping_enabled(&mut self, _enabled: bool) {}
+    /// Returns whether tonemapping is currently enabled.
     fn is_tonemapping_enabled(&self) -> bool {
         true
+    }
+    /// Select the HDR-to-LDR tonemapping curve.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_tonemap_mode(&mut self, _mode: crate::renderer::TonemapMode) {}
+    /// Returns the active tonemapping curve.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tonemap_mode(&self) -> crate::renderer::TonemapMode {
+        crate::renderer::TonemapMode::Aces
+    }
+    /// Set the linear exposure multiplier applied before tonemapping.
+    fn set_exposure(&mut self, _exposure: f32) {}
+    /// Returns the active linear exposure multiplier.
+    fn exposure(&self) -> f32 {
+        1.0
+    }
+    /// Configure the HDR bloom pass at runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_bloom_config(&mut self, _config: crate::renderer::BloomConfig) {}
+    /// Returns the active bloom configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bloom_config(&self) -> crate::renderer::BloomConfig {
+        crate::renderer::BloomConfig::default()
+    }
+    /// Configure the half-res SSAO pass at runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_ssao_config(&mut self, _config: crate::renderer::SsaoConfig) {}
+    /// Returns the active SSAO configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ssao_config(&self) -> crate::renderer::SsaoConfig {
+        crate::renderer::SsaoConfig::default()
+    }
+    /// Configure linear-HDR distance and height exponential fog (B-134).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_fog_config(&mut self, _config: crate::renderer::FogConfig) {}
+    /// Returns the active fog configuration (B-134).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fog_config(&self) -> crate::renderer::FogConfig {
+        crate::renderer::FogConfig::default()
+    }
+    /// Configure the FXAA post-processing anti-aliasing pass (B-136).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_fxaa_config(&mut self, _config: crate::renderer::FxaaConfig) {}
+    /// Returns the active FXAA configuration (B-136).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fxaa_config(&self) -> crate::renderer::FxaaConfig {
+        crate::renderer::FxaaConfig::default()
+    }
+    /// Configure shared texture sampler anisotropy and mip LOD bias.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_sampler_config(
+        &mut self,
+        _config: crate::renderer::SamplerConfig,
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+    /// Returns the active texture sampler filtering configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sampler_config(&self) -> crate::renderer::SamplerConfig {
+        crate::renderer::SamplerConfig::default()
     }
     /// Weighted blended order-independent transparency (B-097).
     fn set_oit_enabled(&mut self, _enabled: bool) {}
@@ -121,6 +181,24 @@ pub(crate) trait RendererBackend {
     fn remove_reflection_probe(&mut self, _id: crate::renderer::ReflectionProbeId) -> bool {
         false
     }
+    /// Set the proxy AABB bounds `[aabb_min, aabb_max]` for parallax-corrected cubemaps (B-137).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_reflection_probe_bounds(
+        &mut self,
+        _id: crate::renderer::ReflectionProbeId,
+        _aabb_min: glam::Vec3,
+        _aabb_max: glam::Vec3,
+    ) -> bool {
+        false
+    }
+    /// Get the proxy AABB bounds `[aabb_min, aabb_max]` of a reflection probe (B-137).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reflection_probe_bounds(
+        &self,
+        _id: crate::renderer::ReflectionProbeId,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        None
+    }
     fn bake_reflection_probes(
         &mut self,
         _shader: &Shader,
@@ -140,6 +218,28 @@ pub(crate) trait RendererBackend {
         direction: glam::Vec3,
     ) -> bool;
     fn light_count(&self) -> usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_directional_light(&mut self, _light: crate::renderer::DirectionalLight) -> Option<usize> {
+        None
+    }
+    fn remove_directional_light(&mut self, _id: usize) -> bool {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_directional_light(
+        &mut self,
+        _id: usize,
+        _light: crate::renderer::DirectionalLight,
+    ) -> bool {
+        false
+    }
+    fn directional_light_count(&self) -> usize {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn directional_lights(&self) -> Vec<(usize, crate::renderer::DirectionalLight)> {
+        vec![(0, crate::renderer::DirectionalLight::default_sun())]
+    }
     fn set_reflections_enabled(&mut self, enabled: bool);
     fn is_reflections_enabled(&self) -> bool;
     fn set_ray_tracing_enabled(&mut self, enabled: bool);

@@ -341,6 +341,9 @@ pub(super) fn upload_cubemap_rgba(
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     size: u32,
     packed_faces_rgba: &[u8],
+    anisotropy_enabled: bool,
+    max_anisotropy: f32,
+    mip_lod_bias: f32,
 ) -> Result<VulkanCubemap, RendererError> {
     let (image, memory, view) = create_and_upload_cubemap_image(
         instance,
@@ -359,11 +362,16 @@ pub(super) fn upload_cubemap_rgba(
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .mip_lod_bias(mip_lod_bias)
         .min_lod(0.0)
         // Expose the prefiltered IBL chain (B-090) to roughness-based lookups.
         .max_lod((ibl_mip_count(size) - 1) as f32)
-        .anisotropy_enable(false)
-        .max_anisotropy(1.0);
+        .anisotropy_enable(anisotropy_enabled)
+        .max_anisotropy(if anisotropy_enabled {
+            max_anisotropy.max(1.0)
+        } else {
+            1.0
+        });
     let sampler = unsafe { device.create_sampler(&sampler_info, None)? };
 
     let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
@@ -462,6 +470,8 @@ pub(super) fn decode_scene_images_parallel(images: &[crate::common::ImageBlob]) 
 /// (set 0). Bindings 0..6 are already allocated; this is the next free slot.
 pub(crate) const LOCAL_SHADOW_BINDING: u32 = 7;
 pub(crate) const HEIGHT_TEXTURE_BINDING: u32 = 8;
+pub(crate) const EMISSIVE_TEXTURE_BINDING: u32 = 9;
+pub(crate) const AO_TEXTURE_BINDING: u32 = 10;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_pbr_descriptor_sets(
@@ -475,6 +485,8 @@ pub(super) fn write_pbr_descriptor_sets(
     roughness_view: vk::ImageView,
     metallic_view: vk::ImageView,
     height_view: vk::ImageView,
+    emissive_view: vk::ImageView,
+    ao_view: vk::ImageView,
     frame_ubo_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     material_ubo: vk::Buffer,
     local_shadow_view: vk::ImageView,
@@ -503,6 +515,14 @@ pub(super) fn write_pbr_descriptor_sets(
     let height_info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(height_view)
+        .sampler(shared_sampler)];
+    let emissive_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(emissive_view)
+        .sampler(shared_sampler)];
+    let ao_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(ao_view)
         .sampler(shared_sampler)];
     let mat_ubo_info = [vk::DescriptorBufferInfo::default()
         .buffer(material_ubo)
@@ -564,6 +584,16 @@ pub(super) fn write_pbr_descriptor_sets(
                 .dst_binding(HEIGHT_TEXTURE_BINDING)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&height_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(EMISSIVE_TEXTURE_BINDING)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&emissive_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(AO_TEXTURE_BINDING)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&ao_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
     }
@@ -821,6 +851,8 @@ pub(super) fn upload_rgba_textures_batch(
             shadow_sampler,
             view,
             default_normal_view,
+            view,
+            view,
             view,
             view,
             view,

@@ -391,7 +391,7 @@ pub(super) fn create_shadow_graphics_pipeline(
     shadow_ds_layout: vk::DescriptorSetLayout,
     skin_set_layout: vk::DescriptorSetLayout,
     shader: &Shader,
-) -> Result<(vk::PipelineLayout, vk::Pipeline), RendererError> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.shadow_vertex_spv)?;
     let entry_name = c"main";
     let stages = [vk::PipelineShaderStageCreateInfo::default()
@@ -466,7 +466,15 @@ pub(super) fn create_shadow_graphics_pipeline(
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+    let rasterizer_back = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .depth_bias_enable(true)
+        .depth_bias_constant_factor(1.25)
+        .depth_bias_slope_factor(1.75);
+    let rasterizer_none = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0)
         .cull_mode(vk::CullModeFlags::NONE)
@@ -495,28 +503,43 @@ pub(super) fn create_shadow_graphics_pipeline(
         .push_constant_ranges(&push_ranges);
     let shadow_pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
 
-    let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .color_blend_state(&color_blending)
-        .depth_stencil_state(&depth_stencil)
-        .dynamic_state(&dynamic_state)
-        .layout(shadow_pipeline_layout)
-        .render_pass(shadow_render_pass)
-        .subpass(0)];
+    let pipeline_info = [
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer_back)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .depth_stencil_state(&depth_stencil)
+            .dynamic_state(&dynamic_state)
+            .layout(shadow_pipeline_layout)
+            .render_pass(shadow_render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer_none)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending)
+            .depth_stencil_state(&depth_stencil)
+            .dynamic_state(&dynamic_state)
+            .layout(shadow_pipeline_layout)
+            .render_pass(shadow_render_pass)
+            .subpass(0),
+    ];
 
-    let shadow_pipeline = unsafe {
+    let shadow_pipelines = unsafe {
         device
             .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
-            .map_err(|(_, e)| RendererError::from(e))?[0]
+            .map_err(|(_, e)| RendererError::from(e))?
     };
 
     unsafe { device.destroy_shader_module(vert_mod, None) };
-    Ok((shadow_pipeline_layout, shadow_pipeline))
+    Ok((shadow_pipeline_layout, shadow_pipelines[0], shadow_pipelines[1]))
 }
 
 pub(super) fn create_shadow_pipeline(
@@ -531,6 +554,7 @@ pub(super) fn create_shadow_pipeline(
         vk::DescriptorSetLayout,
         [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
         vk::PipelineLayout,
+        vk::Pipeline,
         vk::Pipeline,
     ),
     RendererError,
@@ -563,18 +587,20 @@ pub(super) fn create_shadow_pipeline(
         unsafe { device.update_descriptor_sets(&write, &[]) };
     }
 
-    let (shadow_pipeline_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
-        device,
-        shadow_render_pass,
-        shadow_ds_layout,
-        skin_set_layout,
-        shader,
-    )?;
+    let (shadow_pipeline_layout, shadow_pipeline, shadow_pipeline_double_sided) =
+        create_shadow_graphics_pipeline(
+            device,
+            shadow_render_pass,
+            shadow_ds_layout,
+            skin_set_layout,
+            shader,
+        )?;
 
     Ok((
         shadow_ds_layout,
         shadow_ds_sets,
         shadow_pipeline_layout,
         shadow_pipeline,
+        shadow_pipeline_double_sided,
     ))
 }

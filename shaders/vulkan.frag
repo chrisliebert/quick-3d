@@ -1,5 +1,13 @@
 #version 450
 
+// Relaxed precision guard (B-138): compile with -DQ3D_RELAXED_PRECISION=1 to
+// emit SPIR-V RelaxedPrecision decorations on safe color/BRDF intermediates.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
 layout(location = 0) in vec2 fragTexCoord;
 layout(location = 1) in vec3 fragNormal;
 layout(location = 2) in vec3 fragWorldPos;
@@ -33,6 +41,13 @@ struct LocalShadowUniforms {
     mat4 faceMatrices[6];
 };
 
+struct DirectionalLightUniforms {
+    // xyz = normalized direction toward light, w = cast_shadows (0/1)
+    vec4 direction;
+    // rgb = linear color, w = intensity (0 disables slot)
+    vec4 color;
+};
+
 layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 projection;
     mat4 view;
@@ -53,6 +68,13 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     // xyz = probe position, w = probe radius (0 disables probe blending)
     vec4 probePosition;
     LocalShadowUniforms localShadows[16];
+    // x = active directional light count, y = primary shadow-casting index, zw = reserved
+    vec4 dirLightParams;
+    DirectionalLightUniforms dirLights[4];
+    // xyz = active probe proxy AABB min, w = PCC enabled (0/1) (B-137)
+    vec4 probeBoxMin;
+    // xyz = active probe proxy AABB max, w = reserved (B-137)
+    vec4 probeBoxMax;
 } ubo;
 
 // Local-light shadow depth atlas (one cube per point light, one face per spot light)
@@ -63,6 +85,8 @@ layout(set = 0, binding = 3) uniform sampler2D normalTex;
 layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
 layout(set = 0, binding = 5) uniform sampler2D metallicTex;
 layout(set = 0, binding = 8) uniform sampler2D heightTex;
+layout(set = 0, binding = 9) uniform sampler2D emissiveTex;
+layout(set = 0, binding = 10) uniform sampler2D aoTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
@@ -71,8 +95,12 @@ layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 uvTransform;
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     vec4 mapFlags;
-    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = hasEmissive
     vec4 parallaxParams;
+    // rgb = linear emissiveFactor, w = unlit (0.0 or 1.0)
+    vec4 emissiveParams;
+    // x = hasAo, y = aoStrength, zw = reserved
+    vec4 aoParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
@@ -451,6 +479,26 @@ vec3 acesTonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// Ray-AABB parallax correction for local reflection probes (B-137).
+vec3 parallaxCorrectDir(vec3 worldPos, vec3 R, vec3 probePos, vec3 boxMin, vec3 boxMax) {
+    vec3 safeR = vec3(
+        abs(R.x) > 1e-6 ? R.x : (R.x >= 0.0 ? 1e-6 : -1e-6),
+        abs(R.y) > 1e-6 ? R.y : (R.y >= 0.0 ? 1e-6 : -1e-6),
+        abs(R.z) > 1e-6 ? R.z : (R.z >= 0.0 ? 1e-6 : -1e-6)
+    );
+    vec3 firstPlane = (boxMax - worldPos) / safeR;
+    vec3 secondPlane = (boxMin - worldPos) / safeR;
+    vec3 furthestPlane = max(firstPlane, secondPlane);
+    float dist = min(min(furthestPlane.x, furthestPlane.y), furthestPlane.z);
+    if (dist <= 0.0) {
+        return R;
+    }
+    vec3 hitPos = worldPos + R * dist;
+    vec3 corrected = hitPos - probePos;
+    float cLenSq = dot(corrected, corrected);
+    return (cLenSq > 1e-12) ? (corrected * inversesqrt(cLenSq)) : R;
+}
+
 // Tangent-space parallax occlusion mapping with adaptive layer count and
 // linear interpolation between the final two depth layers.
 // Height map convention: 1.0 = surface top, 0.0 = deepest recess.
@@ -516,29 +564,48 @@ void main() {
         ? texture(diffuseTex, uv)
         : vec4(1.0);
 
-    vec3 albedo = (hasCustomTexture > 0.5) ? texColor.rgb : matColor;
+    Q3D_MP vec3 albedo = (hasCustomTexture > 0.5) ? texColor.rgb : matColor;
     if (dot(albedo, albedo) < 1e-6) {
         albedo = vec3(0.75, 0.75, 0.75);
     }
 
-    float baseAlpha = (hasCustomTexture > 0.5) ? texColor.a : 1.0;
-    float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
+    Q3D_MP float baseAlpha = (hasCustomTexture > 0.5) ? texColor.a : 1.0;
+    Q3D_MP float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
     if (matUbo.pbrParams.w >= 0.0 && outAlpha < matUbo.pbrParams.w) {
         discard;
     }
 
+    Q3D_MP vec3 emissive = max(matUbo.emissiveParams.rgb, vec3(0.0));
+    if (matUbo.parallaxParams.w > 0.5) {
+        emissive *= max(texture(emissiveTex, uv).rgb, vec3(0.0));
+    }
+
+    if (matUbo.emissiveParams.w > 0.5) {
+        Q3D_MP vec3 unlitColor = albedo + emissive;
+        if (ubo.lightParams.z > 0.5) {
+            unlitColor = acesTonemap(unlitColor);
+        }
+        outColor = vec4(max(unlitColor, vec3(0.0)), outAlpha);
+        return;
+    }
+
+    Q3D_MP float ao = 1.0;
+    if (matUbo.aoParams.x > 0.5) {
+        ao = mix(1.0, clamp(texture(aoTex, uv).r, 0.0, 1.0), clamp(matUbo.aoParams.y, 0.0, 1.0));
+    }
+
     vec3 N = geomN;
     if (hasTangent && matUbo.mapFlags.y > 0.5) {
-        vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
+        Q3D_MP vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
         N = normalize(T * mapN.x + B * mapN.y + geomN * mapN.z);
     }
 
-    float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
+    Q3D_MP float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
     if (matUbo.mapFlags.z > 0.5) {
         roughness = clamp(roughness * texture(roughnessTex, uv).g, 0.04, 1.0);
     }
 
-    float metallic = clamp(matUbo.pbrParams.x, 0.0, 1.0);
+    Q3D_MP float metallic = clamp(matUbo.pbrParams.x, 0.0, 1.0);
     if (matUbo.mapFlags.w > 0.5) {
         metallic = clamp(metallic * texture(metallicTex, uv).b, 0.0, 1.0);
     }
@@ -547,35 +614,48 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 H = normalize(V + L);
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    float NDF = distributionGGX(N, H, roughness);
-    float G = geometrySmith(N, V, L, roughness);
-    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-
-    vec3 numerator = NDF * G * F;
-    float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
-    vec3 specular = numerator / denominator;
-
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    float NdotL = max(dot(N, L), 0.0);
-    float shadow = (ubo.lightPos.w > 0.5) ? shadowCalculation(fragPosLightSpace, N, L, fragWorldPos) : 0.0;
-
-    // Direct sun radiance
-    vec3 sunRadiance = vec3(2.45, 2.38, 2.25);
-    vec3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
+    int dirCount = int(clamp(ubo.dirLightParams.x, 0.0, 4.0));
+    int primaryIdx = int(ubo.dirLightParams.y + 0.5);
+    vec3 Lo = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        if (i >= dirCount) {
+            break;
+        }
+        vec4 dlDir = ubo.dirLights[i].direction;
+        vec4 dlCol = ubo.dirLights[i].color;
+        if (dlCol.w <= 0.0) {
+            continue;
+        }
+        float dLenSq = dot(dlDir.xyz, dlDir.xyz);
+        vec3 Li = (dLenSq > 1e-12) ? (dlDir.xyz * inversesqrt(dLenSq)) : L;
+        vec3 Hi = normalize(V + Li);
+        float NDF = distributionGGX(N, Hi, roughness);
+        float G = geometrySmith(N, V, Li, roughness);
+        vec3 F = fresnelSchlick(max(dot(Hi, V), 0.0), F0);
+        vec3 numerator = NDF * G * F;
+        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, Li), 0.0) + 0.0001;
+        vec3 specular = numerator / denominator;
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        float NdotL = max(dot(N, Li), 0.0);
+        float shadow = (i == primaryIdx && dlDir.w > 0.5 && ubo.lightPos.w > 0.5)
+            ? shadowCalculation(fragPosLightSpace, N, Li, fragWorldPos)
+            : 0.0;
+        vec3 radiance = dlCol.rgb * dlCol.w;
+        Lo += (1.0 - shadow) * (kD * albedo / PI + specular) * radiance * NdotL;
+    }
     Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
     // Sky/ground hemisphere irradiance, refined by the prefiltered IBL chain.
-    float up = N.y * 0.5 + 0.5;
-    vec3 skyColor = vec3(0.45, 0.62, 0.85);
-    vec3 groundColor = vec3(0.28, 0.25, 0.21);
-    vec3 irradiance = mix(groundColor, skyColor, up);
+    Q3D_MP float up = N.y * 0.5 + 0.5;
+    Q3D_MP vec3 skyColor = vec3(0.45, 0.62, 0.85);
+    Q3D_MP vec3 groundColor = vec3(0.28, 0.25, 0.21);
+    Q3D_MP vec3 irradiance = mix(groundColor, skyColor, up);
     irradiance = sampleIrradiance(N, L, irradiance);
     vec3 R = reflect(-V, N);
-    vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
-    vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
+    Q3D_MP vec3 F_ibl = fresnelSchlick(max(dot(N, V), 0.0), F0);
+    Q3D_MP vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
 
     // Roughness selects the prefiltered mip: level 0 is mirror-sharp, the
     // coarsest level is a wide-cone average (diffuse-like) radiance.
@@ -595,7 +675,10 @@ void main() {
         if (ubo.probePosition.w > 0.0) {
             float probeDist = length(fragWorldPos - ubo.probePosition.xyz);
             float inside = 1.0 - smoothstep(ubo.probePosition.w * 0.6, ubo.probePosition.w, probeDist);
-            vec3 probeColor = textureLod(reflectionProbe, R, roughness * 4.0).rgb;
+            vec3 probeR = (ubo.probeBoxMin.w > 0.5)
+                ? parallaxCorrectDir(fragWorldPos, R, ubo.probePosition.xyz, ubo.probeBoxMin.xyz, ubo.probeBoxMax.xyz)
+                : R;
+            vec3 probeColor = textureLod(reflectionProbe, probeR, roughness * 4.0).rgb;
             reflected = mix(reflected, probeColor, smoothstep(0.15, 0.75, roughness) * inside);
         }
         // Roughness widens the reflection toward the diffuse irradiance.
@@ -603,7 +686,7 @@ void main() {
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
 
-    vec3 color = diffuseIBL + specIBL + Lo;
+    vec3 color = (diffuseIBL + specIBL) * ao + Lo + emissive;
     // Lighting above is linear HDR. On HDR targets `lightParams.z` is 0 and ACES
     // runs at the end of `post_composite.comp` after SSAO/OIT/bloom; on the
     // direct-to-swapchain fallback `lightParams.z` is 1 so tonemapping runs here.

@@ -1,5 +1,13 @@
 #version 450
 
+// Relaxed precision guard (B-138): compile with -DQ3D_RELAXED_PRECISION=1 to
+// emit SPIR-V RelaxedPrecision decorations on safe HDR blur intermediates.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
 // Separable 9-tap Gaussian blur pass for bloom mip levels (B-092).
 // Run once with step = (1/w, 0) and once with step = (0, 1/h).
 
@@ -27,7 +35,7 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(dstSize);
     vec2 stepUv = pc.stepAndUnused.xy;
 
-    vec3 sum = texture(srcTex, uv).rgb * pc.weights0.x;
+    Q3D_MP vec3 sum = texture(srcTex, uv).rgb * pc.weights0.x;
     sum += (texture(srcTex, uv + stepUv * 1.0).rgb + texture(srcTex, uv - stepUv * 1.0).rgb) * pc.weights0.y;
     sum += (texture(srcTex, uv + stepUv * 2.0).rgb + texture(srcTex, uv - stepUv * 2.0).rgb) * pc.weights0.z;
     sum += (texture(srcTex, uv + stepUv * 3.0).rgb + texture(srcTex, uv - stepUv * 3.0).rgb) * pc.weights0.w;

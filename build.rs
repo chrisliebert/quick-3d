@@ -56,6 +56,10 @@ fn compile_shaders() {
 
     println!("cargo:rerun-if-changed={}", shaders_dir.display());
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    println!("cargo:rerun-if-env-changed=Q3D_RELAXED_PRECISION");
+    let relaxed_precision = env::var("Q3D_RELAXED_PRECISION")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false);
 
     let mut sources: Vec<PathBuf> = fs::read_dir(&shaders_dir)
         .expect("failed to read shaders/")
@@ -79,20 +83,22 @@ fn compile_shaders() {
         let dst = out_shaders_dir.join(format!("{file_name}.spv"));
 
         let output = match &compiler {
-            ShaderCompiler::Glslc(exe) => Command::new(exe)
-                .arg("--target-env=vulkan1.2")
-                .arg(&src)
-                .arg("-o")
-                .arg(&dst)
-                .output(),
-            ShaderCompiler::GlslangValidator(exe) => Command::new(exe)
-                .arg("-V")
-                .arg("--target-env")
-                .arg("vulkan1.2")
-                .arg(&src)
-                .arg("-o")
-                .arg(&dst)
-                .output(),
+            ShaderCompiler::Glslc(exe) => {
+                let mut cmd = Command::new(exe);
+                cmd.arg("--target-env=vulkan1.2");
+                if relaxed_precision {
+                    cmd.arg("-DQ3D_RELAXED_PRECISION=1");
+                }
+                cmd.arg(&src).arg("-o").arg(&dst).output()
+            }
+            ShaderCompiler::GlslangValidator(exe) => {
+                let mut cmd = Command::new(exe);
+                cmd.arg("-V").arg("--target-env").arg("vulkan1.2");
+                if relaxed_precision {
+                    cmd.arg("-DQ3D_RELAXED_PRECISION=1");
+                }
+                cmd.arg(&src).arg("-o").arg(&dst).output()
+            }
         }
         .unwrap_or_else(|err| panic!("failed to run shader compiler on {}: {err}", src.display()));
 

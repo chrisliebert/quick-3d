@@ -124,8 +124,15 @@ pub struct MetalCommandPipeline {
     pub(super) mesh_local_bounds: Vec<crate::common::BoundingSphere>,
     pub(super) mesh_bounds: Vec<crate::common::BoundingSphere>,
     pub(super) light_table: crate::renderer::LightTable,
+    pub(super) dir_light_table: crate::renderer::DirectionalLightTable,
     pub(super) shadow_cascades: u32,
     pub(super) tonemapping_enabled: bool,
+    pub(super) tonemap_mode: crate::renderer::TonemapMode,
+    pub(super) exposure: f32,
+    pub(super) bloom_config: crate::renderer::BloomConfig,
+    pub(super) ssao_config: crate::renderer::SsaoConfig,
+    pub(super) fog_config: crate::renderer::FogConfig,
+    pub(super) fxaa_config: crate::renderer::FxaaConfig,
     /// Active MSAA sample count selected for the Metal device (4, 2, or 1).
     pub(super) msaa_samples: u64,
     /// Cached multisampled color attachment for `msaa_samples > 1`.
@@ -302,8 +309,15 @@ impl MetalCommandPipeline {
             mesh_local_bounds: Vec::new(),
             mesh_bounds: Vec::new(),
             light_table: crate::renderer::LightTable::with_capacity(crate::renderer::MAX_LIGHTS),
+            dir_light_table: crate::renderer::DirectionalLightTable::with_default_sun(),
             shadow_cascades: 3,
             tonemapping_enabled: true,
+            tonemap_mode: crate::renderer::TonemapMode::Aces,
+            exposure: 1.0,
+            bloom_config: crate::renderer::BloomConfig::default(),
+            ssao_config: crate::renderer::SsaoConfig::default(),
+            fog_config: crate::renderer::FogConfig::default(),
+            fxaa_config: crate::renderer::FxaaConfig::default(),
             msaa_samples,
             msaa_color_attachment: None,
             frame_depth_stencil: None,
@@ -981,7 +995,8 @@ impl MetalCommandPipeline {
             })?;
         unsafe {
             encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-            encoder.setCullMode(objc2_metal::MTLCullMode::None);
+            encoder.setCullMode(objc2_metal::MTLCullMode::Back);
+            let mut cur_cull_none = false;
             encoder.setDepthStencilState(Some(&ds));
             encoder.setRenderPipelineState(&pso);
             encoder.setVertexBuffer_offset_atIndex(Some(frame_ubo), 0, 3);
@@ -990,6 +1005,15 @@ impl MetalCommandPipeline {
             for (i, draw) in draws.iter().enumerate() {
                 if draw.is_blend {
                     continue;
+                }
+                let want_none = draw.double_sided || draw.alpha_cutoff >= 0.0;
+                if want_none != cur_cull_none {
+                    encoder.setCullMode(if want_none {
+                        objc2_metal::MTLCullMode::None
+                    } else {
+                        objc2_metal::MTLCullMode::Back
+                    });
+                    cur_cull_none = want_none;
                 }
                 let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
                     continue;
@@ -1520,7 +1544,8 @@ impl MetalCommandPipeline {
         // buffer completes (`in_flight_buffers`).
         unsafe {
             encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-            encoder.setCullMode(objc2_metal::MTLCullMode::None);
+            encoder.setCullMode(objc2_metal::MTLCullMode::Back);
+            let mut cur_cull_none = false;
             encoder.setDepthStencilState(Some(&depth_state));
             encoder.setRenderPipelineState(&pipeline_state);
             encoder.setVertexBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
@@ -1554,6 +1579,7 @@ impl MetalCommandPipeline {
                     if let Some((ref sb_pso, ref sb_ds, ref sb_vb, ref sb_ib, ref sb_params)) =
                         skybox_res
                     {
+                        encoder.setCullMode(objc2_metal::MTLCullMode::None);
                         encoder.setRenderPipelineState(sb_pso);
                         encoder.setDepthStencilState(Some(sb_ds));
                         encoder.setVertexBuffer_offset_atIndex(Some(sb_vb), 0, 0);
@@ -1599,7 +1625,19 @@ impl MetalCommandPipeline {
                         encoder.setRenderPipelineState(bpso);
                         encoder.setDepthStencilState(Some(bds));
                     }
+                    encoder.setCullMode(objc2_metal::MTLCullMode::None);
+                    cur_cull_none = true;
                     in_blend_phase = true;
+                }
+
+                let want_none = draw.is_blend || draw.double_sided || draw.alpha_cutoff >= 0.0;
+                if want_none != cur_cull_none {
+                    encoder.setCullMode(if want_none {
+                        objc2_metal::MTLCullMode::None
+                    } else {
+                        objc2_metal::MTLCullMode::Back
+                    });
+                    cur_cull_none = want_none;
                 }
 
                 let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
@@ -1623,6 +1661,14 @@ impl MetalCommandPipeline {
                     .unwrap_or(&self.default_white_texture);
                 let metal_tex = draw
                     .metallic_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let emissive_tex = draw
+                    .emissive_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let ao_tex = draw
+                    .ao_texture_index
                     .and_then(|ti| self.textures.get(&ti))
                     .unwrap_or(&self.default_white_texture);
 
@@ -1656,6 +1702,8 @@ impl MetalCommandPipeline {
                     encoder.setFragmentTexture_atIndex(Some(metal_tex), 4);
                     last_metal_ptr = metal_ptr;
                 }
+                encoder.setFragmentTexture_atIndex(Some(emissive_tex), 8);
+                encoder.setFragmentTexture_atIndex(Some(ao_tex), 9);
 
                 if i > 0 || skybox_drawn {
                     let offset = (i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger;

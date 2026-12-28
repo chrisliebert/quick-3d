@@ -56,6 +56,8 @@ pub enum PostPass {
     Bloom,
     /// ACES tonemap and HDR-to-swapchain resolve.
     Tonemap,
+    /// FXAA post-processing anti-aliasing pass (B-136).
+    Fxaa,
     /// Editor overlays (grid, selection wireframes, gizmos).
     Ui,
 }
@@ -71,6 +73,7 @@ impl PostPass {
             PostPass::Oit => "oit",
             PostPass::Bloom => "bloom",
             PostPass::Tonemap => "tonemap",
+            PostPass::Fxaa => "fxaa",
             PostPass::Ui => "ui",
         }
     }
@@ -85,6 +88,7 @@ impl PostPass {
             "oit" | "transparency" => Some(PostPass::Oit),
             "bloom" => Some(PostPass::Bloom),
             "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
+            "fxaa" | "aa" | "antialiasing" => Some(PostPass::Fxaa),
             "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
             _ => None,
         }
@@ -142,7 +146,7 @@ pub fn plan_post_passes(
         .filter(|node| node.enabled)
         .filter(|node| match node.pass {
             PostPass::Tonemap => hdr_target && tonemapping_enabled,
-            PostPass::Bloom | PostPass::Ssao | PostPass::Oit => hdr_target,
+            PostPass::Bloom | PostPass::Ssao | PostPass::Oit | PostPass::Fxaa => hdr_target,
             PostPass::Ssr => reflections_enabled,
             _ => true,
         })
@@ -161,6 +165,7 @@ pub fn is_post_pass_implemented(pass: PostPass) -> bool {
             | PostPass::Oit
             | PostPass::Bloom
             | PostPass::Tonemap
+            | PostPass::Fxaa
             | PostPass::Ui
     )
 }
@@ -246,6 +251,286 @@ impl Default for BloomConfig {
             blur_sigma: 2.0,
         }
     }
+}
+
+/// HDR-to-LDR tonemapping curve applied at the end of the compositor pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TonemapMode {
+    /// Narkowicz ACES filmic approximation (default).
+    #[default]
+    Aces,
+    /// AgX filmic approximation with smooth highlight desaturation.
+    Agx,
+    /// Simple Reinhard curve (`c / (1 + c)`).
+    Reinhard,
+    /// Pass linear HDR color straight through without tonemapping.
+    None,
+}
+
+impl TonemapMode {
+    /// Numeric shader identifier matching `shaders/post_composite.comp`.
+    #[inline]
+    #[must_use]
+    pub fn as_shader_id(self) -> f32 {
+        match self {
+            TonemapMode::None => 0.0,
+            TonemapMode::Aces => 1.0,
+            TonemapMode::Agx => 2.0,
+            TonemapMode::Reinhard => 3.0,
+        }
+    }
+}
+
+/// Apply a linear exposure multiplier and tonemapping curve to an RGB color.
+/// Mirrors `shaders/post_composite.comp`.
+#[must_use]
+pub fn apply_tonemap_rgb(rgb: [f32; 3], exposure: f32, mode: TonemapMode) -> [f32; 3] {
+    let e = if exposure.is_finite() {
+        exposure.max(0.0)
+    } else {
+        1.0
+    };
+    let c = [
+        rgb[0].max(0.0) * e,
+        rgb[1].max(0.0) * e,
+        rgb[2].max(0.0) * e,
+    ];
+    match mode {
+        TonemapMode::None => c,
+        TonemapMode::Aces => c.map(|v| {
+            ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+        }),
+        TonemapMode::Reinhard => c.map(|v| (v / (1.0 + v)).clamp(0.0, 1.0)),
+        TonemapMode::Agx => {
+            let r = (0.842_479_05 * c[0] + 0.078_433_6 * c[1] + 0.079_223_75 * c[2]).clamp(1e-10, 1e10);
+            let g = (0.042_328_24 * c[0] + 0.878_468_63 * c[1] + 0.079_166_13 * c[2]).clamp(1e-10, 1e10);
+            let b = (0.042_375_65 * c[0] + 0.078_433_6 * c[1] + 0.879_143 * c[2]).clamp(1e-10, 1e10);
+            let eval = |v: f32| {
+                let x = ((v.log2() + 12.47393) / (4.026069 + 12.47393)).clamp(0.0, 1.0);
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2
+                    + 0.1191 * x
+                    - 0.00232
+            };
+            let pr = eval(r);
+            let pg = eval(g);
+            let pb = eval(b);
+            let or = (1.196_879 * pr - 0.098_020_88 * pg - 0.099_029_74 * pb).max(0.0);
+            let og = (-0.052_896_85 * pr + 1.151_903_1 * pg - 0.098_961_18 * pb).max(0.0);
+            let ob = (-0.052_971_63 * pr - 0.098_043_45 * pg + 1.151_073_7 * pb).max(0.0);
+            [
+                or.powf(2.2).clamp(0.0, 1.0),
+                og.powf(2.2).clamp(0.0, 1.0),
+                ob.powf(2.2).clamp(0.0, 1.0),
+            ]
+        }
+    }
+}
+
+/// Runtime parameters for linear-HDR distance and height exponential fog with
+/// aerial perspective, horizon blending, and Mie-style sun tinting (B-134).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FogConfig {
+    /// Master runtime toggle (default `false` so existing scenes remain unchanged).
+    pub enabled: bool,
+    /// Linear RGB base fog color.
+    pub color: [f32; 3],
+    /// Global exponential distance fog density (`>= 0.0`).
+    pub density: f32,
+    /// Distance from the camera (world units) before fog begins accumulating.
+    pub start_distance: f32,
+    /// Maximum fog blend opacity in `[0.0, 1.0]`.
+    pub max_opacity: f32,
+    /// Exponential height fog density (`>= 0.0`; `0.0` disables the height term).
+    pub height_density: f32,
+    /// Height attenuation rate (higher values confine fog closer to `height_base`).
+    pub height_falloff: f32,
+    /// World-space Y elevation where height fog density is maximum.
+    pub height_base: f32,
+    /// Linear RGB horizon tint color blended by aerial perspective.
+    pub horizon_color: [f32; 3],
+    /// Strength of aerial perspective horizon blending in `[0.0, 1.0]`.
+    pub aerial_perspective: f32,
+    /// Linear RGB directional sun forward-scattering tint.
+    pub sun_color: [f32; 3],
+    /// Intensity of directional sun forward-scattering tint (`>= 0.0`).
+    pub sun_intensity: f32,
+    /// Exponent controlling the tightness of the sun scattering halo (`>= 1.0`).
+    pub sun_exponent: f32,
+}
+
+impl Default for FogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.55, 0.65, 0.78],
+            density: 0.015,
+            start_distance: 2.0,
+            max_opacity: 1.0,
+            height_density: 0.02,
+            height_falloff: 0.12,
+            height_base: 0.0,
+            horizon_color: [0.72, 0.80, 0.92],
+            aerial_perspective: 0.65,
+            sun_color: [1.0, 0.88, 0.68],
+            sun_intensity: 0.35,
+            sun_exponent: 12.0,
+        }
+    }
+}
+
+/// Evaluate the exponential distance + height fog blend factor in `[0, max_opacity]`.
+/// Mirrors `applyExponentialFog` in `shaders/post_composite.comp` (B-134).
+#[must_use]
+pub fn evaluate_fog_factor(camera_pos: Vec3, world_pos: Vec3, config: &FogConfig) -> f32 {
+    if !config.enabled {
+        return 0.0;
+    }
+    let to_pixel = world_pos - camera_pos;
+    let dist = to_pixel.length();
+    if !dist.is_finite() {
+        return 0.0;
+    }
+    let density = config.density.max(0.0);
+    let start_distance = config.start_distance.max(0.0);
+    let max_opacity = config.max_opacity.clamp(0.0, 1.0);
+    let height_density = config.height_density.max(0.0);
+    let height_falloff = config.height_falloff.max(0.0);
+
+    let effective_dist = (dist - start_distance).max(0.0);
+    let mut optical_depth = effective_dist * density;
+    if height_density > 0.0 && effective_dist > 0.0 {
+        let y0 = camera_pos.y - config.height_base;
+        let y1 = world_pos.y - config.height_base;
+        let dy = y1 - y0;
+        let avg_height_density = if height_falloff > 1e-5 && (height_falloff * dy).abs() > 1e-4 {
+            let e0 = (-(height_falloff * y0).clamp(-20.0, 20.0)).exp();
+            let e1 = (-(height_falloff * y1).clamp(-20.0, 20.0)).exp();
+            (e0 - e1) / (height_falloff * dy)
+        } else {
+            (-(height_falloff * 0.5 * (y0 + y1)).clamp(-20.0, 20.0)).exp()
+        };
+        optical_depth += height_density * effective_dist * avg_height_density.max(0.0);
+    }
+    (1.0 - (-optical_depth.max(0.0)).exp()).clamp(0.0, max_opacity)
+}
+
+/// Apply distance + height exponential fog with aerial perspective and horizon/sun tinting
+/// to a linear-HDR RGB color. Mirrors `applyExponentialFog` in `shaders/post_composite.comp`.
+#[must_use]
+pub fn apply_fog_rgb(
+    scene_rgb: [f32; 3],
+    camera_pos: Vec3,
+    world_pos: Vec3,
+    sun_dir: Vec3,
+    config: &FogConfig,
+) -> [f32; 3] {
+    if !config.enabled {
+        return scene_rgb;
+    }
+    let to_pixel = world_pos - camera_pos;
+    let dist = to_pixel.length();
+    let view_dir = if dist > 1e-6 {
+        to_pixel / dist
+    } else {
+        Vec3::NEG_Z
+    };
+    let fog_amount = evaluate_fog_factor(camera_pos, world_pos, config);
+    let aerial = config.aerial_perspective.clamp(0.0, 1.0);
+    let horizon_mix = ((1.0 - view_dir.y.abs()).clamp(0.0, 1.0).powf(4.0) * aerial).clamp(0.0, 1.0);
+
+    let mut fog_color = [
+        config.color[0].max(0.0) * (1.0 - horizon_mix)
+            + config.horizon_color[0].max(0.0) * horizon_mix,
+        config.color[1].max(0.0) * (1.0 - horizon_mix)
+            + config.horizon_color[1].max(0.0) * horizon_mix,
+        config.color[2].max(0.0) * (1.0 - horizon_mix)
+            + config.horizon_color[2].max(0.0) * horizon_mix,
+    ];
+    let sun_intensity = config.sun_intensity.max(0.0);
+    if sun_intensity > 0.0 {
+        let sdir = sun_dir.normalize_or_zero();
+        let sun_cos = view_dir.dot(sdir).max(0.0);
+        let sun_scatter = sun_cos.powf(config.sun_exponent.max(1.0)) * sun_intensity;
+        fog_color[0] += config.sun_color[0].max(0.0) * sun_scatter;
+        fog_color[1] += config.sun_color[1].max(0.0) * sun_scatter;
+        fog_color[2] += config.sun_color[2].max(0.0) * sun_scatter;
+    }
+    [
+        scene_rgb[0] * (1.0 - fog_amount) + fog_color[0] * fog_amount,
+        scene_rgb[1] * (1.0 - fog_amount) + fog_color[1] * fog_amount,
+        scene_rgb[2] * (1.0 - fog_amount) + fog_color[2] * fog_amount,
+    ]
+}
+
+/// Quality preset for the FXAA anti-aliasing compute pass (B-136).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FxaaQuality {
+    /// Fast edge smoothing (4 search steps, looser edge threshold).
+    Low,
+    /// Balanced edge smoothing (8 search steps, default).
+    #[default]
+    Medium,
+    /// High-quality edge smoothing (12 search steps, tighter edge threshold).
+    High,
+    /// Maximum edge span smoothing (16 search steps, finest sub-pixel blend).
+    Extreme,
+}
+
+impl FxaaQuality {
+    /// Returns `(edge_threshold, edge_threshold_min, subpix_quality, max_search_steps)`.
+    #[must_use]
+    pub fn params(self) -> (f32, f32, f32, u32) {
+        match self {
+            FxaaQuality::Low => (0.25, 0.0833, 0.5, 4),
+            FxaaQuality::Medium => (0.166, 0.0625, 0.75, 8),
+            FxaaQuality::High => (0.125, 0.0312, 0.85, 12),
+            FxaaQuality::Extreme => (0.063, 0.0312, 1.0, 16),
+        }
+    }
+}
+
+/// Runtime parameters for the FXAA post-processing anti-aliasing pass (B-136).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FxaaConfig {
+    /// Master runtime toggle (default `false`).
+    pub enabled: bool,
+    /// Quality preset controlling edge search span and default thresholds.
+    pub quality: FxaaQuality,
+    /// Local contrast threshold required to trigger edge smoothing (`[0.01, 1.0]`).
+    pub edge_threshold: f32,
+    /// Minimum darkness threshold below which edges are ignored (`[0.0, 0.5]`).
+    pub edge_threshold_min: f32,
+    /// Sub-pixel aliasing removal blend factor (`[0.0, 1.0]`).
+    pub subpix_quality: f32,
+}
+
+impl Default for FxaaConfig {
+    fn default() -> Self {
+        Self::from_quality(FxaaQuality::Medium, false)
+    }
+}
+
+impl FxaaConfig {
+    /// Build a configuration initialized with `quality`'s preset thresholds.
+    #[must_use]
+    pub fn from_quality(quality: FxaaQuality, enabled: bool) -> Self {
+        let (edge_threshold, edge_threshold_min, subpix_quality, _) = quality.params();
+        Self {
+            enabled,
+            quality,
+            edge_threshold,
+            edge_threshold_min,
+            subpix_quality,
+        }
+    }
+}
+
+/// Rec. 709 relative luminance used by `shaders/fxaa.comp` (B-136).
+#[must_use]
+pub fn fxaa_luma(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0].max(0.0) + 0.7152 * rgb[1].max(0.0) + 0.0722 * rgb[2].max(0.0)
 }
 
 /// Runtime parameters for the half-res depth-based SSAO pass (B-092).

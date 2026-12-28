@@ -163,6 +163,21 @@ pub struct Material {
     /// Defaults to `false` so existing scenes remain unchanged unless opted in.
     #[serde(default)]
     pub parallax_enabled: bool,
+    /// Render both front and back faces (`vk::CullModeFlags::NONE`) instead of backface culling.
+    #[serde(default)]
+    pub double_sided: bool,
+    /// Linear RGB emissive radiance multiplier added after lighting (B-135).
+    #[serde(default)]
+    pub emissive_factor: [f32; 3],
+    /// Optional sRGB emissive texture multiplied with `emissive_factor` (B-135).
+    #[serde(default)]
+    pub emissive_texname: String,
+    /// Optional linear ambient occlusion map (red channel, e.g. glTF occlusionTexture) (B-135).
+    #[serde(default)]
+    pub ao_texname: String,
+    /// Render material unlit (`albedo + emissive`, bypassing lights/shadows/reflections) (B-135).
+    #[serde(default)]
+    pub unlit: bool,
 }
 
 impl Material {
@@ -187,6 +202,11 @@ impl Material {
             uv_offset: [0.0, 0.0],
             height_texname: String::new(),
             parallax_enabled: false,
+            double_sided: false,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texname: String::new(),
+            ao_texname: String::new(),
+            unlit: false,
         }
     }
 }
@@ -1191,6 +1211,19 @@ mod tests {
         assert_eq!(material, decoded_material);
         assert_eq!(decoded_material.alpha_mode, AlphaMode::Opaque);
         assert!((decoded_material.opacity - 1.0).abs() < 1e-6);
+        assert!(!decoded_material.double_sided);
+
+        // Legacy material without `double_sided` must deserialize with `double_sided == false`.
+        let mut legacy_val = to_value(&material).unwrap();
+        if let Value::Map(ref mut entries) = legacy_val {
+            entries.retain(|(k, _)| k != "double_sided");
+        }
+        let decoded_legacy: Material = from_value(legacy_val).unwrap();
+        assert!(!decoded_legacy.double_sided);
+        let mut ds_mat = material.clone();
+        ds_mat.double_sided = true;
+        let decoded_ds: Material = from_value(to_value(&ds_mat).unwrap()).unwrap();
+        assert!(decoded_ds.double_sided);
 
         let verts = vec![
             Vertex8f32::from_f64(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),

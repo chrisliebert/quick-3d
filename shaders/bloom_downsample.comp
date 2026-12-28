@@ -1,5 +1,13 @@
 #version 450
 
+// Relaxed precision guard (B-138): compile with -DQ3D_RELAXED_PRECISION=1 to
+// emit SPIR-V RelaxedPrecision decorations on safe HDR bloom intermediates.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
 // Bloom threshold + 4-tap bilinear downsample pass (B-092).
 // Level 0 reads the HDR scene target and applies the soft-knee luminance
 // threshold; deeper levels downsample the previous mip without re-thresholding.
@@ -14,12 +22,12 @@ layout(push_constant) uniform BloomDownsampleParams {
     vec4 params;
 } pc;
 
-vec3 applySoftThreshold(vec3 color, float threshold, float knee) {
-    float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    float k = max(knee, 1e-4);
-    float soft = clamp(lum - threshold + k, 0.0, 2.0 * k);
+Q3D_MP vec3 applySoftThreshold(Q3D_MP vec3 color, Q3D_MP float threshold, Q3D_MP float knee) {
+    Q3D_MP float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    Q3D_MP float k = max(knee, 1e-4);
+    Q3D_MP float soft = clamp(lum - threshold + k, 0.0, 2.0 * k);
     soft = (soft * soft) / (4.0 * k);
-    float contrib = max(soft, lum - threshold) / max(lum, 1e-4);
+    Q3D_MP float contrib = max(soft, lum - threshold) / max(lum, 1e-4);
     return color * max(contrib, 0.0);
 }
 
@@ -35,7 +43,7 @@ void main() {
     vec2 off = 0.25 * invDst;
 
     // 4-tap bilinear tent covering a 2x2 source footprint smoothly.
-    vec3 c = 0.25 * (
+    Q3D_MP vec3 c = 0.25 * (
         texture(srcTex, uv + vec2(-off.x, -off.y)).rgb +
         texture(srcTex, uv + vec2( off.x, -off.y)).rgb +
         texture(srcTex, uv + vec2(-off.x,  off.y)).rgb +

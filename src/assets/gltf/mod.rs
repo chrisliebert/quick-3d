@@ -364,6 +364,33 @@ fn gltf_material(material: gltf::Material) -> crate::common::Material {
         gltf::material::AlphaMode::Mask => AlphaMode::Mask(material.alpha_cutoff().unwrap_or(0.5)),
         gltf::material::AlphaMode::Blend => AlphaMode::Blend,
     };
+    out.double_sided = material.double_sided();
+    let emissive_strength = material.emissive_strength().unwrap_or(1.0).max(0.0);
+    let ef = material.emissive_factor();
+    out.emissive_factor = [
+        ef[0] * emissive_strength,
+        ef[1] * emissive_strength,
+        ef[2] * emissive_strength,
+    ];
+    if let Some(info) = material.emissive_texture() {
+        let src = info.texture().source();
+        out.emissive_texname = match src.source() {
+            gltf::image::Source::Uri { uri, .. } => uri.to_string(),
+            gltf::image::Source::View { .. } => {
+                src.name().map(str::to_string).unwrap_or_else(|| format!("gltf_image_{}", src.index()))
+            }
+        };
+    }
+    if let Some(info) = material.occlusion_texture() {
+        let src = info.texture().source();
+        out.ao_texname = match src.source() {
+            gltf::image::Source::Uri { uri, .. } => uri.to_string(),
+            gltf::image::Source::View { .. } => {
+                src.name().map(str::to_string).unwrap_or_else(|| format!("gltf_image_{}", src.index()))
+            }
+        };
+    }
+    out.unlit = material.unlit();
     out
 }
 

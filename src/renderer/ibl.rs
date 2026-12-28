@@ -16,6 +16,48 @@ pub fn ibl_mip_count(size: u32) -> u32 {
     (u32::BITS - size.leading_zeros()).clamp(1, IBL_MAX_MIP_LEVELS)
 }
 
+/// Ray-AABB parallax correction for local reflection probes (B-137).
+///
+/// Intersects `(world_pos, reflect_dir)` against the proxy AABB `[box_min, box_max]`
+/// and returns the normalized direction from `probe_pos` to the exit intersection.
+/// Mirrors `parallaxCorrectDir` in `shaders/vulkan.frag` and `shaders/vulkan_rt.frag`.
+#[must_use]
+pub fn parallax_correct_cubemap_dir(
+    world_pos: Vec3,
+    reflect_dir: Vec3,
+    probe_pos: Vec3,
+    box_min: Vec3,
+    box_max: Vec3,
+) -> Vec3 {
+    let r = reflect_dir.normalize_or_zero();
+    if r.length_squared() < 1e-12
+        || box_max.x <= box_min.x
+        || box_max.y <= box_min.y
+        || box_max.z <= box_min.z
+    {
+        return reflect_dir;
+    }
+    let safe_r = Vec3::new(
+        if r.x.abs() > 1e-6 { r.x } else { if r.x >= 0.0 { 1e-6 } else { -1e-6 } },
+        if r.y.abs() > 1e-6 { r.y } else { if r.y >= 0.0 { 1e-6 } else { -1e-6 } },
+        if r.z.abs() > 1e-6 { r.z } else { if r.z >= 0.0 { 1e-6 } else { -1e-6 } },
+    );
+    let first_plane = (box_max - world_pos) / safe_r;
+    let second_plane = (box_min - world_pos) / safe_r;
+    let furthest_plane = first_plane.max(second_plane);
+    let dist = furthest_plane.x.min(furthest_plane.y.min(furthest_plane.z));
+    if !dist.is_finite() || dist <= 0.0 {
+        return r;
+    }
+    let hit_pos = world_pos + r * dist;
+    let corrected = hit_pos - probe_pos;
+    if corrected.length_squared() > 1e-12 {
+        corrected.normalize()
+    } else {
+        r
+    }
+}
+
 /// Edge length of mip `level` in a cubemap of edge `size`.
 #[must_use]
 pub fn ibl_mip_dim(size: u32, level: u32) -> u32 {

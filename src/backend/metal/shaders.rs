@@ -58,6 +58,8 @@ struct FrameUniforms {
     // xyz = probe position, w = probe radius (0 disables probe blending;
     // the Metal backend has no probe capture yet and always uploads 0)
     float4 probePosition;
+    float4 probeBoxMin;
+    float4 probeBoxMax;
 };
 
 struct DrawBlock {
@@ -66,7 +68,7 @@ struct DrawBlock {
     float4 diffuse;       // offset 128 (rgb = diffuse, a = hasCustomTexture)
 };
 
-// Mirrors renderer.rs `MaterialUniforms` (64 bytes).
+// Mirrors renderer.rs `MaterialUniforms` (96 bytes).
 struct MaterialUniforms {
     // x = metallicFactor, y = roughnessFactor, z = opacity, w = alphaCutoff (< 0 disables cutout)
     float4 pbrParams;
@@ -74,8 +76,12 @@ struct MaterialUniforms {
     float4 uvTransform;
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     float4 mapFlags;
-    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = hasEmissive
     float4 parallaxParams;
+    // rgb = linear emissiveFactor, w = unlit (0.0 or 1.0)
+    float4 emissiveParams;
+    // x = hasAo, y = aoStrength, zw = reserved
+    float4 aoParams;
 };
 
 struct VertexOut {
@@ -271,6 +277,8 @@ fragment half4 quick3d_lit_fragment(
     texturecube<float> skyboxCubemap [[texture(5)]],
     texture2d<float> sceneHistoryColor [[texture(6)]],
     texture2d<float> sceneHistoryDepth [[texture(7)]],
+    texture2d<float> emissiveTex [[texture(8)]],
+    texture2d<float> aoTex [[texture(9)]],
     sampler diffuseSampler [[sampler(0)]],
     sampler shadowSampler [[sampler(1)]],
     sampler skyboxSampler [[sampler(2)]],
@@ -292,6 +300,24 @@ fragment half4 quick3d_lit_fragment(
     float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
     if (matUbo.pbrParams.w >= 0.0 && outAlpha < matUbo.pbrParams.w) {
         discard_fragment();
+    }
+
+    float3 emissive = max(matUbo.emissiveParams.rgb, float3(0.0));
+    if (matUbo.parallaxParams.w > 0.5) {
+        emissive *= max(emissiveTex.sample(diffuseSampler, uv).rgb, float3(0.0));
+    }
+
+    if (matUbo.emissiveParams.w > 0.5) {
+        float3 unlitColor = albedo + emissive;
+        if (uniforms.lightParams.z > 0.5) {
+            unlitColor = acesTonemap(unlitColor);
+        }
+        return half4(half3(max(unlitColor, float3(0.0))), half(outAlpha));
+    }
+
+    float ao = 1.0;
+    if (matUbo.aoParams.x > 0.5) {
+        ao = mix(1.0, clamp(aoTex.sample(diffuseSampler, uv).r, 0.0, 1.0), clamp(matUbo.aoParams.y, 0.0, 1.0));
     }
 
     float nLenSq = dot(in.worldNormal, in.worldNormal);
@@ -401,7 +427,7 @@ fragment half4 quick3d_lit_fragment(
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
-    float3 color = diffuseIBL + specIBL + Lo;
+    float3 color = (diffuseIBL + specIBL) * ao + Lo + emissive;
     if (uniforms.lightParams.z > 0.5) {
         color = acesTonemap(color);
     }

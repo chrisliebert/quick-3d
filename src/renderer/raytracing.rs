@@ -70,6 +70,7 @@ pub(crate) struct VulkanRayTracing {
     pub descriptor_set: vk::DescriptorSet,
     pub pipeline_layout: vk::PipelineLayout,
     pub graphics_pipeline: vk::Pipeline,
+    pub graphics_pipeline_double_sided: vk::Pipeline,
     pub blend_pipeline: vk::Pipeline,
     positions: Option<GpuBuffer>,
     indices: Option<GpuBuffer>,
@@ -95,6 +96,7 @@ impl Default for VulkanRayTracing {
             descriptor_set: vk::DescriptorSet::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             graphics_pipeline: vk::Pipeline::null(),
+            graphics_pipeline_double_sided: vk::Pipeline::null(),
             blend_pipeline: vk::Pipeline::null(),
             positions: None,
             indices: None,
@@ -132,6 +134,10 @@ impl VulkanRayTracing {
         if self.graphics_pipeline != vk::Pipeline::null() {
             device.destroy_pipeline(self.graphics_pipeline, None);
             self.graphics_pipeline = vk::Pipeline::null();
+        }
+        if self.graphics_pipeline_double_sided != vk::Pipeline::null() {
+            device.destroy_pipeline(self.graphics_pipeline_double_sided, None);
+            self.graphics_pipeline_double_sided = vk::Pipeline::null();
         }
         if self.blend_pipeline != vk::Pipeline::null() {
             device.destroy_pipeline(self.blend_pipeline, None);

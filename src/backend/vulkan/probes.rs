@@ -7,6 +7,9 @@ use super::*;
 pub(crate) struct ReflectionProbe {
     pub(crate) position: Vec3,
     pub(crate) radius: f32,
+    pub(crate) aabb_min: Vec3,
+    pub(crate) aabb_max: Vec3,
+    pub(crate) parallax_corrected: bool,
     pub(crate) baked: bool,
     pub(crate) cubemap: VulkanCubemap,
 }
@@ -39,6 +42,13 @@ pub(crate) fn probe_face_camera(position: Vec3, forward: Vec3, up: Vec3) -> Came
         yaw: 0.0,
         pitch: 0.0,
         roll: 0.0,
+        fov_rad: std::f32::consts::FRAC_PI_2,
+        near_plane: 0.1,
+        far_plane: 500.0,
+        aspect: 1.0,
+        target_distance: 1.0,
+        ortho_bounds: [-1.0, 1.0, -1.0, 1.0],
+        is_ortho: false,
     }
 }
 
@@ -104,7 +114,11 @@ impl VulkanState {
             for (face, (forward, up)) in PROBE_FACE_DIRS.iter().enumerate() {
                 let face_camera = probe_face_camera(probe_pos, *forward, *up);
                 // Frame uniforms: reuse the frame UBO scratch of the current frame slot.
-                let light_pos = Vec3::new(30.0, 60.0, 20.0);
+                let mut dir_lights =
+                    [DirectionalLightUniforms::default(); MAX_DIRECTIONAL_LIGHTS];
+                let (dir_light_count, primary_dir_idx, primary_dir) =
+                    self.dir_light_table.pack(&mut dir_lights);
+                let light_pos = primary_dir * 70.0;
                 let uniforms = FrameUniforms {
                     projection: face_camera.projection_matrix,
                     view: face_camera.modelview_matrix,
@@ -139,6 +153,10 @@ impl VulkanState {
                     cascade_splits: [0.0, 0.0, 0.0, 1.0],
                     probe_position: [0.0; 4],
                     local_shadows: [LocalShadowUniforms::default(); MAX_LIGHTS],
+                    dir_light_params: [dir_light_count as f32, primary_dir_idx as f32, 0.0, 0.0],
+                    dir_lights,
+                    probe_box_min: [0.0; 4],
+                    probe_box_max: [0.0; 4],
                 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -429,7 +447,7 @@ impl VulkanState {
             vk::SampleCountFlags::TYPE_1,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         )?;
-        let (pipeline_layout, pipeline, _blend) = create_main_pipeline(
+        let (pipeline_layout, pipeline, _ds, _blend) = create_main_pipeline(
             &self.device,
             render_pass,
             self.descriptor_set_layout,
@@ -509,9 +527,13 @@ impl VulkanState {
         let sampler = unsafe { self.device.create_sampler(&sampler_info, None)? };
         let descriptor_sets = self.reflection_descriptor_sets;
         let id = self.reflection_probes.len();
+        let safe_radius = radius.max(0.0);
         self.reflection_probes.push(ReflectionProbe {
             position,
-            radius: radius.max(0.0),
+            radius: safe_radius,
+            aabb_min: position - Vec3::splat(safe_radius),
+            aabb_max: position + Vec3::splat(safe_radius),
+            parallax_corrected: safe_radius > 0.0,
             baked: false,
             cubemap: VulkanCubemap {
                 image,
@@ -524,6 +546,30 @@ impl VulkanState {
         });
         self.probe_uniform_dirty = true;
         Ok(ReflectionProbeId(id))
+    }
+
+    pub(crate) fn set_reflection_probe_bounds(
+        &mut self,
+        id: ReflectionProbeId,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    ) -> bool {
+        let Some(probe) = self.reflection_probes.get_mut(id.0) else {
+            return false;
+        };
+        let mn = aabb_min.min(aabb_max);
+        let mx = aabb_min.max(aabb_max);
+        probe.aabb_min = mn;
+        probe.aabb_max = mx;
+        probe.parallax_corrected = mx.x > mn.x && mx.y > mn.y && mx.z > mn.z;
+        self.probe_uniform_dirty = true;
+        true
+    }
+
+    pub(crate) fn reflection_probe_bounds(&self, id: ReflectionProbeId) -> Option<(Vec3, Vec3)> {
+        self.reflection_probes
+            .get(id.0)
+            .map(|p| (p.aabb_min, p.aabb_max))
     }
 
     pub(crate) fn remove_reflection_probe(&mut self, id: ReflectionProbeId) -> bool {

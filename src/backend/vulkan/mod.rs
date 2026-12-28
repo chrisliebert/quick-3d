@@ -72,6 +72,7 @@ const BLOOM_BLUR_SPV: &[u8] =
 const SSAO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/ssao.comp.spv"));
 const POST_COMPOSITE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post_composite.comp.spv"));
+const FXAA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/fxaa.comp.spv"));
 const VULKAN_OIT_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/vulkan_oit.frag.spv"));
 
@@ -106,6 +107,12 @@ pub(crate) struct VulkanState {
     hdr_color_memory: vk::DeviceMemory,
     hdr_color_view: vk::ImageView,
     tonemapping_enabled: bool,
+    tonemap_mode: TonemapMode,
+    exposure: f32,
+    bloom_config: BloomConfig,
+    ssao_config: SsaoConfig,
+    fog_config: FogConfig,
+    fxaa_config: FxaaConfig,
     oit_enabled: bool,
     /// Ordered compositor pass chain (B-091, B-092).
     post_chain: Vec<PassNode>,
@@ -150,6 +157,7 @@ pub(crate) struct VulkanState {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     graphics_pipeline: vk::Pipeline,
+    graphics_pipeline_double_sided: vk::Pipeline,
     blend_pipeline: vk::Pipeline,
     /// Cached `(vertex, fragment)` Vulkan shader modules keyed by runtime permutation (B-098).
     shader_permutation_cache: crate::shader::ShaderPermutationCache<CachedShaderModules>,
@@ -176,6 +184,10 @@ pub(crate) struct VulkanState {
 
     descriptor_pool: vk::DescriptorPool,
     shared_sampler: vk::Sampler,
+    anisotropy_supported: bool,
+    device_max_anisotropy: f32,
+    device_max_lod_bias: f32,
+    sampler_config: SamplerConfig,
     default_normal_image: vk::Image,
     default_normal_memory: vk::DeviceMemory,
     default_normal_view: vk::ImageView,
@@ -206,6 +218,7 @@ pub(crate) struct VulkanState {
     shadow_descriptor_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
     shadow_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
+    shadow_pipeline_double_sided: vk::Pipeline,
 
     // Local (point/spot) shadow cube-array atlas (B-089)
     local_light_shadows_enabled: bool,
@@ -232,6 +245,7 @@ pub(crate) struct VulkanState {
     shadows_enabled: bool,
     local_lights_enabled: bool,
     light_table: LightTable,
+    dir_light_table: DirectionalLightTable,
     /// Active directional shadow cascade count (1..=3).
     shadow_cascades: u32,
     last_cascade_count: usize,
@@ -433,7 +447,14 @@ impl VulkanState {
         let dev_props = unsafe { instance.get_physical_device_properties(physical_device) };
         let dev_features = unsafe { instance.get_physical_device_features(physical_device) };
         let anisotropy_enabled = dev_features.sampler_anisotropy == vk::TRUE;
-        let max_anisotropy = dev_props.limits.max_sampler_anisotropy.clamp(1.0, 8.0);
+        let device_max_anisotropy = dev_props.limits.max_sampler_anisotropy.max(1.0);
+        let device_max_lod_bias = dev_props.limits.max_sampler_lod_bias.max(0.0);
+        let sampler_config = SamplerConfig::default().clamp_to_limits(
+            anisotropy_enabled,
+            device_max_anisotropy,
+            device_max_lod_bias,
+        );
+        let max_anisotropy = sampler_config.anisotropy;
         let msaa_samples = choose_msaa_samples(&dev_props);
         let cube_array_supported = dev_features.image_cube_array == vk::TRUE;
         let independent_blend_supported = dev_features.independent_blend == vk::TRUE;
@@ -603,7 +624,8 @@ impl VulkanState {
             skin_influence_buffers,
             skin_influence_caps,
         ) = create_skin_descriptor_resources(&instance, physical_device, &device)?;
-        let (pipeline_layout, graphics_pipeline, blend_pipeline) = create_main_pipeline(
+        let (pipeline_layout, graphics_pipeline, graphics_pipeline_double_sided, blend_pipeline) =
+            create_main_pipeline(
             &device,
             render_pass,
             descriptor_set_layout,
@@ -667,7 +689,7 @@ impl VulkanState {
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((pool_texture_cap * 7 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((pool_texture_cap * 9 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count((pool_texture_cap * 2 + 16) * MAX_FRAMES_IN_FLIGHT as u32),
@@ -702,14 +724,11 @@ impl VulkanState {
             .address_mode_u(vk::SamplerAddressMode::REPEAT)
             .address_mode_v(vk::SamplerAddressMode::REPEAT)
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .mip_lod_bias(sampler_config.mip_lod_bias)
             .min_lod(0.0)
             .max_lod(16.0)
-            .anisotropy_enable(anisotropy_enabled)
-            .max_anisotropy(if anisotropy_enabled {
-                max_anisotropy
-            } else {
-                1.0
-            });
+            .anisotropy_enable(anisotropy_enabled && sampler_config.anisotropy > 1.0)
+            .max_anisotropy(sampler_config.anisotropy);
         let shared_sampler = unsafe { device.create_sampler(&sampler_info, None)? };
 
         // Shadow resources
@@ -758,6 +777,7 @@ impl VulkanState {
             shadow_descriptor_sets,
             shadow_pipeline_layout,
             shadow_pipeline,
+            shadow_pipeline_double_sided,
         ) = create_shadow_pipeline(
             &device,
             shadow_render_pass,
@@ -874,6 +894,9 @@ impl VulkanState {
             &frame_ubo_buffers,
             skybox_size,
             &skybox_pixels,
+            anisotropy_enabled && max_anisotropy > 1.0,
+            max_anisotropy,
+            sampler_config.mip_lod_bias,
         )?;
 
         let reflection_color_sampler = unsafe {
@@ -1160,13 +1183,18 @@ impl VulkanState {
                 roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
                 metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
                 height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
+                emissive_slot: lookup(&mat.emissive_texname, TextureColorSpace::Srgb),
+                ao_slot: lookup(&mat.ao_texname, TextureColorSpace::Linear),
                 parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
                 alpha_mode: mat.alpha_mode,
+                double_sided: mat.double_sided,
                 uv_scale: mat.uv_scale,
                 uv_offset: mat.uv_offset,
+                emissive_factor: mat.emissive_factor,
+                unlit: mat.unlit,
             };
             let mat_uniforms = resolved.to_uniforms();
             let (ubo_buffer, ubo_memory) = upload_device_local_buffer(
@@ -1208,6 +1236,18 @@ impl VulkanState {
                 .and_then(|t| t.as_ref())
                 .map(|t| t.view)
                 .unwrap_or(white_view);
+            let emissive_view = resolved
+                .emissive_slot
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
+            let ao_view = resolved
+                .ao_slot
+                .and_then(|i| textures.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| t.view)
+                .unwrap_or(white_view);
 
             let ds_layouts = [descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
             let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -1226,6 +1266,8 @@ impl VulkanState {
                 rough_view,
                 metal_view,
                 height_view,
+                emissive_view,
+                ao_view,
                 &frame_ubo_buffers,
                 ubo_buffer,
                 local_shadow_cube_view,
@@ -1235,6 +1277,15 @@ impl VulkanState {
                 ubo_buffer,
                 ubo_memory,
                 descriptor_sets,
+                views: [
+                    albedo_view,
+                    normal_view,
+                    rough_view,
+                    metal_view,
+                    height_view,
+                    emissive_view,
+                    ao_view,
+                ],
             }));
         }
 
@@ -1251,6 +1302,7 @@ impl VulkanState {
             };
             let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
             let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+            let double_sided = mat.map(|m| m.double_sided).unwrap_or(false);
             let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
             let is_blank_name = tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
             let tex_idx = if tex_name.is_empty() {
@@ -1268,6 +1320,7 @@ impl VulkanState {
                 texture_index: tex_idx,
                 material_index: mat_opt,
                 alpha_mode,
+                double_sided,
                 material_diffuse: [
                     diffuse[0],
                     diffuse[1],
@@ -1349,6 +1402,12 @@ impl VulkanState {
                 hdr_color_memory,
                 hdr_color_view,
                 tonemapping_enabled: true,
+                tonemap_mode: TonemapMode::Aces,
+                exposure: 1.0,
+                bloom_config: BloomConfig::default(),
+                ssao_config: SsaoConfig::default(),
+                fog_config: FogConfig::default(),
+                fxaa_config: FxaaConfig::default(),
                 oit_enabled: false,
                 post_chain: default_post_chain(),
                 post_resources,
@@ -1395,6 +1454,7 @@ impl VulkanState {
                 descriptor_set_layout,
                 pipeline_layout,
                 graphics_pipeline,
+                graphics_pipeline_double_sided,
                 blend_pipeline,
                 shader_permutation_cache,
                 last_permutation_key: Some(initial_perm_key),
@@ -1415,6 +1475,10 @@ impl VulkanState {
                 frame_ubo_mapped,
                 descriptor_pool,
                 shared_sampler,
+                anisotropy_supported: anisotropy_enabled,
+                device_max_anisotropy,
+                device_max_lod_bias,
+                sampler_config,
                 default_normal_image,
                 default_normal_memory,
                 default_normal_view,
@@ -1440,6 +1504,7 @@ impl VulkanState {
                 shadow_framebuffers,
                 local_lights_enabled: true,
                 light_table: LightTable::with_capacity(MAX_LIGHTS),
+                dir_light_table: DirectionalLightTable::with_default_sun(),
                 shadow_cascades: 3,
                 last_cascade_count: 0,
                 last_cascade_matrices: [Mat4::IDENTITY; MAX_SHADOW_CASCADES],
@@ -1447,6 +1512,7 @@ impl VulkanState {
                 shadow_descriptor_sets,
                 shadow_pipeline_layout,
                 shadow_pipeline,
+                shadow_pipeline_double_sided,
                 local_light_shadows_enabled: true,
                 local_shadow_depth_format: shadow_depth_format,
                 local_shadow_image,
@@ -1909,6 +1975,8 @@ impl VulkanState {
         if !main_unchanged {
             unsafe {
                 self.device.destroy_pipeline(self.blend_pipeline, None);
+                self.device
+                    .destroy_pipeline(self.graphics_pipeline_double_sided, None);
                 self.device.destroy_pipeline(self.graphics_pipeline, None);
                 self.device
                     .destroy_pipeline_layout(self.pipeline_layout, None);
@@ -1925,8 +1993,12 @@ impl VulkanState {
                     return Err(err);
                 }
             };
-            let (pipeline_layout, graphics_pipeline, blend_pipeline) =
-                match create_main_pipeline_with_modules(
+            let (
+                pipeline_layout,
+                graphics_pipeline,
+                graphics_pipeline_double_sided,
+                blend_pipeline,
+            ) = match create_main_pipeline_with_modules(
                     &self.device,
                     self.render_pass,
                     self.descriptor_set_layout,
@@ -1964,6 +2036,7 @@ impl VulkanState {
             self.active_shader_frag_spv = shader.fragment_spv.clone();
             self.pipeline_layout = pipeline_layout;
             self.graphics_pipeline = graphics_pipeline;
+            self.graphics_pipeline_double_sided = graphics_pipeline_double_sided;
             self.blend_pipeline = blend_pipeline;
             self.active_shader_name = shader.name.clone();
             self.active_shader_vert_hash = vert_hash;
@@ -1971,19 +2044,23 @@ impl VulkanState {
         }
         if !shadow_unchanged {
             unsafe {
+                self.device
+                    .destroy_pipeline(self.shadow_pipeline_double_sided, None);
                 self.device.destroy_pipeline(self.shadow_pipeline, None);
                 self.device
                     .destroy_pipeline_layout(self.shadow_pipeline_layout, None);
             }
-            let (shadow_layout, shadow_pipeline) = create_shadow_graphics_pipeline(
-                &self.device,
-                self.shadow_render_pass,
-                self.shadow_descriptor_set_layout,
-                self.skin_descriptor_set_layout,
-                shader,
-            )?;
+            let (shadow_layout, shadow_pipeline, shadow_pipeline_double_sided) =
+                create_shadow_graphics_pipeline(
+                    &self.device,
+                    self.shadow_render_pass,
+                    self.shadow_descriptor_set_layout,
+                    self.skin_descriptor_set_layout,
+                    shader,
+                )?;
             self.shadow_pipeline_layout = shadow_layout;
             self.shadow_pipeline = shadow_pipeline;
+            self.shadow_pipeline_double_sided = shadow_pipeline_double_sided;
             self.active_shadow_vert_hash = shadow_vert_hash;
             self.shadow_dirty = true;
         }
@@ -2049,8 +2126,10 @@ impl VulkanState {
     }
 
     /// Recreates the skybox sampler so its `max_lod` covers the prefiltered IBL
-    /// chain of a freshly uploaded cubemap (B-090).
+    /// chain of a freshly uploaded cubemap (B-090) and matches the active
+    /// anisotropy / mip LOD bias configuration.
     fn refresh_skybox_ibl_sampler(&mut self, size: u32) -> Result<(), RendererError> {
+        let aniso_on = self.anisotropy_supported && self.sampler_config.anisotropy > 1.0;
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -2058,13 +2137,110 @@ impl VulkanState {
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .mip_lod_bias(self.sampler_config.mip_lod_bias)
             .min_lod(0.0)
             .max_lod((ibl_mip_count(size) - 1) as f32)
-            .anisotropy_enable(false)
-            .max_anisotropy(1.0);
+            .anisotropy_enable(aniso_on)
+            .max_anisotropy(if aniso_on {
+                self.sampler_config.anisotropy
+            } else {
+                1.0
+            });
         let sampler = unsafe { self.device.create_sampler(&sampler_info, None)? };
         let old = std::mem::replace(&mut self.skybox_cubemap.sampler, sampler);
         unsafe { self.device.destroy_sampler(old, None) };
+        Ok(())
+    }
+
+    /// Recreates `shared_sampler` and updates all live texture/material descriptor sets.
+    fn apply_sampler_config(&mut self, config: SamplerConfig) -> Result<(), RendererError> {
+        let clamped = config.clamp_to_limits(
+            self.anisotropy_supported,
+            self.device_max_anisotropy,
+            self.device_max_lod_bias,
+        );
+        if clamped == self.sampler_config {
+            return Ok(());
+        }
+        unsafe {
+            self.device.device_wait_idle()?;
+        }
+        let aniso_on = self.anisotropy_supported && clamped.anisotropy > 1.0;
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::REPEAT)
+            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .mip_lod_bias(clamped.mip_lod_bias)
+            .min_lod(0.0)
+            .max_lod(16.0)
+            .anisotropy_enable(aniso_on)
+            .max_anisotropy(if aniso_on { clamped.anisotropy } else { 1.0 });
+        let new_sampler = unsafe { self.device.create_sampler(&sampler_info, None)? };
+        let old_sampler = std::mem::replace(&mut self.shared_sampler, new_sampler);
+        self.sampler_config = clamped;
+
+        let white_view = self
+            .textures
+            .first()
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(self.default_normal_view);
+        for tex in self.textures.iter().flatten() {
+            write_pbr_descriptor_sets(
+                &self.device,
+                &tex.descriptor_sets,
+                self.shared_sampler,
+                self.shadow_depth_view,
+                self.shadow_sampler,
+                tex.view,
+                self.default_normal_view,
+                white_view,
+                white_view,
+                white_view,
+                white_view,
+                white_view,
+                &self.frame_ubo_buffers,
+                self.default_material_ubo,
+                self.local_shadow_cube_view,
+                self.local_shadow_sampler,
+            );
+        }
+        for mat in self.materials.iter().flatten() {
+            write_pbr_descriptor_sets(
+                &self.device,
+                &mat.descriptor_sets,
+                self.shared_sampler,
+                self.shadow_depth_view,
+                self.shadow_sampler,
+                mat.views[0],
+                mat.views[1],
+                mat.views[2],
+                mat.views[3],
+                mat.views[4],
+                mat.views[5],
+                mat.views[6],
+                &self.frame_ubo_buffers,
+                mat.ubo_buffer,
+                self.local_shadow_cube_view,
+                self.local_shadow_sampler,
+            );
+        }
+        unsafe {
+            self.device.destroy_sampler(old_sampler, None);
+        }
+        let skybox_size = (1u32 << self.skybox_cubemap.mip_levels.saturating_sub(1)).max(1);
+        self.refresh_skybox_ibl_sampler(skybox_size)?;
+        update_skybox_descriptor_sets(
+            &self.device,
+            &self.skybox_cubemap.descriptor_sets,
+            self.skybox_cubemap.view,
+            self.skybox_cubemap.sampler,
+            &self.frame_ubo_buffers,
+        );
+        self.write_reflection_descriptors();
         Ok(())
     }
 
@@ -2209,6 +2385,18 @@ impl VulkanState {
             .and_then(|t| t.as_ref())
             .map(|t| t.view)
             .unwrap_or(white_view);
+        let emissive_view = mat
+            .emissive_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
+        let ao_view = mat
+            .ao_slot
+            .and_then(|i| self.textures.get(i))
+            .and_then(|t| t.as_ref())
+            .map(|t| t.view)
+            .unwrap_or(white_view);
 
         let ds_layouts = [self.descriptor_set_layout; MAX_FRAMES_IN_FLIGHT];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
@@ -2236,6 +2424,8 @@ impl VulkanState {
             rough_view,
             metal_view,
             height_view,
+            emissive_view,
+            ao_view,
             &self.frame_ubo_buffers,
             ubo_buffer,
             self.local_shadow_cube_view,
@@ -2245,6 +2435,15 @@ impl VulkanState {
             ubo_buffer,
             ubo_memory,
             descriptor_sets,
+            views: [
+                albedo_view,
+                normal_view,
+                rough_view,
+                metal_view,
+                height_view,
+                emissive_view,
+                ao_view,
+            ],
         })
     }
 
@@ -2477,6 +2676,7 @@ impl VulkanState {
                 }],
             );
         }
+        let mut cur_local_shadow_ds = false;
         for &slot in light_slots {
             let light = match self.light_table.get(slot) {
                 Some(l) => l,
@@ -2511,6 +2711,19 @@ impl VulkanState {
                     for (idx, info) in mesh_infos.iter().enumerate() {
                         if !info.alive || info.index_count == 0 {
                             continue;
+                        }
+                        let want_ds = info.is_double_sided();
+                        if want_ds != cur_local_shadow_ds {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                if want_ds {
+                                    self.shadow_pipeline_double_sided
+                                } else {
+                                    self.shadow_pipeline
+                                },
+                            );
+                            cur_local_shadow_ds = want_ds;
                         }
                         if info.has_custom_buffers {
                             if let Some(Some(custom)) = self.custom_mesh_buffers.get(idx) {
@@ -2637,6 +2850,7 @@ impl VulkanState {
                 }],
             );
         }
+        let mut cur_shadow_ds = false;
         for cascade in 0..cascade_count {
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(self.shadow_render_pass)
@@ -2662,6 +2876,19 @@ impl VulkanState {
                 for (idx, info) in mesh_infos.iter().enumerate() {
                     if !info.alive || info.index_count == 0 {
                         continue;
+                    }
+                    let want_ds = info.is_double_sided();
+                    if want_ds != cur_shadow_ds {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            if want_ds {
+                                self.shadow_pipeline_double_sided
+                            } else {
+                                self.shadow_pipeline
+                            },
+                        );
+                        cur_shadow_ds = want_ds;
                     }
                     if info.has_custom_buffers {
                         if let Some(Some(custom)) = self.custom_mesh_buffers.get(idx) {
@@ -2889,7 +3116,10 @@ impl VulkanState {
                 radius: 1.0,
             }
         };
-        let light_pos = Vec3::new(30.0, 60.0, 20.0);
+        let mut dir_lights = [DirectionalLightUniforms::default(); MAX_DIRECTIONAL_LIGHTS];
+        let (dir_light_count, primary_dir_idx, primary_dir) =
+            self.dir_light_table.pack(&mut dir_lights);
+        let light_pos = primary_dir * 70.0;
         let light_moved = self.last_light_pos.distance(light_pos) > 0.001;
         let light_space_matrix = fit_directional_shadow_matrix(camera, &scene_bounds, light_pos);
         let cascade_count = (self.shadow_cascades as usize).clamp(1, MAX_SHADOW_CASCADES);
@@ -2907,7 +3137,7 @@ impl VulkanState {
 
         let vw = self.swapchain_extent.width.max(1) as f32;
         let vh = self.swapchain_extent.height.max(1) as f32;
-        let probe_position = self
+        let (probe_position, probe_box_min, probe_box_max) = self
             .reflection_probes
             .iter()
             .filter(|p| p.baked)
@@ -2916,8 +3146,19 @@ impl VulkanState {
                     .distance_squared(camera.position)
                     .total_cmp(&b.position.distance_squared(camera.position))
             })
-            .map(|p| [p.position.x, p.position.y, p.position.z, p.radius])
-            .unwrap_or([0.0; 4]);
+            .map(|p| {
+                (
+                    [p.position.x, p.position.y, p.position.z, p.radius],
+                    [
+                        p.aabb_min.x,
+                        p.aabb_min.y,
+                        p.aabb_min.z,
+                        if p.parallax_corrected { 1.0 } else { 0.0 },
+                    ],
+                    [p.aabb_max.x, p.aabb_max.y, p.aabb_max.z, 0.0],
+                )
+            })
+            .unwrap_or(([0.0; 4], [0.0; 4], [0.0; 4]));
 
         // B-089: per-light cube/spot shadow matrices. Slot order matches the
         // packed LightUniforms array (live lights in slot order).
@@ -2992,9 +3233,23 @@ impl VulkanState {
         let bloom_pass_enabled = node_enabled(PostPass::Bloom);
         let ssao_pass_enabled = node_enabled(PostPass::Ssao);
         let sr_enabled = self.reflections_enabled && ssr_pass_enabled;
-        let tonemap_active = self.tonemapping_enabled && tonemap_pass_enabled;
+        let tonemap_active = self.tonemapping_enabled
+            && self.tonemap_mode != TonemapMode::None
+            && tonemap_pass_enabled;
+        let exposure_active = (self.exposure - 1.0).abs() > 1e-4;
         let bloom_active = self.hdr_target && self.post_resources.is_some() && bloom_pass_enabled;
         let ssao_active = self.hdr_target && self.post_resources.is_some() && ssao_pass_enabled;
+        let fog_active = self.hdr_target && self.post_resources.is_some() && self.fog_config.enabled;
+        let fxaa_chain_allows = self
+            .post_chain
+            .iter()
+            .find(|n| n.pass == PostPass::Fxaa)
+            .map(|n| n.enabled)
+            .unwrap_or(true);
+        let fxaa_active = self.hdr_target
+            && self.post_resources.is_some()
+            && self.fxaa_config.enabled
+            && fxaa_chain_allows;
         let oit_enabled = self.oit_enabled && self.hdr_target && self.post_resources.is_some();
         let oit_active;
         let perm_key = crate::shader::ShaderPermutationKey::new(
@@ -3067,6 +3322,10 @@ impl VulkanState {
             ],
             probe_position,
             local_shadows,
+            dir_light_params: [dir_light_count as f32, primary_dir_idx as f32, 0.0, 0.0],
+            dir_lights,
+            probe_box_min,
+            probe_box_max,
         };
         let mut uniforms = uniforms;
         let light_count = if self.local_lights_enabled {
@@ -3192,6 +3451,11 @@ impl VulkanState {
             self.ray_tracing.graphics_pipeline
         } else {
             self.graphics_pipeline
+        };
+        let lit_pipeline_double_sided = if rt_active {
+            self.ray_tracing.graphics_pipeline_double_sided
+        } else {
+            self.graphics_pipeline_double_sided
         };
         let lit_blend_pipeline = if rt_active {
             self.ray_tracing.blend_pipeline
@@ -3362,6 +3626,7 @@ impl VulkanState {
             };
             auto_batches_drawn = auto_batches.len();
 
+            let mut cur_double_sided = false;
             for &mesh_idx in &self.visible_meshes {
                 if batched_meshes.binary_search(&mesh_idx).is_ok() {
                     continue;
@@ -3377,6 +3642,19 @@ impl VulkanState {
                     let dist_sq = center.distance_squared(cam_pos);
                     self.transparent_scratch.push((dist_sq, mesh_idx));
                     continue;
+                }
+                let want_ds = info.is_double_sided();
+                if want_ds != cur_double_sided {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        if want_ds {
+                            lit_pipeline_double_sided
+                        } else {
+                            lit_pipeline
+                        },
+                    );
+                    cur_double_sided = want_ds;
                 }
                 if info.has_custom_buffers {
                     if let Some(Some(custom)) = self.custom_mesh_buffers.get(mesh_idx) {
@@ -3514,6 +3792,25 @@ impl VulkanState {
                     Ok(dst) => {
                         let mut slot = 0usize;
                         for batch in &auto_batches {
+                            let batch_ds = batch
+                                .groups
+                                .first()
+                                .and_then(|g| g.2.first())
+                                .and_then(|&mi| mesh_infos.get(mi))
+                                .map(|info| info.is_double_sided())
+                                .unwrap_or(false);
+                            if batch_ds != cur_double_sided {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    if batch_ds {
+                                        lit_pipeline_double_sided
+                                    } else {
+                                        lit_pipeline
+                                    },
+                                );
+                                cur_double_sided = batch_ds;
+                            }
                             let ds = batch
                                 .material_index
                                 .and_then(|mi| self.materials.get(mi))
@@ -3597,6 +3894,19 @@ impl VulkanState {
                         // Fall back to individual draws for every batched mesh.
                         for &mesh_idx in &batched_meshes {
                             if let Some(info) = mesh_infos.get(mesh_idx) {
+                                let want_ds = info.is_double_sided();
+                                if want_ds != cur_double_sided {
+                                    self.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        if want_ds {
+                                            lit_pipeline_double_sided
+                                        } else {
+                                            lit_pipeline
+                                        },
+                                    );
+                                    cur_double_sided = want_ds;
+                                }
                                 let (first, count) = self.selected_lod_ranges[mesh_idx];
                                 let pc = PushConstants {
                                     model: self.last_mesh_matrices[mesh_idx].to_cols_array_2d(),
@@ -3992,8 +4302,15 @@ impl VulkanState {
                 }
             }
 
-            // Compositor: bloom + half-res SSAO + OIT resolve + ACES tonemap compute passes (B-092, B-097, B-118).
-            if bloom_active || ssao_active || oit_active || tonemap_active {
+            // Compositor: bloom + half-res SSAO + OIT resolve + fog + exposure/tonemap + FXAA compute passes (B-092, B-097, B-118, B-133, B-134, B-136).
+            if bloom_active
+                || ssao_active
+                || oit_active
+                || fog_active
+                || fxaa_active
+                || tonemap_active
+                || exposure_active
+            {
                 let hdr_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                 let depth_src_image = self.ssr_depth_resolve_image.unwrap_or(self.depth_image);
                 if let Some(post) = self.post_resources.as_mut() {
@@ -4010,6 +4327,11 @@ impl VulkanState {
                         ssao_active,
                         oit_active,
                         tonemap_active,
+                        self.exposure,
+                        self.tonemap_mode,
+                        fog_active,
+                        light_pos,
+                        fxaa_active,
                     );
                 }
             }
@@ -4167,6 +4489,8 @@ impl Drop for VulkanState {
             for view in self.shadow_layer_views {
                 self.device.destroy_image_view(view, None);
             }
+            self.device
+                .destroy_pipeline(self.shadow_pipeline_double_sided, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.shadow_pipeline_layout, None);
@@ -4385,6 +4709,8 @@ impl Drop for VulkanState {
                 .destroy_descriptor_set_layout(self.reflection_descriptor_set_layout, None);
 
             self.device.destroy_pipeline(self.blend_pipeline, None);
+            self.device
+                .destroy_pipeline(self.graphics_pipeline_double_sided, None);
             self.device.destroy_pipeline(self.graphics_pipeline, None);
             for entry in self.shader_permutation_cache.drain_values() {
                 self.device.destroy_shader_module(entry.frag_module, None);
@@ -4416,7 +4742,7 @@ impl VulkanState {
         if self.ray_tracing.graphics_pipeline != vk::Pipeline::null() {
             return Ok(());
         }
-        let (layout, graphics, blend) = create_rt_pipelines(
+        let (layout, graphics, graphics_double_sided, blend) = create_rt_pipelines(
             &self.device,
             self.render_pass,
             self.descriptor_set_layout,
@@ -4427,6 +4753,7 @@ impl VulkanState {
         )?;
         self.ray_tracing.pipeline_layout = layout;
         self.ray_tracing.graphics_pipeline = graphics;
+        self.ray_tracing.graphics_pipeline_double_sided = graphics_double_sided;
         self.ray_tracing.blend_pipeline = blend;
         Ok(())
     }
@@ -4545,6 +4872,9 @@ impl RendererBackend for VulkanState {
 
     fn set_tonemapping_enabled(&mut self, enabled: bool) {
         self.tonemapping_enabled = enabled;
+        if enabled && self.tonemap_mode == TonemapMode::None {
+            self.tonemap_mode = TonemapMode::Aces;
+        }
     }
 
     fn set_auto_instancing_enabled(&mut self, enabled: bool) {
@@ -4556,7 +4886,84 @@ impl RendererBackend for VulkanState {
     }
 
     fn is_tonemapping_enabled(&self) -> bool {
-        self.tonemapping_enabled
+        self.tonemapping_enabled && self.tonemap_mode != TonemapMode::None
+    }
+
+    fn set_tonemap_mode(&mut self, mode: TonemapMode) {
+        self.tonemap_mode = mode;
+        self.tonemapping_enabled = mode != TonemapMode::None;
+    }
+
+    fn tonemap_mode(&self) -> TonemapMode {
+        if self.tonemapping_enabled {
+            self.tonemap_mode
+        } else {
+            TonemapMode::None
+        }
+    }
+
+    fn set_exposure(&mut self, exposure: f32) {
+        self.exposure = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn exposure(&self) -> f32 {
+        self.exposure
+    }
+
+    fn set_bloom_config(&mut self, config: BloomConfig) {
+        self.bloom_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.bloom_config = config;
+        }
+    }
+
+    fn bloom_config(&self) -> BloomConfig {
+        self.bloom_config
+    }
+
+    fn set_ssao_config(&mut self, config: SsaoConfig) {
+        self.ssao_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.ssao_config = config;
+        }
+    }
+
+    fn ssao_config(&self) -> SsaoConfig {
+        self.ssao_config
+    }
+
+    fn set_fog_config(&mut self, config: FogConfig) {
+        self.fog_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.fog_config = config;
+        }
+    }
+
+    fn fog_config(&self) -> FogConfig {
+        self.fog_config
+    }
+
+    fn set_fxaa_config(&mut self, config: FxaaConfig) {
+        self.fxaa_config = config;
+        if let Some(post) = self.post_resources.as_mut() {
+            post.fxaa_config = config;
+        }
+    }
+
+    fn fxaa_config(&self) -> FxaaConfig {
+        self.fxaa_config
+    }
+
+    fn set_sampler_config(&mut self, config: SamplerConfig) -> Result<(), RendererError> {
+        self.apply_sampler_config(config)
+    }
+
+    fn sampler_config(&self) -> SamplerConfig {
+        self.sampler_config
     }
 
     fn set_oit_enabled(&mut self, enabled: bool) {
@@ -4611,6 +5018,19 @@ impl RendererBackend for VulkanState {
         VulkanState::remove_reflection_probe(self, id)
     }
 
+    fn set_reflection_probe_bounds(
+        &mut self,
+        id: ReflectionProbeId,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    ) -> bool {
+        VulkanState::set_reflection_probe_bounds(self, id, aabb_min, aabb_max)
+    }
+
+    fn reflection_probe_bounds(&self, id: ReflectionProbeId) -> Option<(Vec3, Vec3)> {
+        VulkanState::reflection_probe_bounds(self, id)
+    }
+
     fn bake_reflection_probes(
         &mut self,
         shader: &Shader,
@@ -4635,6 +5055,36 @@ impl RendererBackend for VulkanState {
 
     fn light_count(&self) -> usize {
         self.light_table.len()
+    }
+
+    fn add_directional_light(&mut self, light: DirectionalLight) -> Option<usize> {
+        let slot = self.dir_light_table.add(light)?;
+        self.shadow_dirty = true;
+        Some(slot)
+    }
+
+    fn remove_directional_light(&mut self, id: usize) -> bool {
+        let removed = self.dir_light_table.remove(id);
+        if removed {
+            self.shadow_dirty = true;
+        }
+        removed
+    }
+
+    fn set_directional_light(&mut self, id: usize, light: DirectionalLight) -> bool {
+        let updated = self.dir_light_table.set(id, light);
+        if updated {
+            self.shadow_dirty = true;
+        }
+        updated
+    }
+
+    fn directional_light_count(&self) -> usize {
+        self.dir_light_table.len()
+    }
+
+    fn directional_lights(&self) -> Vec<(usize, DirectionalLight)> {
+        self.dir_light_table.entries()
     }
 
     fn set_reflections_enabled(&mut self, enabled: bool) {

@@ -213,16 +213,22 @@ fn test_overlay_batch_and_spirv_valid() {
 
 #[test]
 fn test_pbr_uniforms_and_camera_pos_extraction() {
-    assert_eq!(std::mem::size_of::<MaterialUniforms>(), 64);
+    assert_eq!(std::mem::size_of::<MaterialUniforms>(), 96);
     assert_eq!(std::mem::size_of::<LightUniforms>(), 64);
     assert_eq!(
         std::mem::size_of::<LocalShadowUniforms>(),
         32 + 64 + 6 * 64
     );
     assert_eq!(
+        std::mem::size_of::<DirectionalLightUniforms>(),
+        32
+    );
+    assert_eq!(
         std::mem::size_of::<FrameUniforms>(),
         336 + 64 * MAX_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 + 16
             + (32 + 64 + 6 * 64) * MAX_LIGHTS
+            + 16 + 32 * MAX_DIRECTIONAL_LIGHTS
+            + 32
     );
     let camera =
         crate::camera::Camera::look_at(1280.0, 720.0, Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO);
@@ -237,6 +243,39 @@ fn test_pbr_uniforms_and_camera_pos_extraction() {
     assert!((cam_pos[0] - 3.0).abs() < 1e-4);
     assert!((cam_pos[1] - 4.0).abs() < 1e-4);
     assert!((cam_pos[2] - 5.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_directional_light_table_and_primary_selection() {
+    let mut table = DirectionalLightTable::with_default_sun();
+    assert_eq!(table.len(), 1);
+    assert!(!table.is_empty());
+
+    let mut packed = [DirectionalLightUniforms::default(); MAX_DIRECTIONAL_LIGHTS];
+    let (count, primary, dir) = table.pack(&mut packed);
+    assert_eq!(count, 1);
+    assert_eq!(primary, 0);
+    assert!((dir - DEFAULT_SUN_POSITION.normalize()).length() < 1e-5);
+    assert_eq!(packed[0].color[0..3], DEFAULT_SUN_COLOR);
+    assert_eq!(packed[0].color[3], DEFAULT_SUN_INTENSITY);
+
+    // Fill to MAX_DIRECTIONAL_LIGHTS and verify overflow returns None.
+    let fill = DirectionalLight::new(Vec3::new(-1.0, 0.5, 0.0), [0.4, 0.6, 1.0], 0.5, false);
+    assert_eq!(table.add(fill), Some(1));
+    assert_eq!(table.add(fill), Some(2));
+    assert_eq!(table.add(fill), Some(3));
+    assert_eq!(table.add(fill), None);
+    assert_eq!(table.len(), MAX_DIRECTIONAL_LIGHTS);
+
+    // Remove the default sun (slot 0) and promote slot 2 to shadow caster.
+    assert!(table.remove(0));
+    assert!(!table.remove(0));
+    let moon = DirectionalLight::new(Vec3::new(0.0, 1.0, -1.0), [0.7, 0.8, 1.0], 0.8, true);
+    assert!(table.set(2, moon));
+    let (count2, primary2, dir2) = table.pack(&mut packed);
+    assert_eq!(count2, 3);
+    assert_eq!(primary2, 1); // packed index for slot 2 (slots 1, 2, 3)
+    assert!((dir2 - Vec3::new(0.0, 1.0, -1.0).normalize()).length() < 1e-5);
 }
 
 #[test]
@@ -592,8 +631,13 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         roughness_factor: 0.4,
         opacity: 0.8,
         alpha_mode: AlphaMode::Mask(0.5),
+        double_sided: false,
         uv_scale: [2.0, 3.0],
         uv_offset: [0.1, 0.2],
+        emissive_factor: [0.0, 0.0, 0.0],
+        emissive_texture: None,
+        ao_texture: None,
+        unlit: false,
     };
     let (idx, gen, reused) = table.alloc(desc.clone());
     assert_eq!((idx, gen, reused), (0, 0, false));
@@ -647,13 +691,18 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         roughness_slot: Some(3),
         metallic_slot: Some(4),
         height_slot: Some(5),
+        emissive_slot: None,
+        ao_slot: None,
         parallax_enabled: true,
         metallic_factor: 1.0,
         roughness_factor: 0.35,
         opacity: 0.9,
         alpha_mode: AlphaMode::Mask(0.45),
+        double_sided: false,
         uv_scale: [2.0, 4.0],
         uv_offset: [0.25, -0.5],
+        emissive_factor: [0.0, 0.0, 0.0],
+        unlit: false,
     };
     let u = resolved.to_uniforms();
     assert_eq!(u.pbr_params, [1.0, 0.35, 0.9, 0.45]);
@@ -664,6 +713,62 @@ fn test_material_table_lifecycle_and_texture_fallback() {
         [1.0, crate::common::DEFAULT_PARALLAX_SCALE, 1.0, 0.0]
     );
     assert_eq!(resolved.to_material_diffuse(), [0.5, 0.6, 0.7, 0.0]);
+}
+
+#[test]
+fn test_sampler_config_clamps_to_device_limits() {
+    let default_cfg = SamplerConfig::default();
+    assert_eq!(default_cfg.anisotropy, 16.0);
+    assert_eq!(default_cfg.mip_lod_bias, 0.0);
+
+    let clamped = SamplerConfig {
+        anisotropy: 64.0,
+        mip_lod_bias: -5.0,
+    }
+    .clamp_to_limits(true, 8.0, 2.0);
+    assert_eq!(clamped.anisotropy, 8.0);
+    assert_eq!(clamped.mip_lod_bias, -2.0);
+
+    let unsupported = SamplerConfig {
+        anisotropy: 16.0,
+        mip_lod_bias: f32::NAN,
+    }
+    .clamp_to_limits(false, 16.0, 4.0);
+    assert_eq!(unsupported.anisotropy, 1.0);
+    assert_eq!(unsupported.mip_lod_bias, 0.0);
+
+    let nan_aniso = SamplerConfig {
+        anisotropy: f32::INFINITY,
+        mip_lod_bias: 3.5,
+    }
+    .clamp_to_limits(true, 16.0, 2.0);
+    assert_eq!(nan_aniso.anisotropy, 1.0);
+    assert_eq!(nan_aniso.mip_lod_bias, 2.0);
+}
+
+#[test]
+fn test_tonemap_modes_and_exposure() {
+    assert_eq!(TonemapMode::None.as_shader_id(), 0.0);
+    assert_eq!(TonemapMode::Aces.as_shader_id(), 1.0);
+    assert_eq!(TonemapMode::Agx.as_shader_id(), 2.0);
+    assert_eq!(TonemapMode::Reinhard.as_shader_id(), 3.0);
+
+    let hdr = [2.0, 1.0, 0.5];
+    let passthrough = apply_tonemap_rgb(hdr, 2.0, TonemapMode::None);
+    assert_eq!(passthrough, [4.0, 2.0, 1.0]);
+
+    for mode in [TonemapMode::Aces, TonemapMode::Agx, TonemapMode::Reinhard] {
+        let mapped = apply_tonemap_rgb(hdr, 1.0, mode);
+        let brighter = apply_tonemap_rgb(hdr, 2.0, mode);
+        for c in 0..3 {
+            assert!((0.0..=1.0).contains(&mapped[c]));
+            assert!((0.0..=1.0).contains(&brighter[c]));
+            assert!(brighter[c] >= mapped[c]);
+        }
+    }
+
+    let reinhard_one = apply_tonemap_rgb([1.0, 1.0, 1.0], 1.0, TonemapMode::Reinhard);
+    assert!((reinhard_one[0] - 0.5).abs() < 1e-6);
 }
 
 #[test]
@@ -826,6 +931,7 @@ fn test_post_shaders_spirv_valid() {
         ("bloom_blur.comp", BLOOM_BLUR_SPV),
         ("ssao.comp", SSAO_SPV),
         ("post_composite.comp", POST_COMPOSITE_SPV),
+        ("fxaa.comp", FXAA_SPV),
         ("vulkan_oit.frag", VULKAN_OIT_FRAG_SPV),
     ] {
         assert!(!bytes.is_empty() && bytes.len() % 4 == 0, "{name} invalid size");

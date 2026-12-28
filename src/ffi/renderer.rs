@@ -737,8 +737,13 @@ unsafe fn build_material_desc_from_ffi(
         roughness_factor,
         opacity,
         alpha_mode: decode_alpha_mode(alpha_mode, alpha_cutoff),
+        double_sided: false,
         uv_scale: [uv_scale_x, uv_scale_y],
         uv_offset: [uv_offset_x, uv_offset_y],
+        emissive_factor: [0.0, 0.0, 0.0],
+        emissive_texture: None,
+        ao_texture: None,
+        unlit: false,
     }
 }
 

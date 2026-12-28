@@ -100,13 +100,18 @@ impl Renderer {
                 roughness_slot: lookup(&mat.roughness_texname, TextureColorSpace::Linear),
                 metallic_slot: lookup(&mat.metallic_texname, TextureColorSpace::Linear),
                 height_slot: lookup(&mat.height_texname, TextureColorSpace::Linear),
+                emissive_slot: lookup(&mat.emissive_texname, TextureColorSpace::Srgb),
+                ao_slot: lookup(&mat.ao_texname, TextureColorSpace::Linear),
                 parallax_enabled: mat.parallax_enabled,
                 metallic_factor: mat.metallic_factor,
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
                 alpha_mode: mat.alpha_mode,
+                double_sided: mat.double_sided,
                 uv_scale: mat.uv_scale,
                 uv_offset: mat.uv_offset,
+                emissive_factor: mat.emissive_factor,
+                unlit: mat.unlit,
             };
             surface.upsert_material_slot(mi, true, &resolved)?;
         }
@@ -125,6 +130,7 @@ impl Renderer {
             let mat_opt = mat.map(|_| mesh.material_index);
             let diffuse = mat.map(|m| m.diffuse).unwrap_or([0.8, 0.8, 0.8]);
             let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+            let double_sided = mat.map(|m| m.double_sided).unwrap_or(false);
             let tex_name = mat.map(|m| m.diffuse_texname.as_str()).unwrap_or("");
             let is_blank_name = tex_name.is_empty() || tex_name == "DEFAULT_BLANK_TEXTURE.png";
             let tex_idx = if tex_name.is_empty() {
@@ -142,6 +148,7 @@ impl Renderer {
                 texture_index: tex_idx,
                 material_index: mat_opt,
                 alpha_mode,
+                double_sided,
                 material_diffuse: [
                     diffuse[0],
                     diffuse[1],
@@ -443,6 +450,32 @@ impl Renderer {
         self.backend.borrow().light_count()
     }
 
+    /// Add a dynamic directional light (up to [`MAX_DIRECTIONAL_LIGHTS`]).
+    /// Slot 0 is seeded with the default sun. Returns `None` when full.
+    pub fn add_directional_light(&self, light: DirectionalLight) -> Option<usize> {
+        self.backend.borrow_mut().add_directional_light(light)
+    }
+
+    /// Remove a directional light by slot id. Returns `false` if the slot was empty/invalid.
+    pub fn remove_directional_light(&self, id: usize) -> bool {
+        self.backend.borrow_mut().remove_directional_light(id)
+    }
+
+    /// Update an existing directional light slot in place.
+    pub fn set_directional_light(&self, id: usize, light: DirectionalLight) -> bool {
+        self.backend.borrow_mut().set_directional_light(id, light)
+    }
+
+    /// Number of active directional lights.
+    pub fn directional_light_count(&self) -> usize {
+        self.backend.borrow().directional_light_count()
+    }
+
+    /// Snapshot of all active `(slot_id, DirectionalLight)` entries.
+    pub fn directional_lights(&self) -> Vec<(usize, DirectionalLight)> {
+        self.backend.borrow().directional_lights()
+    }
+
     /// Registers a reflection probe at `position` with influence `radius`.
     /// Radiance is captured by `bake_reflection_probes`.
     pub fn add_reflection_probe(
@@ -453,6 +486,37 @@ impl Renderer {
         self.backend
             .borrow_mut()
             .add_reflection_probe(position, radius)
+    }
+
+    /// Registers a reflection probe with explicit proxy AABB bounds for
+    /// Parallax Corrected Cubemaps (PCC) (B-137).
+    pub fn add_reflection_probe_with_bounds(
+        &self,
+        position: Vec3,
+        radius: f32,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    ) -> Result<ReflectionProbeId, RendererError> {
+        let id = self.add_reflection_probe(position, radius)?;
+        let _ = self.set_reflection_probe_bounds(id, aabb_min, aabb_max);
+        Ok(id)
+    }
+
+    /// Updates the proxy AABB bounds used for ray-box parallax correction (B-137).
+    pub fn set_reflection_probe_bounds(
+        &self,
+        id: ReflectionProbeId,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    ) -> bool {
+        self.backend
+            .borrow_mut()
+            .set_reflection_probe_bounds(id, aabb_min, aabb_max)
+    }
+
+    /// Returns the proxy AABB `(min, max)` bounds for a reflection probe (B-137).
+    pub fn reflection_probe_bounds(&self, id: ReflectionProbeId) -> Option<(Vec3, Vec3)> {
+        self.backend.borrow().reflection_probe_bounds(id)
     }
 
     /// Removes a reflection probe. Returns `true` if the id was live.
@@ -494,6 +558,119 @@ impl Renderer {
     /// Returns whether ACES tonemapping is currently enabled.
     pub fn is_tonemapping_enabled(&self) -> bool {
         self.backend.borrow().is_tonemapping_enabled()
+    }
+
+    /// Select the HDR-to-LDR tonemapping curve (`Aces`, `Agx`, `Reinhard`, or `None`).
+    pub fn set_tonemap_mode(&self, mode: TonemapMode) {
+        self.backend.borrow_mut().set_tonemap_mode(mode);
+    }
+
+    /// Returns the active tonemapping curve.
+    pub fn tonemap_mode(&self) -> TonemapMode {
+        self.backend.borrow().tonemap_mode()
+    }
+
+    /// Set the linear exposure multiplier applied before tonemapping (clamped `>= 0.0`).
+    pub fn set_exposure(&self, exposure: f32) {
+        let clamped = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
+        self.backend.borrow_mut().set_exposure(clamped);
+    }
+
+    /// Returns the active linear exposure multiplier.
+    pub fn exposure(&self) -> f32 {
+        self.backend.borrow().exposure()
+    }
+
+    /// Update the HDR bloom configuration at runtime.
+    pub fn set_bloom_config(&self, config: BloomConfig) {
+        self.backend.borrow_mut().set_bloom_config(config);
+    }
+
+    /// Returns the active HDR bloom configuration.
+    pub fn bloom_config(&self) -> BloomConfig {
+        self.backend.borrow().bloom_config()
+    }
+
+    /// Update the half-resolution SSAO configuration at runtime.
+    pub fn set_ssao_config(&self, config: SsaoConfig) {
+        self.backend.borrow_mut().set_ssao_config(config);
+    }
+
+    /// Returns the active half-resolution SSAO configuration.
+    pub fn ssao_config(&self) -> SsaoConfig {
+        self.backend.borrow().ssao_config()
+    }
+
+    /// Update the linear-HDR distance and height exponential fog configuration (B-134).
+    pub fn set_fog_config(&self, config: FogConfig) {
+        self.backend.borrow_mut().set_fog_config(config);
+    }
+
+    /// Returns the active fog configuration (B-134).
+    pub fn fog_config(&self) -> FogConfig {
+        self.backend.borrow().fog_config()
+    }
+
+    /// Enable or disable linear-HDR exponential fog without altering other fog parameters (B-134).
+    pub fn set_fog_enabled(&self, enabled: bool) {
+        let mut cfg = self.fog_config();
+        cfg.enabled = enabled;
+        self.set_fog_config(cfg);
+    }
+
+    /// Returns whether linear-HDR exponential fog is currently enabled (B-134).
+    pub fn is_fog_enabled(&self) -> bool {
+        self.fog_config().enabled
+    }
+
+    /// Update the FXAA post-processing anti-aliasing configuration (B-136).
+    pub fn set_fxaa_config(&self, config: FxaaConfig) {
+        self.backend.borrow_mut().set_fxaa_config(config);
+    }
+
+    /// Returns the active FXAA configuration (B-136).
+    pub fn fxaa_config(&self) -> FxaaConfig {
+        self.backend.borrow().fxaa_config()
+    }
+
+    /// Enable or disable FXAA edge smoothing without altering quality/thresholds (B-136).
+    pub fn set_fxaa_enabled(&self, enabled: bool) {
+        let mut cfg = self.fxaa_config();
+        cfg.enabled = enabled;
+        self.set_fxaa_config(cfg);
+    }
+
+    /// Returns whether FXAA anti-aliasing is currently enabled (B-136).
+    pub fn is_fxaa_enabled(&self) -> bool {
+        self.fxaa_config().enabled
+    }
+
+    /// Set the texture sampler anisotropic filtering level (clamped to device limits).
+    pub fn set_sampler_anisotropy(&self, anisotropy: f32) -> Result<(), RendererError> {
+        let mut cfg = self.backend.borrow().sampler_config();
+        cfg.anisotropy = anisotropy;
+        self.backend.borrow_mut().set_sampler_config(cfg)
+    }
+
+    /// Set the texture sampler mipmap LOD bias (clamped to device limits).
+    pub fn set_sampler_mip_lod_bias(&self, bias: f32) -> Result<(), RendererError> {
+        let mut cfg = self.backend.borrow().sampler_config();
+        cfg.mip_lod_bias = bias;
+        self.backend.borrow_mut().set_sampler_config(cfg)
+    }
+
+    /// Replace the shared texture sampler configuration (clamped to device limits).
+    pub fn set_sampler_config(&self, config: SamplerConfig) -> Result<(), RendererError> {
+        self.backend.borrow_mut().set_sampler_config(config)
+    }
+
+    /// Returns the active shared texture sampler configuration.
+    pub fn sampler_config(&self) -> SamplerConfig {
+        self.backend.borrow().sampler_config()
     }
 
     /// Replaces the ordered compositor pass chain (B-091).
@@ -910,13 +1087,18 @@ impl Renderer {
             roughness_slot: self.resolve_optional_texture_slot(desc.roughness_texture)?,
             metallic_slot: self.resolve_optional_texture_slot(desc.metallic_texture)?,
             height_slot: self.resolve_optional_texture_slot(desc.height_texture)?,
+            emissive_slot: self.resolve_optional_texture_slot(desc.emissive_texture)?,
+            ao_slot: self.resolve_optional_texture_slot(desc.ao_texture)?,
             parallax_enabled: desc.parallax_enabled,
             metallic_factor: desc.metallic_factor,
             roughness_factor: desc.roughness_factor,
             opacity: desc.opacity,
             alpha_mode: desc.alpha_mode,
+            double_sided: desc.double_sided,
             uv_scale: desc.uv_scale,
             uv_offset: desc.uv_offset,
+            emissive_factor: desc.emissive_factor,
+            unlit: desc.unlit,
         })
     }
 
@@ -966,6 +1148,7 @@ impl Renderer {
             if info.material_index == Some(slot_idx) {
                 info.texture_index = tex_idx;
                 info.alpha_mode = resolved.alpha_mode;
+                info.double_sided = resolved.double_sided;
                 info.material_diffuse = mat_diffuse;
             }
         }
@@ -984,6 +1167,7 @@ impl Renderer {
             if info.material_index == Some(slot_idx) {
                 info.material_index = None;
                 info.alpha_mode = AlphaMode::Opaque;
+                info.double_sided = false;
                 info.texture_index = 0;
                 info.material_diffuse[3] = 0.0;
             }
@@ -1005,6 +1189,7 @@ impl Renderer {
             None => {
                 self.mesh_infos[mesh_slot].material_index = None;
                 self.mesh_infos[mesh_slot].alpha_mode = AlphaMode::Opaque;
+                self.mesh_infos[mesh_slot].double_sided = false;
                 self.mesh_infos[mesh_slot].texture_index = 0;
                 self.mesh_infos[mesh_slot].material_diffuse[3] = 0.0;
                 Ok(())
@@ -1024,6 +1209,7 @@ impl Renderer {
                 let info = &mut self.mesh_infos[mesh_slot];
                 info.material_index = Some(mat_slot);
                 info.alpha_mode = resolved.alpha_mode;
+                info.double_sided = resolved.double_sided;
                 info.texture_index = resolved.albedo_slot.unwrap_or(0);
                 info.material_diffuse = resolved.to_material_diffuse();
                 self.scene.meshes[mesh_slot].material_index = mat_slot;
@@ -1121,6 +1307,7 @@ impl Renderer {
             texture_index: tex_idx,
             material_index: None,
             alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
             material_diffuse: [
                 material_diffuse[0],
                 material_diffuse[1],
@@ -1189,6 +1376,7 @@ impl Renderer {
             texture_index: tex_idx,
             material_index: None,
             alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
             material_diffuse: [
                 material_diffuse[0],
                 material_diffuse[1],

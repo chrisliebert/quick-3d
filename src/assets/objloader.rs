@@ -403,6 +403,42 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
                 }
             })
             .unwrap_or_default();
+        let emissive_texname = m
+            .unknown_param
+            .get("map_Ke")
+            .or_else(|| m.unknown_param.get("map_ke"))
+            .map(|s| s.as_str())
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
+            .unwrap_or_default();
+        let ao_texname = m
+            .unknown_param
+            .get("map_AO")
+            .or_else(|| m.unknown_param.get("map_ao"))
+            .map(|s| s.as_str())
+            .and_then(|ref_str| {
+                if ref_str.is_empty() {
+                    None
+                } else {
+                    load_tex_blob(ref_str)
+                }
+            })
+            .unwrap_or_default();
+        let emissive_factor = m
+            .unknown_param
+            .get("Ke")
+            .or_else(|| m.unknown_param.get("ke"))
+            .and_then(|s| {
+                let mut parts = s.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
+                Some([parts.next()?, parts.next()?, parts.next()?])
+            })
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let unlit = m.illumination_model == Some(0);
 
         let opacity = m.dissolve.unwrap_or(1.0).clamp(0.0, 1.0);
         let alpha_mode = if opacity < 0.999 {
@@ -430,6 +466,10 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
         mat.roughness_texname = roughness_texname;
         mat.metallic_texname = metallic_texname;
         mat.height_texname = height_texname;
+        mat.emissive_factor = emissive_factor;
+        mat.emissive_texname = emissive_texname;
+        mat.ao_texname = ao_texname;
+        mat.unlit = unlit;
         mat.metallic_factor = metallic_factor;
         mat.roughness_factor = roughness_factor;
         mat.opacity = opacity;

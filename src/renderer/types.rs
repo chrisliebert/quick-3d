@@ -217,6 +217,234 @@ pub(crate) struct FrameUniforms {
     pub(crate) probe_position: [f32; 4],
     /// Per-light local shadow data (position, cube layers, spot/cube matrices).
     pub(crate) local_shadows: [LocalShadowUniforms; MAX_LIGHTS],
+    /// x = active directional light count, y = primary shadow-casting packed index, zw = reserved
+    pub(crate) dir_light_params: [f32; 4],
+    /// Active directional lights (slot 0 seeded with default sun).
+    pub(crate) dir_lights: [DirectionalLightUniforms; MAX_DIRECTIONAL_LIGHTS],
+    /// xyz = active reflection probe proxy AABB min, w = PCC enabled (0/1) (B-137)
+    pub(crate) probe_box_min: [f32; 4],
+    /// xyz = active reflection probe proxy AABB max, w = reserved (B-137)
+    pub(crate) probe_box_max: [f32; 4],
+}
+
+/// Maximum number of dynamic directional lights supported by the lit shaders.
+pub const MAX_DIRECTIONAL_LIGHTS: usize = 4;
+
+/// Default sun direction vector (normalized `(30, 60, 20)` matching legacy `light_pos`).
+pub const DEFAULT_SUN_POSITION: Vec3 = Vec3::new(30.0, 60.0, 20.0);
+
+/// Default sun linear radiance color (matching legacy `sunRadiance`).
+pub const DEFAULT_SUN_COLOR: [f32; 3] = [2.45, 2.38, 2.25];
+
+/// Default sun intensity multiplier.
+pub const DEFAULT_SUN_INTENSITY: f32 = 1.0;
+
+/// One entry of the fixed-capacity directional light array uploaded to the lit shader (32 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct DirectionalLightUniforms {
+    /// xyz = normalized direction toward the light, w = cast_shadows (0/1)
+    pub direction: [f32; 4],
+    /// rgb = linear color, w = intensity (0 disables slot)
+    pub color: [f32; 4],
+}
+
+/// Dynamic directional light (sun, moon, fill light).
+///
+/// `direction` points **toward** the light source (matching `fit_directional_shadow_matrix`
+/// and shader `L` vectors).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DirectionalLight {
+    pub direction: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self::default_sun()
+    }
+}
+
+impl DirectionalLight {
+    /// Default sun seeded in slot 0 so existing scenes render identically out of the box.
+    #[must_use]
+    pub fn default_sun() -> Self {
+        Self {
+            direction: DEFAULT_SUN_POSITION.normalize(),
+            color: DEFAULT_SUN_COLOR,
+            intensity: DEFAULT_SUN_INTENSITY,
+            cast_shadows: true,
+        }
+    }
+
+    /// Construct a directional light with normalized direction toward the light.
+    #[must_use]
+    pub fn new(direction: Vec3, color: [f32; 3], intensity: f32, cast_shadows: bool) -> Self {
+        Self {
+            direction: if direction.is_finite() && direction.length_squared() > 1e-12 {
+                direction.normalize()
+            } else {
+                DEFAULT_SUN_POSITION.normalize()
+            },
+            color,
+            intensity: if intensity.is_finite() {
+                intensity.max(0.0)
+            } else {
+                0.0
+            },
+            cast_shadows,
+        }
+    }
+
+    /// Normalized direction toward the light, falling back to the default sun direction.
+    #[must_use]
+    pub fn normalized_direction(&self) -> Vec3 {
+        if self.direction.is_finite() && self.direction.length_squared() > 1e-12 {
+            self.direction.normalize()
+        } else {
+            DEFAULT_SUN_POSITION.normalize()
+        }
+    }
+
+    #[must_use]
+    pub fn uniforms(&self) -> DirectionalLightUniforms {
+        let dir = self.normalized_direction();
+        let intensity = if self.intensity.is_finite() {
+            self.intensity.max(0.0)
+        } else {
+            0.0
+        };
+        DirectionalLightUniforms {
+            direction: [
+                dir.x,
+                dir.y,
+                dir.z,
+                if self.cast_shadows { 1.0 } else { 0.0 },
+            ],
+            color: [self.color[0], self.color[1], self.color[2], intensity],
+        }
+    }
+}
+
+/// Fixed-capacity table storing up to [`MAX_DIRECTIONAL_LIGHTS`] directional lights.
+#[derive(Clone, Debug)]
+pub struct DirectionalLightTable {
+    pub lights: [Option<DirectionalLight>; MAX_DIRECTIONAL_LIGHTS],
+    live: usize,
+}
+
+impl Default for DirectionalLightTable {
+    fn default() -> Self {
+        Self::with_default_sun()
+    }
+}
+
+impl DirectionalLightTable {
+    /// Empty directional light table (0 lights).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            lights: [None; MAX_DIRECTIONAL_LIGHTS],
+            live: 0,
+        }
+    }
+
+    /// Table seeded with the default sun in slot 0.
+    #[must_use]
+    pub fn with_default_sun() -> Self {
+        let mut lights = [None; MAX_DIRECTIONAL_LIGHTS];
+        lights[0] = Some(DirectionalLight::default_sun());
+        Self { lights, live: 1 }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    pub fn add(&mut self, light: DirectionalLight) -> Option<usize> {
+        let (slot, entry) = self
+            .lights
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| entry.is_none())?;
+        *entry = Some(light);
+        self.live += 1;
+        Some(slot)
+    }
+
+    pub fn remove(&mut self, id: usize) -> bool {
+        match self.lights.get_mut(id) {
+            Some(entry @ Some(_)) => {
+                *entry = None;
+                self.live -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set(&mut self, id: usize, light: DirectionalLight) -> bool {
+        match self.lights.get_mut(id) {
+            Some(Some(slot)) => {
+                *slot = light;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, id: usize) -> Option<&DirectionalLight> {
+        self.lights.get(id).and_then(Option::as_ref)
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> Vec<(usize, DirectionalLight)> {
+        self.lights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.map(|v| (i, v)))
+            .collect()
+    }
+
+    /// Returns `(packed_count, primary_packed_idx, primary_direction)` for shadow/skybox alignment.
+    /// The primary light is the first active light with `cast_shadows == true`, falling back to
+    /// the first active light, or `DEFAULT_SUN_POSITION.normalize()` when no directional lights exist.
+    pub fn pack(
+        &self,
+        out: &mut [DirectionalLightUniforms; MAX_DIRECTIONAL_LIGHTS],
+    ) -> (usize, usize, Vec3) {
+        out.fill(DirectionalLightUniforms::default());
+        let mut n = 0usize;
+        let mut primary_shadow: Option<(usize, Vec3)> = None;
+        let mut first_light: Option<(usize, Vec3)> = None;
+        for light in self.lights.iter().flatten() {
+            if n >= MAX_DIRECTIONAL_LIGHTS {
+                break;
+            }
+            let dir = light.normalized_direction();
+            out[n] = light.uniforms();
+            if first_light.is_none() {
+                first_light = Some((n, dir));
+            }
+            if light.cast_shadows && primary_shadow.is_none() {
+                primary_shadow = Some((n, dir));
+            }
+            n += 1;
+        }
+        let (primary_idx, primary_dir) = primary_shadow
+            .or(first_light)
+            .unwrap_or((0, DEFAULT_SUN_POSITION.normalize()));
+        (n, primary_idx, primary_dir)
+    }
 }
 
 /// One entry of the per-light local (point/spot) shadow array in `FrameUniforms`
@@ -441,8 +669,12 @@ pub(crate) struct MaterialUniforms {
     pub(crate) uv_transform: [f32; 4],
     // x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     pub(crate) map_flags: [f32; 4],
-    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    // x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = hasEmissive
     pub(crate) parallax_params: [f32; 4],
+    // rgb = linear emissiveFactor, w = unlit (0.0 or 1.0)
+    pub(crate) emissive_params: [f32; 4],
+    // x = hasAo, y = aoStrength, zw = reserved
+    pub(crate) ao_params: [f32; 4],
 }
 
 impl Default for MaterialUniforms {
@@ -452,6 +684,8 @@ impl Default for MaterialUniforms {
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             map_flags: [0.0, 0.0, 0.0, 0.0],
             parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
+            emissive_params: [0.0, 0.0, 0.0, 0.0],
+            ao_params: [0.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -637,6 +871,63 @@ impl TextureId {
     }
 }
 
+/// Texture sampler filtering configuration.
+///
+/// Anisotropy is automatically clamped to `[1.0, device_max_anisotropy]` (or `1.0`
+/// when `sampler_anisotropy` is unsupported). `mip_lod_bias` is clamped to
+/// `[-device_max_lod_bias, device_max_lod_bias]`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SamplerConfig {
+    /// Requested anisotropic filtering level (`1.0` disables anisotropy; typical `1.0..=16.0`).
+    pub anisotropy: f32,
+    /// Mipmap LOD bias applied during texture sampling (negative = sharper, positive = blurrier).
+    pub mip_lod_bias: f32,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            anisotropy: 16.0,
+            mip_lod_bias: 0.0,
+        }
+    }
+}
+
+impl SamplerConfig {
+    /// Clamp `anisotropy` and `mip_lod_bias` safely against device limits.
+    pub fn clamp_to_limits(
+        self,
+        anisotropy_supported: bool,
+        max_anisotropy: f32,
+        max_lod_bias: f32,
+    ) -> Self {
+        let max_a = if anisotropy_supported && max_anisotropy.is_finite() {
+            max_anisotropy.max(1.0)
+        } else {
+            1.0
+        };
+        let max_b = if max_lod_bias.is_finite() {
+            max_lod_bias.max(0.0)
+        } else {
+            0.0
+        };
+        let anisotropy = if self.anisotropy.is_finite() {
+            self.anisotropy.clamp(1.0, max_a)
+        } else {
+            1.0
+        };
+        let mip_lod_bias = if self.mip_lod_bias.is_finite() {
+            self.mip_lod_bias.clamp(-max_b, max_b)
+        } else {
+            0.0
+        };
+        Self {
+            anisotropy,
+            mip_lod_bias,
+        }
+    }
+}
+
 /// Stable generational handle referencing a PBR material registered with `Renderer`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MaterialId {
@@ -680,8 +971,18 @@ pub struct MaterialDesc {
     pub roughness_factor: f32,
     pub opacity: f32,
     pub alpha_mode: AlphaMode,
+    /// Render both front and back faces without backface culling.
+    pub double_sided: bool,
     pub uv_scale: [f32; 2],
     pub uv_offset: [f32; 2],
+    /// Linear RGB emissive radiance multiplier (B-135).
+    pub emissive_factor: [f32; 3],
+    /// Optional sRGB emissive texture multiplied with `emissive_factor` (B-135).
+    pub emissive_texture: Option<TextureId>,
+    /// Optional linear ambient occlusion texture (red channel) (B-135).
+    pub ao_texture: Option<TextureId>,
+    /// Render material unlit (`albedo + emissive`) (B-135).
+    pub unlit: bool,
 }
 
 impl Default for MaterialDesc {
@@ -699,8 +1000,13 @@ impl Default for MaterialDesc {
             roughness_factor: 0.85,
             opacity: 1.0,
             alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
             uv_scale: [1.0, 1.0],
             uv_offset: [0.0, 0.0],
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texture: None,
+            ao_texture: None,
+            unlit: false,
         }
     }
 }
@@ -714,13 +1020,18 @@ pub(crate) struct ResolvedMaterial {
     pub roughness_slot: Option<usize>,
     pub metallic_slot: Option<usize>,
     pub height_slot: Option<usize>,
+    pub emissive_slot: Option<usize>,
+    pub ao_slot: Option<usize>,
     pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub opacity: f32,
     pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
     pub uv_scale: [f32; 2],
     pub uv_offset: [f32; 2],
+    pub emissive_factor: [f32; 3],
+    pub unlit: bool,
 }
 
 impl ResolvedMaterial {
@@ -765,8 +1076,19 @@ impl ResolvedMaterial {
                 },
                 crate::common::DEFAULT_PARALLAX_SCALE,
                 if has_height { 1.0 } else { 0.0 },
-                0.0,
+                if self.emissive_slot.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
+            emissive_params: [
+                self.emissive_factor[0].max(0.0),
+                self.emissive_factor[1].max(0.0),
+                self.emissive_factor[2].max(0.0),
+                if self.unlit { 1.0 } else { 0.0 },
+            ],
+            ao_params: [if self.ao_slot.is_some() { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
         }
     }
 
@@ -885,6 +1207,14 @@ impl MaterialTable {
             }
             if mat.height_texture == Some(removed_tid) {
                 mat.height_texture = None;
+                changed = true;
+            }
+            if mat.emissive_texture == Some(removed_tid) {
+                mat.emissive_texture = None;
+                changed = true;
+            }
+            if mat.ao_texture == Some(removed_tid) {
+                mat.ao_texture = None;
                 changed = true;
             }
             if changed {
@@ -1092,6 +1422,8 @@ pub(crate) fn collect_texture_color_spaces<'a>(materials: &'a [Material]) -> Has
         mark(&mat.roughness_texname, TextureColorSpace::Linear);
         mark(&mat.metallic_texname, TextureColorSpace::Linear);
         mark(&mat.height_texname, TextureColorSpace::Linear);
+        mark(&mat.emissive_texname, TextureColorSpace::Srgb);
+        mark(&mat.ao_texname, TextureColorSpace::Linear);
     }
     usage
 }
@@ -1204,8 +1536,13 @@ pub(crate) fn build_initial_material_records(
                 roughness_factor: mat.roughness_factor,
                 opacity: mat.opacity,
                 alpha_mode: mat.alpha_mode,
+                double_sided: mat.double_sided,
                 uv_scale: mat.uv_scale,
                 uv_offset: mat.uv_offset,
+                emissive_factor: mat.emissive_factor,
+                emissive_texture: lookup_id(&mat.emissive_texname, TextureColorSpace::Srgb),
+                ao_texture: lookup_id(&mat.ao_texname, TextureColorSpace::Linear),
+                unlit: mat.unlit,
             })
         })
         .collect()
@@ -1229,11 +1566,21 @@ pub(crate) struct MeshRenderInfo {
     pub texture_index: usize,
     pub material_index: Option<usize>,
     pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
     pub material_diffuse: [f32; 4],
     pub alive: bool,
     pub has_custom_buffers: bool,
     /// Index ranges of the generated LOD levels (coarsest first) in the shared index buffer.
     pub lod_ranges: Vec<(u32, u32)>,
+}
+
+impl MeshRenderInfo {
+    /// Returns `true` when this mesh should be rasterized without backface culling
+    /// (`double_sided`, alpha-cutout `Mask`, or alpha-blended `Blend`).
+    #[inline]
+    pub(crate) fn is_double_sided(&self) -> bool {
+        self.double_sided || self.alpha_mode != AlphaMode::Opaque
+    }
 }
 
 #[doc(hidden)]

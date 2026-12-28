@@ -1,5 +1,13 @@
 #version 450
 
+// Relaxed precision guard (B-138): depth reconstruction stays highp (fp32);
+// final AO accumulation and output use Q3D_MP.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
 // Half-resolution depth-based screen-space ambient occlusion pass (B-092).
 // Reconstructs view-space positions and normals from the hardware depth buffer
 // and integrates a deterministic 16-sample hemisphere kernel rotated per pixel.
@@ -87,7 +95,7 @@ void main() {
     float intensity = max(ubo.params.z, 0.0);
     float power = max(ubo.params.w, 0.01);
 
-    float occlusion = 0.0;
+    Q3D_MP float occlusion = 0.0;
     for (int i = 0; i < KERNEL_SIZE; ++i) {
         vec3 samplePos = pos + (tbn * ubo.kernel[i].xyz) * radius;
         vec4 offset = ubo.proj * vec4(samplePos, 1.0);
@@ -108,7 +116,7 @@ void main() {
         occlusion += (scenePos.z >= samplePos.z + bias ? 1.0 : 0.0) * rangeCheck;
     }
 
-    float ao = 1.0 - (occlusion / float(KERNEL_SIZE)) * intensity;
+    Q3D_MP float ao = 1.0 - (occlusion / float(KERNEL_SIZE)) * intensity;
     ao = pow(clamp(ao, 0.0, 1.0), power);
     imageStore(aoOut, gid, vec4(ao, ao, ao, 1.0));
 }

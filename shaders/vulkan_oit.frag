@@ -1,5 +1,13 @@
 #version 450
 
+// Relaxed precision guard (B-138): compile with -DQ3D_RELAXED_PRECISION=1 to
+// emit SPIR-V RelaxedPrecision decorations on safe color/BRDF intermediates.
+#ifdef Q3D_RELAXED_PRECISION
+#define Q3D_MP mediump
+#else
+#define Q3D_MP highp
+#endif
+
 // Weighted Blended Order-Independent Transparency accumulation shader (B-097).
 // Implements McGuire & Bavoil (2013):
 //   location 0 (RGBA16F): additive sum of (color * alpha * w, alpha * w)
@@ -31,6 +39,11 @@ struct LocalShadowUniforms {
     mat4 faceMatrices[6];
 };
 
+struct DirectionalLightUniforms {
+    vec4 direction;
+    vec4 color;
+};
+
 layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 projection;
     mat4 view;
@@ -46,6 +59,10 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     vec4 cascadeSplits;
     vec4 probePosition;
     LocalShadowUniforms localShadows[16];
+    vec4 dirLightParams;
+    DirectionalLightUniforms dirLights[4];
+    vec4 probeBoxMin;
+    vec4 probeBoxMax;
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
@@ -53,12 +70,16 @@ layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
 layout(set = 0, binding = 5) uniform sampler2D metallicTex;
 layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
 layout(set = 0, binding = 8) uniform sampler2D heightTex;
+layout(set = 0, binding = 9) uniform sampler2D emissiveTex;
+layout(set = 0, binding = 10) uniform sampler2D aoTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 pbrParams;
     vec4 uvTransform;
     vec4 mapFlags;
     vec4 parallaxParams;
+    vec4 emissiveParams;
+    vec4 aoParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
@@ -227,13 +248,13 @@ void main() {
     vec3 matColor = pcs.materialDiffuse.rgb;
     float hasCustomTexture = max(pcs.materialDiffuse.a, matUbo.mapFlags.x);
     vec4 texColor = (hasCustomTexture > 0.5) ? texture(diffuseTex, uv) : vec4(1.0);
-    vec3 albedo = (hasCustomTexture > 0.5) ? texColor.rgb : matColor;
+    Q3D_MP vec3 albedo = (hasCustomTexture > 0.5) ? texColor.rgb : matColor;
     if (dot(albedo, albedo) < 1e-6) {
         albedo = vec3(0.75, 0.75, 0.75);
     }
 
-    float baseAlpha = (hasCustomTexture > 0.5) ? texColor.a : 1.0;
-    float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
+    Q3D_MP float baseAlpha = (hasCustomTexture > 0.5) ? texColor.a : 1.0;
+    Q3D_MP float outAlpha = clamp(baseAlpha * matUbo.pbrParams.z, 0.0, 1.0);
     if (outAlpha <= 1e-5) {
         discard;
     }
@@ -241,17 +262,36 @@ void main() {
         discard;
     }
 
+    Q3D_MP vec3 emissive = max(matUbo.emissiveParams.rgb, vec3(0.0));
+    if (matUbo.parallaxParams.w > 0.5) {
+        emissive *= max(texture(emissiveTex, uv).rgb, vec3(0.0));
+    }
+
+    if (matUbo.emissiveParams.w > 0.5) {
+        Q3D_MP vec3 unlitColor = max(albedo + emissive, vec3(0.0));
+        float viewDepth = max(abs((ubo.view * vec4(fragWorldPos, 1.0)).z), 1e-4);
+        float w = oitWeight(viewDepth, outAlpha);
+        outAccum = vec4(unlitColor * outAlpha * w, outAlpha * w);
+        outReveal = outAlpha;
+        return;
+    }
+
+    Q3D_MP float ao = 1.0;
+    if (matUbo.aoParams.x > 0.5) {
+        ao = mix(1.0, clamp(texture(aoTex, uv).r, 0.0, 1.0), clamp(matUbo.aoParams.y, 0.0, 1.0));
+    }
+
     vec3 N = geomN;
     if (hasTangent && matUbo.mapFlags.y > 0.5) {
-        vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
+        Q3D_MP vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
         N = normalize(T * mapN.x + B * mapN.y + geomN * mapN.z);
     }
 
-    float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
+    Q3D_MP float roughness = clamp(matUbo.pbrParams.y, 0.04, 1.0);
     if (matUbo.mapFlags.z > 0.5) {
         roughness = clamp(roughness * texture(roughnessTex, uv).g, 0.04, 1.0);
     }
-    float metallic = clamp(matUbo.pbrParams.x, 0.0, 1.0);
+    Q3D_MP float metallic = clamp(matUbo.pbrParams.x, 0.0, 1.0);
     if (matUbo.mapFlags.w > 0.5) {
         metallic = clamp(metallic * texture(metallicTex, uv).b, 0.0, 1.0);
     }
@@ -260,18 +300,30 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 H = normalize(V + L);
-
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    float NDF = distributionGGX(N, H, roughness);
-    float G = geometrySmith(N, V, L, roughness);
-    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-    vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    float NdotL = max(dot(N, L), 0.0);
-
-    vec3 sunRadiance = vec3(2.45, 2.38, 2.25);
-    vec3 Lo = (kD * albedo / PI + specular) * sunRadiance * NdotL;
+    int dirCount = int(clamp(ubo.dirLightParams.x, 0.0, 4.0));
+    vec3 Lo = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        if (i >= dirCount) {
+            break;
+        }
+        vec4 dlDir = ubo.dirLights[i].direction;
+        vec4 dlCol = ubo.dirLights[i].color;
+        if (dlCol.w <= 0.0) {
+            continue;
+        }
+        float dLenSq = dot(dlDir.xyz, dlDir.xyz);
+        vec3 Li = (dLenSq > 1e-12) ? (dlDir.xyz * inversesqrt(dLenSq)) : L;
+        vec3 Hi = normalize(V + Li);
+        float NDF = distributionGGX(N, Hi, roughness);
+        float G = geometrySmith(N, V, Li, roughness);
+        vec3 F = fresnelSchlick(max(dot(Hi, V), 0.0), F0);
+        vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * max(dot(N, Li), 0.0) + 0.0001);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        float NdotL = max(dot(N, Li), 0.0);
+        vec3 radiance = dlCol.rgb * dlCol.w;
+        Lo += (kD * albedo / PI + specular) * radiance * NdotL;
+    }
     Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
     float up = N.y * 0.5 + 0.5;
@@ -280,7 +332,7 @@ void main() {
     vec3 diffuseIBL = (1.0 - F_ibl) * (1.0 - metallic) * albedo * irradiance;
 
     // Linear HDR color; tonemapping runs after the compositor resolve.
-    vec3 color = max(diffuseIBL + Lo, vec3(0.0));
+    vec3 color = max(diffuseIBL * ao + Lo + emissive, vec3(0.0));
     float viewDepth = max(abs((ubo.view * vec4(fragWorldPos, 1.0)).z), 1e-4);
     float w = oitWeight(viewDepth, outAlpha);
     outAccum = vec4(color * outAlpha * w, outAlpha * w);

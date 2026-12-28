@@ -34,6 +34,11 @@ struct LocalShadowUniforms {
     mat4 faceMatrices[6];
 };
 
+struct DirectionalLightUniforms {
+    vec4 direction;
+    vec4 color;
+};
+
 layout(set = 0, binding = 2) uniform FrameUniforms {
     mat4 projection;
     mat4 view;
@@ -53,6 +58,10 @@ layout(set = 0, binding = 2) uniform FrameUniforms {
     // xyz = probe position, w = probe radius (0 disables probe blending)
     vec4 probePosition;
     LocalShadowUniforms localShadows[16];
+    vec4 dirLightParams;
+    DirectionalLightUniforms dirLights[4];
+    vec4 probeBoxMin;
+    vec4 probeBoxMax;
 } ubo;
 
 layout(set = 0, binding = 3) uniform sampler2D normalTex;
@@ -60,12 +69,16 @@ layout(set = 0, binding = 4) uniform sampler2D roughnessTex;
 layout(set = 0, binding = 5) uniform sampler2D metallicTex;
 layout(set = 0, binding = 7) uniform samplerCubeArray localShadowCube;
 layout(set = 0, binding = 8) uniform sampler2D heightTex;
+layout(set = 0, binding = 9) uniform sampler2D emissiveTex;
+layout(set = 0, binding = 10) uniform sampler2D aoTex;
 
 layout(set = 0, binding = 6) uniform MaterialUniforms {
     vec4 pbrParams;
     vec4 uvTransform;
     vec4 mapFlags;
     vec4 parallaxParams;
+    vec4 emissiveParams;
+    vec4 aoParams;
 } matUbo;
 
 layout(set = 1, binding = 0) uniform samplerCube skyboxCubemap;
@@ -296,6 +309,26 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
     return acc;
 }
 
+// Ray-AABB parallax correction for local reflection probes (B-137).
+vec3 parallaxCorrectDir(vec3 worldPos, vec3 R, vec3 probePos, vec3 boxMin, vec3 boxMax) {
+    vec3 safeR = vec3(
+        abs(R.x) > 1e-6 ? R.x : (R.x >= 0.0 ? 1e-6 : -1e-6),
+        abs(R.y) > 1e-6 ? R.y : (R.y >= 0.0 ? 1e-6 : -1e-6),
+        abs(R.z) > 1e-6 ? R.z : (R.z >= 0.0 ? 1e-6 : -1e-6)
+    );
+    vec3 firstPlane = (boxMax - worldPos) / safeR;
+    vec3 secondPlane = (boxMin - worldPos) / safeR;
+    vec3 furthestPlane = max(firstPlane, secondPlane);
+    float dist = min(min(furthestPlane.x, furthestPlane.y), furthestPlane.z);
+    if (dist <= 0.0) {
+        return R;
+    }
+    vec3 hitPos = worldPos + R * dist;
+    vec3 corrected = hitPos - probePos;
+    float cLenSq = dot(corrected, corrected);
+    return (cLenSq > 1e-12) ? (corrected * inversesqrt(cLenSq)) : R;
+}
+
 vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
     float vz = abs(viewDirTS.z);
     if (heightScale <= 0.0 || vz < 1e-4) {
@@ -368,6 +401,25 @@ void main() {
         discard;
     }
 
+    vec3 emissive = max(matUbo.emissiveParams.rgb, vec3(0.0));
+    if (matUbo.parallaxParams.w > 0.5) {
+        emissive *= max(texture(emissiveTex, uv).rgb, vec3(0.0));
+    }
+
+    if (matUbo.emissiveParams.w > 0.5) {
+        vec3 unlitColor = albedo + emissive;
+        if (ubo.lightParams.z > 0.5) {
+            unlitColor = acesTonemap(unlitColor);
+        }
+        outColor = vec4(max(unlitColor, vec3(0.0)), outAlpha);
+        return;
+    }
+
+    float ao = 1.0;
+    if (matUbo.aoParams.x > 0.5) {
+        ao = mix(1.0, clamp(texture(aoTex, uv).r, 0.0, 1.0), clamp(matUbo.aoParams.y, 0.0, 1.0));
+    }
+
     vec3 N = geomN;
     if (hasTangent && matUbo.mapFlags.y > 0.5) {
         vec3 mapN = texture(normalTex, uv).xyz * 2.0 - 1.0;
@@ -388,24 +440,37 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 H = normalize(V + L);
-
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    float NDF = distributionGGX(N, H, roughness);
-    float G = geometrySmith(N, V, L, roughness);
-    vec3 numerator = NDF * G * fresnelSchlick(max(dot(H, V), 0.0), F0);
-    float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
-    vec3 specular = numerator / denominator;
-
-    vec3 kD = (vec3(1.0) - fresnelSchlick(max(dot(H, V), 0.0), F0)) * (1.0 - metallic);
-    float NdotL = max(dot(N, L), 0.0);
-    float shadow = 0.0;
-    if (ubo.lightPos.w > 0.5) {
-        shadow = traceOcclusion(fragWorldPos + N * 0.01, L, 10000.0) ? 1.0 : 0.0;
+    int dirCount = int(clamp(ubo.dirLightParams.x, 0.0, 4.0));
+    int primaryIdx = int(ubo.dirLightParams.y + 0.5);
+    vec3 Lo = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        if (i >= dirCount) {
+            break;
+        }
+        vec4 dlDir = ubo.dirLights[i].direction;
+        vec4 dlCol = ubo.dirLights[i].color;
+        if (dlCol.w <= 0.0) {
+            continue;
+        }
+        float dLenSq = dot(dlDir.xyz, dlDir.xyz);
+        vec3 Li = (dLenSq > 1e-12) ? (dlDir.xyz * inversesqrt(dLenSq)) : L;
+        vec3 Hi = normalize(V + Li);
+        float NDF = distributionGGX(N, Hi, roughness);
+        float G = geometrySmith(N, V, Li, roughness);
+        vec3 F = fresnelSchlick(max(dot(Hi, V), 0.0), F0);
+        vec3 numerator = NDF * G * F;
+        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, Li), 0.0) + 0.0001;
+        vec3 specular = numerator / denominator;
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        float NdotL = max(dot(N, Li), 0.0);
+        float shadow = 0.0;
+        if (i == primaryIdx && dlDir.w > 0.5 && ubo.lightPos.w > 0.5) {
+            shadow = traceOcclusion(fragWorldPos + N * 0.01, Li, 10000.0) ? 1.0 : 0.0;
+        }
+        vec3 radiance = dlCol.rgb * dlCol.w;
+        Lo += (1.0 - shadow) * (kD * albedo / PI + specular) * radiance * NdotL;
     }
-
-    vec3 sunRadiance = vec3(2.45, 2.38, 2.25);
-    vec3 Lo = (1.0 - shadow) * (kD * albedo / PI + specular) * sunRadiance * NdotL;
     Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
 
     float up = N.y * 0.5 + 0.5;
@@ -426,14 +491,17 @@ void main() {
         if (ubo.probePosition.w > 0.0) {
             float probeDist = length(fragWorldPos - ubo.probePosition.xyz);
             float inside = 1.0 - smoothstep(ubo.probePosition.w * 0.6, ubo.probePosition.w, probeDist);
-            vec3 probeColor = textureLod(reflectionProbe, R, roughness * 4.0).rgb;
+            vec3 probeR = (ubo.probeBoxMin.w > 0.5)
+                ? parallaxCorrectDir(fragWorldPos, R, ubo.probePosition.xyz, ubo.probeBoxMin.xyz, ubo.probeBoxMax.xyz)
+                : R;
+            vec3 probeColor = textureLod(reflectionProbe, probeR, roughness * 4.0).rgb;
             reflected = mix(reflected, probeColor, smoothstep(0.15, 0.75, roughness) * inside);
         }
         reflected = mix(irradiance, reflected, 1.0 - roughness * 0.85);
         specIBL = F_ibl * reflected * (1.0 - roughness * 0.85);
     }
 
-    vec3 color = diffuseIBL + specIBL + Lo;
+    vec3 color = (diffuseIBL + specIBL) * ao + Lo + emissive;
     // On HDR targets `lightParams.z` is 0 and ACES runs at the end of `post_composite.comp`.
     if (ubo.lightParams.z > 0.5) {
         color = acesTonemap(color);

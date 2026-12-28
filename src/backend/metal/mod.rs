@@ -109,7 +109,7 @@ const METAL_DRAW_BLOCK_STRIDE: usize =
     (std::mem::size_of::<MetalDrawBlock>() + METAL_CONSTANT_BUFFER_ALIGN - 1)
         & !(METAL_CONSTANT_BUFFER_ALIGN - 1);
 
-/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` and `src/renderer.rs` (64 bytes).
+/// Mirrors `MaterialUniforms` in `src/backend/metal_shaders.rs` and `src/renderer.rs` (96 bytes).
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -120,8 +120,12 @@ struct MetalMaterialUniforms {
     uv_transform: [f32; 4],
     /// x = hasAlbedo, y = hasNormal, z = hasRoughness, w = hasMetallic
     map_flags: [f32; 4],
-    /// x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = reserved
+    /// x = parallaxEnabled, y = parallaxScale, z = hasHeight, w = hasEmissive
     parallax_params: [f32; 4],
+    /// rgb = linear emissiveFactor, w = unlit (0.0 or 1.0)
+    emissive_params: [f32; 4],
+    /// x = hasAo, y = aoStrength, zw = reserved
+    ao_params: [f32; 4],
 }
 
 #[cfg(target_os = "macos")]
@@ -132,6 +136,8 @@ impl Default for MetalMaterialUniforms {
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             map_flags: [0.0, 0.0, 0.0, 0.0],
             parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
+            emissive_params: [0.0, 0.0, 0.0, 0.0],
+            ao_params: [0.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -257,12 +263,17 @@ pub struct MetalFrameDraw {
     normal_texture_index: Option<usize>,
     roughness_texture_index: Option<usize>,
     metallic_texture_index: Option<usize>,
+    emissive_texture_index: Option<usize>,
+    ao_texture_index: Option<usize>,
+    emissive_factor: [f32; 3],
+    unlit: bool,
     model: glam::Mat4,
     normal_cols: [[f32; 4]; 3],
     diffuse: [f32; 4],
     opacity: f32,
     alpha_cutoff: f32,
     is_blend: bool,
+    double_sided: bool,
     metallic_factor: f32,
     roughness_factor: f32,
     uv_scale: [f32; 2],
@@ -290,12 +301,17 @@ impl MetalFrameDraw {
             normal_texture_index: None,
             roughness_texture_index: None,
             metallic_texture_index: None,
+            emissive_texture_index: None,
+            ao_texture_index: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            unlit: false,
             model,
             normal_cols,
             diffuse,
             opacity: 1.0,
             alpha_cutoff: -1.0,
             is_blend: false,
+            double_sided: false,
             metallic_factor: 0.0,
             roughness_factor: 0.85,
             uv_scale: [1.0, 1.0],
@@ -309,6 +325,12 @@ impl MetalFrameDraw {
         self.opacity = opacity.clamp(0.0, 1.0);
         self.alpha_cutoff = alpha_cutoff;
         self.is_blend = is_blend;
+        self
+    }
+
+    #[must_use]
+    fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
         self
     }
 
@@ -332,6 +354,21 @@ impl MetalFrameDraw {
         self.roughness_texture_index = rough_tex;
         self.metallic_texture_index = metal_tex;
         self.has_albedo_map = has_albedo_map;
+        self
+    }
+
+    #[must_use]
+    fn with_emissive_ao(
+        mut self,
+        emissive_factor: [f32; 3],
+        emissive_tex: Option<usize>,
+        ao_tex: Option<usize>,
+        unlit: bool,
+    ) -> Self {
+        self.emissive_factor = emissive_factor;
+        self.emissive_texture_index = emissive_tex;
+        self.ao_texture_index = ao_tex;
+        self.unlit = unlit;
         self
     }
 
@@ -368,7 +405,32 @@ impl MetalFrameDraw {
                     0.0
                 },
             ],
-            parallax_params: [0.0, crate::common::DEFAULT_PARALLAX_SCALE, 0.0, 0.0],
+            parallax_params: [
+                0.0,
+                crate::common::DEFAULT_PARALLAX_SCALE,
+                0.0,
+                if self.emissive_texture_index.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            emissive_params: [
+                self.emissive_factor[0].max(0.0),
+                self.emissive_factor[1].max(0.0),
+                self.emissive_factor[2].max(0.0),
+                if self.unlit { 1.0 } else { 0.0 },
+            ],
+            ao_params: [
+                if self.ao_texture_index.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                1.0,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -410,6 +472,8 @@ struct MetalFrameUniforms {
     light_params: [f32; 4],
     lights: [crate::renderer::LightUniforms; crate::renderer::MAX_LIGHTS],
     probe_position: [f32; 4],
+    probe_box_min: [f32; 4],
+    probe_box_max: [f32; 4],
 }
 
 /// The camera-space -> Metal clip-space conversion matrix (z remap only).
@@ -462,6 +526,8 @@ fn build_metal_frame_uniforms(
         light_params: [1.0, 0.0, 0.0, 0.0],
         lights: [crate::renderer::LightUniforms::default(); crate::renderer::MAX_LIGHTS],
         probe_position: [0.0; 4],
+        probe_box_min: [0.0; 4],
+        probe_box_max: [0.0; 4],
     }
 }
 
@@ -966,10 +1032,71 @@ impl RendererBackend for MetalSurface {
 
     fn set_tonemapping_enabled(&mut self, enabled: bool) {
         self.pipeline.tonemapping_enabled = enabled;
+        if enabled && self.pipeline.tonemap_mode == crate::renderer::TonemapMode::None {
+            self.pipeline.tonemap_mode = crate::renderer::TonemapMode::Aces;
+        }
     }
 
     fn is_tonemapping_enabled(&self) -> bool {
         self.pipeline.tonemapping_enabled
+            && self.pipeline.tonemap_mode != crate::renderer::TonemapMode::None
+    }
+
+    fn set_tonemap_mode(&mut self, mode: crate::renderer::TonemapMode) {
+        self.pipeline.tonemap_mode = mode;
+        self.pipeline.tonemapping_enabled = mode != crate::renderer::TonemapMode::None;
+    }
+
+    fn tonemap_mode(&self) -> crate::renderer::TonemapMode {
+        if self.pipeline.tonemapping_enabled {
+            self.pipeline.tonemap_mode
+        } else {
+            crate::renderer::TonemapMode::None
+        }
+    }
+
+    fn set_exposure(&mut self, exposure: f32) {
+        self.pipeline.exposure = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn exposure(&self) -> f32 {
+        self.pipeline.exposure
+    }
+
+    fn set_bloom_config(&mut self, config: crate::renderer::BloomConfig) {
+        self.pipeline.bloom_config = config;
+    }
+
+    fn bloom_config(&self) -> crate::renderer::BloomConfig {
+        self.pipeline.bloom_config
+    }
+
+    fn set_ssao_config(&mut self, config: crate::renderer::SsaoConfig) {
+        self.pipeline.ssao_config = config;
+    }
+
+    fn ssao_config(&self) -> crate::renderer::SsaoConfig {
+        self.pipeline.ssao_config
+    }
+
+    fn set_fog_config(&mut self, config: crate::renderer::FogConfig) {
+        self.pipeline.fog_config = config;
+    }
+
+    fn fog_config(&self) -> crate::renderer::FogConfig {
+        self.pipeline.fog_config
+    }
+
+    fn set_fxaa_config(&mut self, config: crate::renderer::FxaaConfig) {
+        self.pipeline.fxaa_config = config;
+    }
+
+    fn fxaa_config(&self) -> crate::renderer::FxaaConfig {
+        self.pipeline.fxaa_config
     }
 
     fn set_post_chain(&mut self, chain: &[crate::renderer::PassNode]) {
@@ -1041,6 +1168,40 @@ impl RendererBackend for MetalSurface {
 
     fn light_count(&self) -> usize {
         self.pipeline.light_table.len()
+    }
+
+    fn add_directional_light(&mut self, light: crate::renderer::DirectionalLight) -> Option<usize> {
+        let slot = self.pipeline.dir_light_table.add(light)?;
+        self.pipeline.shadow_dirty = true;
+        Some(slot)
+    }
+
+    fn remove_directional_light(&mut self, id: usize) -> bool {
+        let removed = self.pipeline.dir_light_table.remove(id);
+        if removed {
+            self.pipeline.shadow_dirty = true;
+        }
+        removed
+    }
+
+    fn set_directional_light(
+        &mut self,
+        id: usize,
+        light: crate::renderer::DirectionalLight,
+    ) -> bool {
+        let updated = self.pipeline.dir_light_table.set(id, light);
+        if updated {
+            self.pipeline.shadow_dirty = true;
+        }
+        updated
+    }
+
+    fn directional_light_count(&self) -> usize {
+        self.pipeline.dir_light_table.len()
+    }
+
+    fn directional_lights(&self) -> Vec<(usize, crate::renderer::DirectionalLight)> {
+        self.pipeline.dir_light_table.entries()
     }
 
     fn set_reflections_enabled(&mut self, enabled: bool) {
@@ -1309,7 +1470,11 @@ impl RendererBackend for MetalSurface {
         self.cached_bounds = bounds;
 
         // Frame uniforms (mirror VulkanState::render_frame's construction).
-        let light_pos = glam::Vec3::new(30.0, 60.0, 20.0);
+        let mut _dir_lights = [crate::renderer::DirectionalLightUniforms::default();
+            crate::renderer::MAX_DIRECTIONAL_LIGHTS];
+        let (_dir_count, _primary_idx, primary_dir) =
+            self.pipeline.dir_light_table.pack(&mut _dir_lights);
+        let light_pos = primary_dir * 70.0;
         let light_space_matrix =
             crate::renderer::fit_directional_shadow_matrix(camera, &bounds, light_pos);
         let camera_pos = metal_extract_camera_world_pos(&camera.modelview_matrix);
@@ -1448,6 +1613,17 @@ impl RendererBackend for MetalSurface {
                 crate::common::AlphaMode::Mask(c) => (c.clamp(0.0, 1.0), false),
                 crate::common::AlphaMode::Blend => (-1.0, true),
             };
+            let is_double_sided = mesh_infos
+                .get(mesh_idx)
+                .map(|info| info.is_double_sided())
+                .unwrap_or_else(|| {
+                    resolved_mat
+                        .map(|rm| rm.double_sided || rm.alpha_mode != crate::common::AlphaMode::Opaque)
+                        .or_else(|| {
+                            mat_ref.map(|m| m.double_sided || m.alpha_mode != crate::common::AlphaMode::Opaque)
+                        })
+                        .unwrap_or(false)
+                });
             let (
                 metallic_factor,
                 roughness_factor,
@@ -1516,6 +1692,7 @@ impl RendererBackend for MetalSurface {
                     diffuse,
                 )
                 .with_alpha(opacity, alpha_cutoff, is_blend)
+                .with_double_sided(is_double_sided)
                 .with_pbr(
                     metallic_factor,
                     roughness_factor,
@@ -1525,6 +1702,18 @@ impl RendererBackend for MetalSurface {
                     rough_t,
                     metal_t,
                     has_albedo,
+                )
+                .with_emissive_ao(
+                    resolved_mat
+                        .map(|rm| rm.emissive_factor)
+                        .or_else(|| mat_ref.map(|m| m.emissive_factor))
+                        .unwrap_or([0.0, 0.0, 0.0]),
+                    resolved_mat.and_then(|rm| rm.emissive_slot),
+                    resolved_mat.and_then(|rm| rm.ao_slot),
+                    resolved_mat
+                        .map(|rm| rm.unlit)
+                        .or_else(|| mat_ref.map(|m| m.unlit))
+                        .unwrap_or(false),
                 ),
             );
             draw_calls += 1;
@@ -1730,6 +1919,7 @@ mod tests {
                 texture_index: 0,
                 material_index: None,
                 alpha_mode: alpha,
+                double_sided: false,
                 material_diffuse: [1.0; 4],
                 alive,
                 has_custom_buffers: false,

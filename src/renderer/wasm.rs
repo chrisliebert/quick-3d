@@ -173,6 +173,7 @@ pub(crate) struct MeshRenderInfo {
     pub texture_index: usize,
     pub material_index: Option<usize>,
     pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
     pub material_diffuse: [f32; 4],
     pub alive: bool,
     pub has_custom_buffers: bool,
@@ -212,11 +213,12 @@ pub enum PostPass {
     Oit,
     Bloom,
     Tonemap,
+    Fxaa,
     Ui,
 }
 
 impl PostPass {
-    /// Stable pass identifier (`"lit"`, `"ssao"`, `"ssr"`, `"oit"`, `"bloom"`, `"tonemap"`, `"ui"`).
+    /// Stable pass identifier (`"lit"`, `"ssao"`, `"ssr"`, `"oit"`, `"bloom"`, `"tonemap"`, `"fxaa"`, `"ui"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -226,6 +228,7 @@ impl PostPass {
             PostPass::Oit => "oit",
             PostPass::Bloom => "bloom",
             PostPass::Tonemap => "tonemap",
+            PostPass::Fxaa => "fxaa",
             PostPass::Ui => "ui",
         }
     }
@@ -240,18 +243,20 @@ impl PostPass {
             "oit" | "transparency" => Some(PostPass::Oit),
             "bloom" => Some(PostPass::Bloom),
             "tonemap" | "tone" | "resolve" => Some(PostPass::Tonemap),
+            "fxaa" | "aa" | "antialiasing" => Some(PostPass::Fxaa),
             "ui" | "overlay" | "overlays" => Some(PostPass::Ui),
             _ => None,
         }
     }
 
-    const ALL: [PostPass; 7] = [
+    const ALL: [PostPass; 8] = [
         PostPass::Lit,
         PostPass::Ssao,
         PostPass::Ssr,
         PostPass::Oit,
         PostPass::Bloom,
         PostPass::Tonemap,
+        PostPass::Fxaa,
         PostPass::Ui,
     ];
 
@@ -264,6 +269,7 @@ impl PostPass {
             PostPass::Ui => 16,
             PostPass::Ssao => 32,
             PostPass::Oit => 64,
+            PostPass::Fxaa => 128,
         }
     }
 }
@@ -434,11 +440,138 @@ pub struct ResolvedMaterial {
     pub roughness_slot: Option<usize>,
     pub metallic_slot: Option<usize>,
     pub height_slot: Option<usize>,
+    pub emissive_slot: Option<usize>,
+    pub ao_slot: Option<usize>,
     pub parallax_enabled: bool,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub opacity: f32,
     pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
     pub uv_scale: [f32; 2],
     pub uv_offset: [f32; 2],
+    pub emissive_factor: [f32; 3],
+    pub unlit: bool,
+}
+
+/// HDR-to-LDR tonemapping curve selector (WASM parity mirror of `renderer::post::TonemapMode`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TonemapMode {
+    #[default]
+    Aces,
+    Agx,
+    Reinhard,
+    None,
+}
+
+/// Runtime parameters for HDR bloom (WASM parity mirror of `renderer::post::BloomConfig`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BloomConfig {
+    pub threshold: f32,
+    pub knee: f32,
+    pub intensity: f32,
+    pub mip_levels: usize,
+    pub blur_sigma: f32,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            knee: 0.5,
+            intensity: 0.25,
+            mip_levels: 5,
+            blur_sigma: 1.5,
+        }
+    }
+}
+
+/// Runtime parameters for half-res SSAO (WASM parity mirror of `renderer::post::SsaoConfig`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SsaoConfig {
+    pub radius: f32,
+    pub bias: f32,
+    pub intensity: f32,
+    pub power: f32,
+}
+
+impl Default for SsaoConfig {
+    fn default() -> Self {
+        Self {
+            radius: 0.5,
+            bias: 0.025,
+            intensity: 0.85,
+            power: 1.4,
+        }
+    }
+}
+
+/// Quality preset for FXAA (WASM parity mirror of `renderer::post::FxaaQuality`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FxaaQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Extreme,
+}
+
+/// Runtime parameters for FXAA (WASM parity mirror of `renderer::post::FxaaConfig`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FxaaConfig {
+    pub enabled: bool,
+    pub quality: FxaaQuality,
+    pub edge_threshold: f32,
+    pub edge_threshold_min: f32,
+    pub subpix_quality: f32,
+}
+
+impl Default for FxaaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: FxaaQuality::Medium,
+            edge_threshold: 0.166,
+            edge_threshold_min: 0.0625,
+            subpix_quality: 0.75,
+        }
+    }
+}
+
+/// Runtime parameters for linear-HDR exponential fog (WASM parity mirror of `renderer::post::FogConfig`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FogConfig {
+    pub enabled: bool,
+    pub color: [f32; 3],
+    pub density: f32,
+    pub start_distance: f32,
+    pub max_opacity: f32,
+    pub height_density: f32,
+    pub height_falloff: f32,
+    pub height_base: f32,
+    pub horizon_color: [f32; 3],
+    pub aerial_perspective: f32,
+    pub sun_color: [f32; 3],
+    pub sun_intensity: f32,
+    pub sun_exponent: f32,
+}
+
+impl Default for FogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.55, 0.65, 0.78],
+            density: 0.015,
+            start_distance: 2.0,
+            max_opacity: 1.0,
+            height_density: 0.02,
+            height_falloff: 0.12,
+            height_base: 0.0,
+            horizon_color: [0.72, 0.80, 0.92],
+            aerial_perspective: 0.65,
+            sun_color: [1.0, 0.88, 0.68],
+            sun_intensity: 0.35,
+            sun_exponent: 12.0,
+        }
+    }
 }

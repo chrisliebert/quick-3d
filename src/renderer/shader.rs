@@ -127,6 +127,27 @@ impl Shader {
     }
 }
 
+/// Floating-point precision mode for shader compilation (B-138).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaderPrecision {
+    /// Full 32-bit IEEE floating point across all shader intermediates (default).
+    #[default]
+    Full,
+    /// Relaxed 16-bit (`mediump`) precision on safe color, BRDF, AO, and bloom intermediates.
+    Relaxed,
+}
+
+impl ShaderPrecision {
+    /// Preprocessor define passed to `glslc`/`glslangValidator` (`-D...`), or `None` for full fp32.
+    #[must_use]
+    pub const fn compiler_define(self) -> Option<&'static str> {
+        match self {
+            ShaderPrecision::Full => None,
+            ShaderPrecision::Relaxed => Some("Q3D_RELAXED_PRECISION=1"),
+        }
+    }
+}
+
 /// Default maximum number of cached shader permutations.
 pub const DEFAULT_SHADER_PERMUTATION_CACHE_CAPACITY: usize = 64;
 

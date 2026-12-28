@@ -37,6 +37,25 @@ pub(crate) struct SsaoUniforms {
     pub(crate) kernel: [[f32; 4]; SSAO_KERNEL_SIZE],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub(crate) struct FogUniforms {
+    pub(crate) inv_view_proj: [[f32; 4]; 4],
+    pub(crate) camera_pos: [f32; 4],
+    pub(crate) sun_dir_and_active: [f32; 4],
+    pub(crate) color_and_density: [f32; 4],
+    pub(crate) height_and_start: [f32; 4],
+    pub(crate) height_base_and_aerial: [f32; 4],
+    pub(crate) horizon_color: [f32; 4],
+    pub(crate) sun_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub(crate) struct FxaaPushConstants {
+    pub(crate) params: [f32; 4],
+}
+
 pub(crate) struct PostImage {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -47,6 +66,8 @@ pub(crate) struct PostImage {
 pub(crate) struct PostProcessResources {
     pub(crate) bloom_config: BloomConfig,
     pub(crate) ssao_config: SsaoConfig,
+    pub(crate) fog_config: FogConfig,
+    pub(crate) fxaa_config: FxaaConfig,
     pub(crate) format: vk::Format,
     pub(crate) sampler: vk::Sampler,
     pub(crate) descriptor_pool: vk::DescriptorPool,
@@ -71,7 +92,11 @@ pub(crate) struct PostProcessResources {
     pub(crate) composite_set_layout: vk::DescriptorSetLayout,
     pub(crate) composite_pipeline_layout: vk::PipelineLayout,
     pub(crate) composite_pipeline: vk::Pipeline,
-    pub(crate) composite_set: vk::DescriptorSet,
+    pub(crate) composite_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    pub(crate) fog_uniform_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
+    pub(crate) fxaa_pipeline_layout: vk::PipelineLayout,
+    pub(crate) fxaa_pipeline: vk::Pipeline,
+    pub(crate) fxaa_set: vk::DescriptorSet,
 
     pub(crate) bloom_mips: Vec<PostImage>,
     pub(crate) bloom_blur_temp: Vec<PostImage>,
@@ -214,6 +239,8 @@ impl PostProcessResources {
 
         let bloom_config = BloomConfig::default();
         let ssao_config = SsaoConfig::default();
+        let fog_config = FogConfig::default();
+        let fxaa_config = FxaaConfig::default();
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -313,6 +340,16 @@ impl PostProcessResources {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let composite_set_layout = unsafe {
             device.create_descriptor_set_layout(
@@ -326,20 +363,29 @@ impl PostProcessResources {
             composite_set_layout,
             std::mem::size_of::<PostCompositePushConstants>() as u32,
         )?;
+        let (fxaa_pipeline_layout, fxaa_pipeline) = create_compute_pipeline_with_push(
+            device,
+            FXAA_SPV,
+            bloom_down_set_layout,
+            std::mem::size_of::<FxaaPushConstants>() as u32,
+        )?;
 
-        let total_sets = (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT + 1) as u32;
+        let total_sets = (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT * 2 + 1) as u32;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(
-                    (BLOOM_MIP_LEVELS * 3 + MAX_FRAMES_IN_FLIGHT + BLOOM_MIP_LEVELS + 4) as u32,
+                    (BLOOM_MIP_LEVELS * 3
+                        + 1
+                        + MAX_FRAMES_IN_FLIGHT
+                        + MAX_FRAMES_IN_FLIGHT * (BLOOM_MIP_LEVELS + 5)) as u32,
                 ),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(total_sets),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(MAX_FRAMES_IN_FLIGHT as u32),
+                .descriptor_count((MAX_FRAMES_IN_FLIGHT * 2) as u32),
         ];
         let descriptor_pool = unsafe {
             device.create_descriptor_pool(
@@ -353,7 +399,8 @@ impl PostProcessResources {
         let mut set_layouts = Vec::with_capacity(total_sets as usize);
         set_layouts.extend(std::iter::repeat_n(bloom_down_set_layout, BLOOM_MIP_LEVELS * 3));
         set_layouts.extend(std::iter::repeat_n(ssao_set_layout, MAX_FRAMES_IN_FLIGHT));
-        set_layouts.push(composite_set_layout);
+        set_layouts.extend(std::iter::repeat_n(composite_set_layout, MAX_FRAMES_IN_FLIGHT));
+        set_layouts.push(bloom_down_set_layout);
         let allocated = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -388,7 +435,16 @@ impl PostProcessResources {
                 .map_err(|_| {
                     RendererError::VulkanError("unexpected ssao descriptor set count".to_string())
                 })?;
-        let composite_set = allocated[ssao_base + MAX_FRAMES_IN_FLIGHT];
+        let composite_base = ssao_base + MAX_FRAMES_IN_FLIGHT;
+        let composite_sets: [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            allocated[composite_base..composite_base + MAX_FRAMES_IN_FLIGHT]
+                .try_into()
+                .map_err(|_| {
+                    RendererError::VulkanError(
+                        "unexpected composite descriptor set count".to_string(),
+                    )
+                })?;
+        let fxaa_set = allocated[composite_base + MAX_FRAMES_IN_FLIGHT];
 
         let mut ssao_uniform_buffers = [
             (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
@@ -427,6 +483,43 @@ impl PostProcessResources {
             *slot = (buffer, memory, ptr);
         }
 
+        let mut fog_uniform_buffers = [
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+            (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()),
+        ];
+        let fog_ubo_size = std::mem::size_of::<FogUniforms>() as vk::DeviceSize;
+        for slot in &mut fog_uniform_buffers {
+            let buffer = unsafe {
+                device.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(fog_ubo_size)
+                        .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )?
+            };
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let mem_type = find_memory_type(
+                instance,
+                physical_device,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let memory = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )?
+            };
+            let ptr = unsafe {
+                device.bind_buffer_memory(buffer, memory, 0)?;
+                device.map_memory(memory, 0, fog_ubo_size, vk::MemoryMapFlags::empty())? as *mut u8
+            };
+            *slot = (buffer, memory, ptr);
+        }
+
         let kernel_vec = ssao_hemisphere_kernel(SSAO_KERNEL_SIZE);
         let mut ssao_kernel = [[0.0f32; 4]; SSAO_KERNEL_SIZE];
         for (dst, src) in ssao_kernel.iter_mut().zip(kernel_vec.iter()) {
@@ -452,6 +545,8 @@ impl PostProcessResources {
         let res = Self {
             bloom_config,
             ssao_config,
+            fog_config,
+            fxaa_config,
             format,
             sampler,
             descriptor_pool,
@@ -472,7 +567,11 @@ impl PostProcessResources {
             composite_set_layout,
             composite_pipeline_layout,
             composite_pipeline,
-            composite_set,
+            composite_sets,
+            fog_uniform_buffers,
+            fxaa_pipeline_layout,
+            fxaa_pipeline,
+            fxaa_set,
             bloom_mips,
             bloom_blur_temp,
             ssao_image,
@@ -703,39 +802,68 @@ impl PostProcessResources {
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .image_view(self.oit_reveal.view)
             .sampler(self.sampler)];
-        let writes = [
+        for frame in 0..MAX_FRAMES_IN_FLIGHT {
+            let fog_ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.fog_uniform_buffers[frame].0)
+                .offset(0)
+                .range(std::mem::size_of::<FogUniforms>() as vk::DeviceSize)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&bloom_infos),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ssao_read_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&scratch_dst_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&oit_accum_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&oit_reveal_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.composite_sets[frame])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&fog_ubo_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+        let fxaa_writes = [
             vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
+                .dst_set(self.fxaa_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&hdr_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
+                .dst_set(self.fxaa_set)
                 .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&bloom_infos),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&ssao_read_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
-                .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&scratch_dst_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
-                .dst_binding(4)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&oit_accum_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
-                .dst_binding(5)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&oit_reveal_info),
         ];
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        unsafe { device.update_descriptor_sets(&fxaa_writes, &[]) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,9 +928,15 @@ impl PostProcessResources {
         ssao_active: bool,
         oit_active: bool,
         tonemap_active: bool,
+        exposure: f32,
+        tonemap_mode: TonemapMode,
+        fog_active: bool,
+        sun_dir: Vec3,
+        fxaa_active: bool,
     ) {
         let active_mips = self.bloom_config.mip_levels.clamp(1, BLOOM_MIP_LEVELS);
         let init_needed = !self.layouts_initialized;
+        let depth_needed = ssao_active || fog_active;
 
         // Transition HDR color target into shader-read for bloom/composite.
         let hdr_to_read = [image_barrier(
@@ -888,6 +1022,29 @@ impl PostProcessResources {
             self.layouts_initialized = true;
         }
 
+        // Transition depth once if SSAO or composite fog samples it.
+        if depth_needed {
+            let depth_to_read = [image_barrier(
+                depth_src_image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )];
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &depth_to_read,
+                );
+            }
+        }
+
         // Half-resolution depth-based SSAO pass.
         if ssao_active {
             let proj = vulkan_clip_matrix() * Mat4::from_cols_array_2d(&camera.projection_matrix);
@@ -910,29 +1067,18 @@ impl PostProcessResources {
                     std::mem::size_of::<SsaoUniforms>(),
                 );
             }
-            let begin_barriers = [
-                image_barrier(
-                    depth_src_image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                ),
-                image_barrier(
-                    self.ssao_image.image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::GENERAL,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::AccessFlags::SHADER_WRITE,
-                ),
-            ];
+            let begin_barriers = [image_barrier(
+                self.ssao_image.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::SHADER_READ,
+                vk::AccessFlags::SHADER_WRITE,
+            )];
             unsafe {
                 device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -954,29 +1100,18 @@ impl PostProcessResources {
                     self.ssao_image.extent.height.div_ceil(8),
                     1,
                 );
-                let end_barriers = [
-                    image_barrier(
-                        self.ssao_image.image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::AccessFlags::SHADER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                    ),
-                    image_barrier(
-                        depth_src_image,
-                        vk::ImageAspectFlags::DEPTH,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    ),
-                ];
+                let end_barriers = [image_barrier(
+                    self.ssao_image.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::SHADER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                )];
                 device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -1180,7 +1315,59 @@ impl PostProcessResources {
             }
         }
 
+        let inv_view_proj =
+            reflection_inv_view_proj(&camera.projection_matrix, &camera.modelview_matrix);
+        let cam_pos = extract_camera_world_pos(&camera.modelview_matrix);
+        let sdir = sun_dir.normalize_or_zero();
+        let fog_ubo = FogUniforms {
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            camera_pos: cam_pos,
+            sun_dir_and_active: [sdir.x, sdir.y, sdir.z, if fog_active { 1.0 } else { 0.0 }],
+            color_and_density: [
+                self.fog_config.color[0].max(0.0),
+                self.fog_config.color[1].max(0.0),
+                self.fog_config.color[2].max(0.0),
+                self.fog_config.density.max(0.0),
+            ],
+            height_and_start: [
+                self.fog_config.start_distance.max(0.0),
+                self.fog_config.max_opacity.clamp(0.0, 1.0),
+                self.fog_config.height_density.max(0.0),
+                self.fog_config.height_falloff.max(0.0),
+            ],
+            height_base_and_aerial: [
+                self.fog_config.height_base,
+                self.fog_config.aerial_perspective.clamp(0.0, 1.0),
+                self.fog_config.sun_intensity.max(0.0),
+                self.fog_config.sun_exponent.max(1.0),
+            ],
+            horizon_color: [
+                self.fog_config.horizon_color[0].max(0.0),
+                self.fog_config.horizon_color[1].max(0.0),
+                self.fog_config.horizon_color[2].max(0.0),
+                0.0,
+            ],
+            sun_color: [
+                self.fog_config.sun_color[0].max(0.0),
+                self.fog_config.sun_color[1].max(0.0),
+                self.fog_config.sun_color[2].max(0.0),
+                0.0,
+            ],
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&fog_ubo as *const FogUniforms).cast::<u8>(),
+                self.fog_uniform_buffers[frame].2,
+                std::mem::size_of::<FogUniforms>(),
+            );
+        }
+
         // Composite onto scratch, copy back to HDR color target, and restore layout.
+        let safe_exposure = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
         let comp_pc = PostCompositePushConstants {
             params: [
                 self.bloom_config.intensity,
@@ -1191,8 +1378,8 @@ impl PostProcessResources {
             oit_params: [
                 if oit_active { 1.0 } else { 0.0 },
                 if tonemap_active { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                safe_exposure,
+                tonemap_mode.as_shader_id(),
             ],
         };
         unsafe {
@@ -1223,7 +1410,7 @@ impl PostProcessResources {
                 vk::PipelineBindPoint::COMPUTE,
                 self.composite_pipeline_layout,
                 0,
-                &[self.composite_set],
+                &[self.composite_sets[frame]],
                 &[],
             );
             device.cmd_push_constants(
@@ -1293,6 +1480,105 @@ impl PostProcessResources {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &copy,
             );
+            if fxaa_active {
+                let (_, _, _, max_steps) = self.fxaa_config.quality.params();
+                let fxaa_pc = FxaaPushConstants {
+                    params: [
+                        self.fxaa_config.edge_threshold.clamp(0.01, 1.0),
+                        self.fxaa_config.edge_threshold_min.clamp(0.0, 0.5),
+                        self.fxaa_config.subpix_quality.clamp(0.0, 1.0),
+                        max_steps as f32,
+                    ],
+                };
+                let fxaa_begin = [
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                    image_barrier(
+                        self.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &fxaa_begin,
+                );
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.fxaa_pipeline,
+                );
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.fxaa_pipeline_layout,
+                    0,
+                    &[self.fxaa_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.fxaa_pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&fxaa_pc),
+                );
+                device.cmd_dispatch(
+                    cmd,
+                    extent.width.div_ceil(8),
+                    extent.height.div_ceil(8),
+                    1,
+                );
+                let fxaa_copy_begin = [
+                    image_barrier(
+                        self.scratch_image.image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    ),
+                    image_barrier(
+                        hdr_color_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    ),
+                ];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &fxaa_copy_begin,
+                );
+                device.cmd_copy_image(
+                    cmd,
+                    self.scratch_image.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    hdr_color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
             let restore = [image_barrier(
                 hdr_color_image,
                 vk::ImageAspectFlags::COLOR,
@@ -1310,6 +1596,26 @@ impl PostProcessResources {
                 &[],
                 &restore,
             );
+            if depth_needed {
+                let depth_restore = [image_barrier(
+                    depth_src_image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &depth_restore,
+                );
+            }
         }
     }
 
@@ -1340,8 +1646,21 @@ impl PostProcessResources {
                 }
             }
         }
+        for (buf, mem, ptr) in self.fog_uniform_buffers {
+            if buf != vk::Buffer::null() {
+                unsafe {
+                    if !ptr.is_null() {
+                        device.unmap_memory(mem);
+                    }
+                    device.destroy_buffer(buf, None);
+                    device.free_memory(mem, None);
+                }
+            }
+        }
         unsafe {
             device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_pipeline(self.fxaa_pipeline, None);
+            device.destroy_pipeline_layout(self.fxaa_pipeline_layout, None);
             device.destroy_pipeline(self.composite_pipeline, None);
             device.destroy_pipeline_layout(self.composite_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.composite_set_layout, None);

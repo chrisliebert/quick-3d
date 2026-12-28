@@ -562,6 +562,16 @@ pub(super) fn create_main_descriptor_set_layout(
             .descriptor_count(1)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(EMISSIVE_TEXTURE_BINDING)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(AO_TEXTURE_BINDING)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
     ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     Ok(unsafe { device.create_descriptor_set_layout(&info, None)? })
@@ -590,7 +600,7 @@ pub(super) fn create_main_pipeline(
     skin_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
     shader: &Shader,
-) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), RendererError> {
     let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
     let frag_mod = match create_shader_module(device, &shader.fragment_spv) {
         Ok(m) => m,
@@ -628,7 +638,7 @@ pub(super) fn create_main_pipeline_with_modules(
     msaa_samples: vk::SampleCountFlags,
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
-) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), RendererError> {
     let entry_name = c"main";
 
     let stages = [
@@ -708,7 +718,12 @@ pub(super) fn create_main_pipeline_with_modules(
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+    let rasterizer_back = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+    let rasterizer_none = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0)
         .cull_mode(vk::CullModeFlags::NONE)
@@ -766,7 +781,7 @@ pub(super) fn create_main_pipeline_with_modules(
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
             .dynamic_state(&dynamic_state)
-            .rasterization_state(&rasterizer)
+            .rasterization_state(&rasterizer_back)
             .multisample_state(&multisampling)
             .color_blend_state(&color_blending_opaque)
             .depth_stencil_state(&depth_stencil_opaque)
@@ -779,7 +794,20 @@ pub(super) fn create_main_pipeline_with_modules(
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
             .dynamic_state(&dynamic_state)
-            .rasterization_state(&rasterizer)
+            .rasterization_state(&rasterizer_none)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_opaque)
+            .depth_stencil_state(&depth_stencil_opaque)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer_none)
             .multisample_state(&multisampling)
             .color_blend_state(&color_blending_alpha)
             .depth_stencil_state(&depth_stencil_alpha)
@@ -794,7 +822,7 @@ pub(super) fn create_main_pipeline_with_modules(
             .map_err(|(_, e)| RendererError::from(e))?
     };
 
-    Ok((pipeline_layout, pipelines[0], pipelines[1]))
+    Ok((pipeline_layout, pipelines[0], pipelines[1], pipelines[2]))
 }
 
 pub(super) fn create_rt_pipelines(
@@ -805,7 +833,7 @@ pub(super) fn create_rt_pipelines(
     rt_set_layout: vk::DescriptorSetLayout,
     skin_set_layout: vk::DescriptorSetLayout,
     msaa_samples: vk::SampleCountFlags,
-) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), RendererError> {
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), RendererError> {
     let shader = Shader::default_vulkan().map_err(RendererError::ShaderError)?;
     let rt_frag = crate::raytracing::rt_fragment_spv_words()?;
     let vert_mod = create_shader_module(device, &shader.vertex_spv)?;
@@ -887,7 +915,12 @@ pub(super) fn create_rt_pipelines(
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+    let rasterizer_back = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+    let rasterizer_none = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0)
         .cull_mode(vk::CullModeFlags::NONE)
@@ -941,7 +974,7 @@ pub(super) fn create_rt_pipelines(
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
             .dynamic_state(&dynamic_state)
-            .rasterization_state(&rasterizer)
+            .rasterization_state(&rasterizer_back)
             .multisample_state(&multisampling)
             .color_blend_state(&color_blending_opaque)
             .depth_stencil_state(&depth_stencil_opaque)
@@ -954,7 +987,20 @@ pub(super) fn create_rt_pipelines(
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
             .dynamic_state(&dynamic_state)
-            .rasterization_state(&rasterizer)
+            .rasterization_state(&rasterizer_none)
+            .multisample_state(&multisampling)
+            .color_blend_state(&color_blending_opaque)
+            .depth_stencil_state(&depth_stencil_opaque)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0),
+        vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterizer_none)
             .multisample_state(&multisampling)
             .color_blend_state(&color_blending_alpha)
             .depth_stencil_state(&depth_stencil_alpha)
@@ -971,7 +1017,7 @@ pub(super) fn create_rt_pipelines(
         device.destroy_shader_module(frag_mod, None);
         device.destroy_shader_module(vert_mod, None);
     }
-    Ok((pipeline_layout, pipelines[0], pipelines[1]))
+    Ok((pipeline_layout, pipelines[0], pipelines[1], pipelines[2]))
 }
 
 pub(super) fn create_skybox_descriptor_set_layout(
