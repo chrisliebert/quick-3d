@@ -36,6 +36,9 @@ python .agents/skills/interactive-testing/scripts/interactive_visual_test.py --d
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--mode` | `window` | Capture mode: `window` (GUI `PrintWindow`/`screencapture`) or `headless` (surface-less offscreen via `headless_capture script`) |
+| `--backend` | `vulkan` | Backend for `--mode headless` (`vulkan` or `webgpu`) |
+| `--adapter` | `auto` | Adapter preference for `--mode headless` (`auto`, `hardware`, or `software`) |
 | `--scene-file` | `models/scene.obj` | Scene file (`.obj`, `.bin.gz`, `.bin`, or `.db`) to load |
 | `--duration` | `35.0` | Test run duration in seconds (must be ≥ 30s) |
 | `--interval` | `2.5` | Sampling period in seconds between frame captures |

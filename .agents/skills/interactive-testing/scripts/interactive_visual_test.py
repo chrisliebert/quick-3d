@@ -347,15 +347,90 @@ def parse_panic_count(log_path: Path) -> int:
     return count
 
 
+def run_headless_session(project_root: Path, out_dir: Path, args) -> int:
+    """Drive the 5-phase trajectory via `headless_capture script` (zero OS window)."""
+    cmd = ["cargo", "run", "--example", "headless_capture"]
+    if args.backend == "webgpu":
+        cmd.extend(["--features", "webgpu"])
+    cmd.extend([
+        "--", "script",
+        "--scene", args.scene_file,
+        "--out-dir", str(out_dir),
+        "--backend", args.backend,
+        "--adapter", args.adapter,
+        "--width", str(args.width),
+        "--height", str(args.height),
+        "--warmup", str(args.warmup),
+    ])
+    print(f"Launching headless capture session: {' '.join(cmd)}")
+    stdout_log_path = out_dir / "app_stdout.log"
+
+    # Exact 5-phase trajectory matching the windowed 35s session:
+    # Phase 1: initial framing
+    # Phase 2: move forward
+    # Phase 3: aim left then right
+    # Phase 4: strafe left then right
+    # Phase 5: nudge Torus vertical, then pull back for overview
+    script_lines = [
+        ("0.0s", "shot frame_000_0.0s"),
+        ("5.0s", "move 1.2\nshot frame_001_5.0s"),
+        ("10.0s", "move 1.2\nshot frame_002_10.0s"),
+        ("14.0s", "aim -0.45 0.0\nshot frame_003_14.0s"),
+        ("18.0s", "aim 0.90 0.0\nshot frame_004_18.0s"),
+        ("22.0s", "aim -0.45 0.0\nstrafe -1.2\nshot frame_005_22.0s"),
+        ("26.0s", "strafe 2.4\nshot frame_006_26.0s"),
+        ("30.0s", "strafe -1.2\ntorus 0.0 0.8\nshot frame_007_30.0s"),
+        ("34.0s", "move -2.0\nshot frame_008_34.0s"),
+    ]
+    payload = "\n".join(cmds for _, cmds in script_lines) + "\nquit\n"
+
+    with open(stdout_log_path, "w", encoding="utf-8") as stdout_file:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(project_root),
+            stdin=subprocess.PIPE,
+            stdout=stdout_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            proc.communicate(input=payload, timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_file.write("\nERROR: headless_capture script timed out\n")
+            return 1
+
+    panic_count = parse_panic_count(stdout_log_path)
+    print(f"Rust panic check: {'PASS (0 panics)' if panic_count == 0 else f'FAIL ({panic_count} panic lines)'}")
+    from analyze_captures import analyze_directory
+    report = analyze_directory(out_dir, panic_count=panic_count)
+    print(f"Output directory: {out_dir}")
+    print(f"Overall verdict: {report.get('overall_verdict', 'UNKNOWN')}")
+    print("Headless visual testing session finished.")
+    return 1 if (proc.returncode != 0 or report.get("overall_verdict") == "FAIL") else 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Automated Interactive Visual Testing for quick-3d")
+    parser.add_argument("--mode", choices=["window", "headless"], default="window",
+                        help="Capture mode: 'window' (GUI PrintWindow/screencapture) or 'headless' (surface-less offscreen)")
+    parser.add_argument("--backend", choices=["vulkan", "webgpu"], default="vulkan",
+                        help="Headless backend when --mode headless (default: vulkan)")
+    parser.add_argument("--adapter", choices=["auto", "hardware", "software"], default="auto",
+                        help="Adapter selection for --mode headless")
+    parser.add_argument("--width", type=int, default=640,
+                        help="Viewport width for --mode headless")
+    parser.add_argument("--height", type=int, default=360,
+                        help="Viewport height for --mode headless")
+    parser.add_argument("--warmup", type=int, default=2,
+                        help="Warmup settle frames per shot for --mode headless")
     parser.add_argument("--scene-file", default="models/scene.obj",
                         help="Scene file to load (models/scene.obj, test.bin.gz, .bin, or .db)")
     parser.add_argument("--duration", type=float, default=35.0,
-                        help="Test duration in seconds")
+                        help="Test duration in seconds (window mode)")
     parser.add_argument("--interval", type=float, default=2.5,
-                        help="Frame capture interval")
+                        help="Frame capture interval (window mode)")
     parser.add_argument("--output-dir", default=None, help="Output directory")
     parser.add_argument("--no-build", action="store_true",
                         help="Skip cargo build step")
@@ -370,6 +445,9 @@ def main():
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_dir = project_root / "artifacts" / f"visual_test_{timestamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mode == "headless":
+        sys.exit(run_headless_session(project_root, out_dir, args))
 
     if not args.no_build:
         if not build_project(project_root, args.features_sqlite):

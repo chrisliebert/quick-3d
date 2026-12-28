@@ -576,6 +576,20 @@ fn test_shadow_cascade_splits_and_matrices() {
 }
 
 #[test]
+fn test_fit_cascade_shadow_matrix_orthographic_stays_tight() {
+    let mut camera = crate::camera::Camera::orthographic_size(480.0, 270.0, 6.2, 0.1, 100.0);
+    camera.position = Vec3::new(7.2, 4.6, 11.2);
+    camera.direction = (Vec3::new(1.0, 1.2, 1.4) - camera.position).normalize();
+    let light_pos = Vec3::new(30.0, 60.0, 20.0);
+    let m0 = fit_cascade_shadow_matrix(&camera, 0.1, 10.0, light_pos);
+    let m2 = fit_cascade_shadow_matrix(&camera, 40.0, 120.0, light_pos);
+    let scale_x = |m: &Mat4| m.col(0).length();
+    // With ortho half-height 6.2, even a far cascade slice stays tight (radius ~40-50, not ~1500).
+    assert!(scale_x(&m0) > 0.01 && scale_x(&m2) > 0.01);
+    assert!(m2.determinant().abs() > 1e-10);
+}
+
+#[test]
 fn test_reflection_probe_face_cameras_cover_all_axes() {
     let center = Vec3::new(1.0, 2.0, 3.0);
     let mut dirs = Vec::new();

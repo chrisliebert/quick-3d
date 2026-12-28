@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// Returns `(half_width, half_height)` of the camera frustum at view depth `d`.
+/// For orthographic cameras, extents are constant (`1 / |p00|`, `1 / |p11|`).
+#[inline]
+fn frustum_half_extents(camera: &Camera, d: f32) -> (f32, f32) {
+    let p = camera.projection_matrix;
+    let p11 = if p[1][1] != 0.0 { p[1][1] } else { 2.4142 };
+    let p00 = if p[0][0] != 0.0 { p[0][0] } else { 1.358 };
+    if camera.is_orthographic() {
+        (1.0 / p00.abs(), 1.0 / p11.abs())
+    } else {
+        (d / p00, d / p11)
+    }
+}
+
 /// Compute a scene-anchored directional light-space matrix (invariant under camera rotation/movement),
 /// ported from `VulkanBackend::fitDirectionalShadowMatrix` in `sdlgl3-wavefront`.
 pub fn fit_directional_shadow_matrix(
@@ -18,13 +32,9 @@ pub fn fit_directional_shadow_matrix(
     } else {
         let near_dist = 0.1f32;
         let shadow_dist = 25.0f32;
-        let p = camera.projection_matrix;
-        let p11 = if p[1][1] != 0.0 { p[1][1] } else { 2.4142 };
-        let p00 = if p[0][0] != 0.0 { p[0][0] } else { 1.358 };
         let mut r = 10.0f32;
         for d in [near_dist, shadow_dist] {
-            let h = d / p11;
-            let w = d / p00;
+            let (w, h) = frustum_half_extents(camera, d);
             let c = camera.position + camera.direction * d;
             for sx in [-1.0f32, 1.0] {
                 for sy in [-1.0f32, 1.0] {
@@ -112,14 +122,10 @@ pub(crate) fn fit_cascade_shadow_matrix(
     far_dist: f32,
     light_pos: Vec3,
 ) -> Mat4 {
-    let p = camera.projection_matrix;
-    let p11 = if p[1][1] != 0.0 { p[1][1] } else { 2.4142 };
-    let p00 = if p[0][0] != 0.0 { p[0][0] } else { 1.358 };
     let mut corners = [Vec3::ZERO; 8];
     let mut n = 0;
     for d in [near_dist, far_dist] {
-        let h = d / p11;
-        let w = d / p00;
+        let (w, h) = frustum_half_extents(camera, d);
         let c = camera.position + camera.direction * d;
         for sx in [-1.0f32, 1.0] {
             for sy in [-1.0f32, 1.0] {
@@ -529,10 +535,12 @@ pub(super) fn create_shadow_graphics_pipeline(
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
+    // Disable face culling in the shadow pass so thin single-sided geometry
+    // (e.g. canopies, foliage, umbrellas) matches hardware ray-query occlusion (GH #55).
     let rasterizer_back = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0)
-        .cull_mode(vk::CullModeFlags::BACK)
+        .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
         .depth_bias_constant_factor(1.25)

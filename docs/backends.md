@@ -392,3 +392,23 @@ When bundling `wasm_scene` inside a Vite + TypeScript app:
 | Android | Vulkan 1.2 ([guide](android.md)) | Full feature set |
 | macOS | Native Metal (`MetalSurface`, default), WebGPU (opt-in `--features webgpu`) | Metal: lit pass, triple-buffered rings, `Depth32Float`, `RGBA8Unorm`, skybox, `AlphaMode::Mask`/`Blend`, 6 MSL libraries, S12–S17 hooks (macOS compilation unverified on Windows) |
 | Web (`wasm32`) | WebGPU (`--features webgpu,wasm-export`, `wasm_scene` / `viewer.html`) + WebGL2 (`wasm_triangle` / `index.html`) | Full S12–S17 parity minus hardware RT; UBO-only forward shader for strict GL-only contexts remains future work |
+
+---
+
+## Headless Capture & Feature Gallery (GH #48)
+
+Both **Vulkan** (`Renderer::new_headless*`) and **WebGPU** (`Renderer::new_webgpu_headless*`, `--features webgpu`) implement the surface-less `render_and_readback` / `capture_frame` contract with deterministic `fixed_dt`, `SettlePolicy`, pure-Rust SHA-256 hashing, and `exact`/`tolerant` image comparison:
+
+```bash
+# Headless E2E + Vulkan-vs-WebGPU cross-backend parity (plus GH #51/#52 guards)
+cargo test --test headless_capture_e2e --features webgpu
+
+# 25-feature procedural E2E regression suite (see docs/feature-gallery.md)
+cargo test --test feature_gallery_e2e
+
+# CLI shot / compare / parity / scripted driver
+cargo run --example headless_capture --features webgpu -- parity --scene test.bin.gz --webgpu-adapter software
+cargo run --example feature_gallery -- verify --profile procedural --tier exact
+```
+
+**Metal headless backend (Phase 5):** deferred as a macOS follow-on since `rustc` / Apple Metal SDK verification requires macOS hardware or `macos-latest` CI.

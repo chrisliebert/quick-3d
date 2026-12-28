@@ -294,23 +294,24 @@ fn apply_shadows_off(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
 
 fn apply_multi_directional(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
     // Warm low sunset key + cool opposite sky fill + crisp silhouette rim.
+    // DirectionalLight::new expects direction *toward* the light (positive Y = above ground).
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.85, -0.35, -0.40).normalize(),
+            Vec3::new(0.85, 0.35, 0.40).normalize(),
             [1.0, 0.62, 0.30],
             2.1,
             true,
         ),
     );
     renderer.add_directional_light(DirectionalLight::new(
-        Vec3::new(0.75, -0.45, 0.50).normalize(),
+        Vec3::new(-0.75, 0.45, -0.50).normalize(),
         [0.35, 0.58, 1.0],
         0.95,
         false,
     ));
     renderer.add_directional_light(DirectionalLight::new(
-        Vec3::new(0.10, -0.25, 0.92).normalize(),
+        Vec3::new(-0.10, 0.25, -0.92).normalize(),
         [1.0, 0.48, 0.25],
         0.75,
         false,
@@ -325,7 +326,7 @@ fn apply_local_lights_on(renderer: &Renderer, _shader: &Shader, _camera: &Camera
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.4, -0.8, -0.3).normalize(),
+            Vec3::new(0.4, 0.8, 0.3).normalize(),
             [0.55, 0.62, 0.78],
             0.35,
             true,
@@ -366,7 +367,7 @@ fn apply_local_lights_off(renderer: &Renderer, _shader: &Shader, _camera: &Camer
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.4, -0.8, -0.3).normalize(),
+            Vec3::new(0.4, 0.8, 0.3).normalize(),
             [0.55, 0.62, 0.78],
             0.35,
             true,
@@ -379,21 +380,23 @@ fn apply_local_lights_off(renderer: &Renderer, _shader: &Shader, _camera: &Camer
 fn apply_area_lights_on(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
     let b = renderer.scene_bounds();
     let r = b.radius;
+    let is_proc = renderer.get_mesh("Torus").is_ok();
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.4, -0.8, -0.3).normalize(),
+            Vec3::new(0.4, 0.8, 0.3).normalize(),
             [0.45, 0.52, 0.68],
             0.30,
             true,
         ),
     );
     renderer.set_local_lights_enabled(true);
+    let (rect_intensity, tube_intensity) = if is_proc { (10.0, 9.0) } else { (3.2, 2.8) };
     // Warm storefront rect light under the beach-bar awning
     renderer.add_rect_light(
         b.center + Vec3::new(r * 0.12, r * 0.24, -r * 0.04),
         [1.0, 0.68, 0.28],
-        10.0,
+        rect_intensity,
         r * 1.2,
         Vec3::new(0.0, -0.45, 0.89).normalize(),
         Vec3::X,
@@ -404,27 +407,27 @@ fn apply_area_lights_on(renderer: &Renderer, _shader: &Shader, _camera: &Camera)
     renderer.add_tube_light(
         b.center + Vec3::new(-r * 0.05, r * 0.16, r * 0.22),
         [0.18, 0.88, 1.0],
-        9.0,
+        tube_intensity,
         r * 1.0,
         Vec3::X,
         r * 0.34,
         r * 0.03,
     );
-    renderer.set_exposure(1.2);
+    renderer.set_exposure(1.15);
 }
 
 fn apply_area_lights_off(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.4, -0.8, -0.3).normalize(),
+            Vec3::new(0.4, 0.8, 0.3).normalize(),
             [0.45, 0.52, 0.68],
             0.30,
             true,
         ),
     );
     renderer.set_local_lights_enabled(false);
-    renderer.set_exposure(1.2);
+    renderer.set_exposure(1.15);
 }
 
 fn setup_local_shadow_lamp(renderer: &Renderer) {
@@ -434,7 +437,7 @@ fn setup_local_shadow_lamp(renderer: &Renderer) {
     renderer.set_directional_light(
         0,
         DirectionalLight::new(
-            Vec3::new(-0.3, -0.9, -0.2).normalize(),
+            Vec3::new(0.3, 0.9, 0.2).normalize(),
             [0.45, 0.52, 0.68],
             0.25,
             false,
@@ -562,13 +565,21 @@ fn apply_tonemap_reinhard(renderer: &Renderer, _shader: &Shader, _camera: &Camer
 
 fn apply_fog_on(renderer: &Renderer, _shader: &Shader, _camera: &Camera) {
     let r = renderer.scene_bounds().radius;
+    let is_proc = renderer.get_mesh("Torus").is_ok();
     let mut fog = FogConfig::default();
     fog.enabled = true;
     fog.color = [0.64, 0.74, 0.86];
-    fog.density = 0.65 / r.max(1.0);
-    fog.start_distance = r * 0.40;
-    fog.height_density = 0.35 / r.max(1.0);
-    fog.max_opacity = 0.72;
+    if is_proc {
+        fog.density = 0.085;
+        fog.start_distance = 1.5;
+        fog.height_density = 0.04;
+        fog.max_opacity = 0.85;
+    } else {
+        fog.density = 0.65 / r.max(1.0);
+        fog.start_distance = r * 0.40;
+        fog.height_density = 0.35 / r.max(1.0);
+        fog.max_opacity = 0.72;
+    }
     renderer.set_fog_config(fog);
 }
 

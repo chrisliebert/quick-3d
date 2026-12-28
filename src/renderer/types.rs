@@ -26,6 +26,9 @@ pub struct OverlayVertex {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct OverlayPushConstants {
     pub(crate) view_proj: [[f32; 4]; 4],
+    /// `x` = relative perspective depth bias toward camera (`z -= x * (w - z)`),
+    /// `y` = constant NDC depth bias toward camera (`z -= y * w`, used for ortho).
+    pub(crate) params: [f32; 4],
 }
 
 /// CPU-side batch of editor overlay primitives rendered after the skybox pass.

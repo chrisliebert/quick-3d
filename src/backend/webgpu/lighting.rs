@@ -507,8 +507,11 @@ pub fn fit_cascade_shadow_matrix(
     let mut corners = [Vec3::ZERO; 8];
     let mut n = 0usize;
     for d in [near_dist, far_dist] {
-        let h = d / p11;
-        let w = d / p00;
+        let (w, h) = if camera.is_orthographic() {
+            (1.0 / p00.abs(), 1.0 / p11.abs())
+        } else {
+            (d / p00, d / p11)
+        };
         let c = camera.position + camera.direction * d;
         for sx in [-1.0f32, 1.0] {
             for sy in [-1.0f32, 1.0] {
@@ -1183,7 +1186,7 @@ impl WebGpuLightingSystem {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Front),
+                cull_mode: None,
                 unclipped_depth: false,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
