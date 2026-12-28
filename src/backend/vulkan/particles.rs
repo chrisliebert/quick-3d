@@ -63,6 +63,7 @@ pub(super) struct VulkanParticleResources {
     elapsed_time: f32,
     frame_seed: u32,
     last_draw_ready: [bool; MAX_FRAMES_IN_FLIGHT],
+    needs_clear: bool,
 }
 
 impl VulkanParticleResources {
@@ -317,6 +318,7 @@ impl VulkanParticleResources {
             elapsed_time: 0.0,
             frame_seed: 1,
             last_draw_ready: [false; MAX_FRAMES_IN_FLIGHT],
+            needs_clear: true,
         })
     }
 
@@ -581,6 +583,31 @@ impl VulkanParticleResources {
                 fb.alive_buf = new_alive;
                 Self::write_frame_descriptors(device, fb, self.particle_buf.0);
             }
+            self.needs_clear = true;
+        }
+
+        if self.needs_clear {
+            unsafe {
+                device.cmd_fill_buffer(cmd, self.particle_buf.0, 0, vk::WHOLE_SIZE, 0);
+                let clear_barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.particle_buf.0)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[clear_barrier],
+                    &[],
+                );
+            }
+            self.needs_clear = false;
         }
 
         self.elapsed_time += dt.max(0.0);
@@ -595,7 +622,7 @@ impl VulkanParticleResources {
         };
         let reset_cmd = ParticleDrawIndirectCommand {
             vertex_count: 6,
-            instance_count: 0,
+            instance_count: total as u32,
             first_vertex: 0,
             first_instance: 0,
         };

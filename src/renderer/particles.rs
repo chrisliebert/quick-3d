@@ -197,6 +197,8 @@ pub struct ParticleEmitterState {
     pub config: ParticleEmitterConfig,
     pub base_index: u32,
     pub emit_accumulator: f32,
+    /// Deterministic FIFO ring-buffer cursor for race-free GPU spawning.
+    pub spawn_cursor: u32,
 }
 
 impl ParticleEmitterState {
@@ -280,6 +282,7 @@ impl ParticleSystem {
             config: adjusted,
             base_index: 0,
             emit_accumulator: 0.0,
+            spawn_cursor: 0,
         });
         self.recompute_layout();
         Some(ParticleEmitterId(slot))
@@ -365,19 +368,28 @@ impl ParticleSystem {
         let clamped_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         for state in self.emitters.iter_mut().flatten() {
             let mut spawn_budget = 0u32;
+            let cursor = if state.config.max_particles > 0 {
+                state.spawn_cursor % state.config.max_particles
+            } else {
+                0
+            };
             if self.enabled && state.config.enabled {
                 state.emit_accumulator += state.config.emit_rate * clamped_dt;
                 let n = state.emit_accumulator.floor();
                 if n >= 1.0 {
                     spawn_budget = (n as u32).min(state.config.max_particles);
                     state.emit_accumulator -= n;
+                    if state.config.max_particles > 0 {
+                        state.spawn_cursor =
+                            (cursor + spawn_budget) % state.config.max_particles;
+                    }
                 }
             }
             let c = &state.config;
             out.push(GpuParticleEmitter {
                 pos_rate: [c.position[0], c.position[1], c.position[2], c.emit_rate],
                 dir_spread: [c.direction[0], c.direction[1], c.direction[2], c.spread],
-                gravity_pad: [c.gravity[0], c.gravity[1], c.gravity[2], 0.0],
+                gravity_pad: [c.gravity[0], c.gravity[1], c.gravity[2], cursor as f32],
                 color_start: c.color_start,
                 color_end: c.color_end,
                 speed_life: [c.speed_min, c.speed_max, c.lifetime_min, c.lifetime_max],

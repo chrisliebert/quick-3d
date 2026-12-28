@@ -1214,7 +1214,7 @@ pub const FEATURES: &[GalleryFeature] = &[
         msaa_samples: 1,
         warmup_frames: 24,
         requires_rt: false,
-        deterministic: false,
+        deterministic: true,
         delta_label: Some("particles disabled"),
         min_mean_delta: 0.05,
         min_max_delta: 12,

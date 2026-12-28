@@ -6,11 +6,11 @@
 | Dates | unscheduled |
 | Capacity | 2 concurrent lanes |
 | Status | active |
-| Updated | 2026-12-28T20:43Z |
+| Updated | 2026-12-28T21:41Z |
 
 ## Progress
 
-- **Items:** 17 total — 17 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
+- **Items:** 21 total — 19 done (90%), 1 claimed, 1 open (1 ready, 0 blocked)
 
 ## Committed items
 
@@ -20,6 +20,7 @@
 | B-174 | P0 | core | done | antigravity @ 2026-12-28T07:04Z | - | Implement surface-less Vulkan PresentationTarget::Headless with sRGB readback, fixed_dt, readiness_state, and validation capture |
 | B-177 | P0 | core | done | antigravity @ 2026-12-28T07:07Z | - | Fix WebGPU directional shadow UV Y-flip bug caught by headless Vulkan-vs-WebGPU diff and add parity subcommand + E2E regression test |
 | B-183 | P0 | core | done | antigravity @ 2026-12-28T19:12Z | - | GH #53: Fix inverted vulkan_clip_matrix() multiplication order in local point/spot shadow matrices |
+| B-190 | P0 | tests | done | antigravity @ 2026-12-28T21:38Z | - | PR #57 CI: Use cross-driver tolerant profile (ssim>=0.995, rmse<=2.0, bad_ratio<=0.01, max_diff<=128) in feature_gallery_e2e so Mesa Lavapipe matches RTX 3090 Ti goldens without false single-pixel silhouette failures |
 | B-175 | P1 | core | done | antigravity @ 2026-12-28T07:05Z | - | Add examples/headless_capture.rs CLI (verify, bless, compare, and stdin scripted mode for /interactive-testing) |
 | B-176 | P1 | tests | done | antigravity @ 2026-12-28T07:05Z | - | Add tests/common/headless.rs concurrency limiter and parallel Vulkan+WebGPU headless E2E + determinism tests |
 | B-178 | P1 | core | done | antigravity @ 2026-12-28T18:46Z | - | Add examples/common/gallery.rs feature catalog and examples/feature_gallery.rs headless gallery CLI (list/capture/verify/bless) |
@@ -32,14 +33,17 @@
 | B-186 | P1 | core | done | antigravity @ 2026-12-28T19:20Z | - | GH #52: Add negative depth bias on depth-tested overlay line pipeline to eliminate selection wireframe z-fighting |
 | B-188 | P1 | core | done | antigravity @ 2026-12-28T20:43Z | - | GH #48 Phase 4: Add --mode headless and --backend flags to interactive_visual_test.py reusing examples/headless_capture.rs script and analyze_captures.py |
 | B-189 | P1 | build | done | antigravity @ 2026-12-28T20:43Z | - | GH #48 Phase 6: Add Linux headless software-rasterizer CI job (Lavapipe + WebGPU) in .github/workflows/ci.yml and update docs/backends.md + SKILL.md |
+| B-191 | P1 | core | done | antigravity @ 2026-12-28T21:41Z | - | Make GPU particle simulation/draw order 100% deterministic (FIFO spawn cursor + direct slot draw, zero atomic races) so gallery_particles passes Q3D_GALLERY_EXACT=1 |
 | B-187 | P2 | core | done | antigravity @ 2026-12-28T19:23Z | - | GH #56: Fix inverted DirectionalLight directions, procedural fog scale, and beach area_lights exposure in feature gallery |
+| B-192 | P2 | core | claimed | antigravity @ 2026-12-28T21:41Z | - | Add overlapping translucent glass panes to gallery OIT preset with real delta guard over baseline |
+| B-193 | P2 | core | open | - | ready | Migrate examples/rtx_compare.rs Shot command off blind 2s wall-clock sleep to readiness-driven deterministic settle frames |
 
 ## Streams
 
 - **build** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `.github/**`, `wercker.yml`
-- **core** (13 items: 13 done, 0 claimed, 0 open / 0 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
+- **core** (16 items: 14 done, 1 claimed, 1 open / 1 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
 - **docs** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `README.md`, `docs/**`
-- **tests** (2 items: 2 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`
+- **tests** (3 items: 3 done, 0 claimed, 0 open / 0 ready) — scope: `tests/**`
 
 ## Concurrent Wave Plan
 

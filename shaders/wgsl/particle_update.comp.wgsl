@@ -78,7 +78,41 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dt = max(ubo.sim_params.x, 0.0);
     var alive = p.params.w > 0.5;
 
-    if (alive) {
+    let base = u32(emitters[e_idx].size_range.z);
+    let max_particles = max(u32(emitters[e_idx].size_range.w), 1u);
+    let local_idx = idx - base;
+    let cursor = u32(emitters[e_idx].gravity_pad.w) % max_particles;
+    let offset = (local_idx + max_particles - cursor) % max_particles;
+    let spawn_budget = atomicLoad(&emitters[e_idx].spawn_budget);
+    let should_spawn = (emitters[e_idx].meta_mode_blend_en.z != 0u) && (offset < spawn_budget);
+
+    if (should_spawn) {
+        let seed = ubo.flags.x ^ (idx * 747796405u + 2891336453u);
+        let r1 = rand01(seed + 1u);
+        let r2 = rand01(seed + 2u);
+        let r3 = rand01(seed + 3u);
+        let r4 = rand01(seed + 4u);
+
+        let speed = mix(emitters[e_idx].speed_life.x, emitters[e_idx].speed_life.y, r1);
+        let life = max(mix(emitters[e_idx].speed_life.z, emitters[e_idx].speed_life.w, r2), 0.01);
+        let phi = r3 * 6.2831853;
+        let cos_theta = mix(1.0, cos(emitters[e_idx].dir_spread.w), r4);
+        let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+        let dir = normalize(emitters[e_idx].dir_spread.xyz);
+        let ref_v = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir.y) < 0.99);
+        let tangent = normalize(cross(dir, ref_v));
+        let bitangent = cross(dir, tangent);
+        let emit_dir = normalize(
+            tangent * (cos(phi) * sin_theta) +
+            bitangent * (sin(phi) * sin_theta) +
+            dir * cos_theta
+        );
+        p.pos_age = vec4<f32>(emitters[e_idx].pos_rate.xyz, 0.0);
+        p.vel_life = vec4<f32>(emit_dir * speed, life);
+        p.color = emitters[e_idx].color_start;
+        p.params = vec4<f32>(emitters[e_idx].size_range.x, phi, f32(found), 1.0);
+        alive = true;
+    } else if (alive) {
         let age = p.pos_age.w + dt;
         let life = max(p.vel_life.w, 0.01);
         if (age >= life) {
@@ -93,42 +127,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             p.color = mix(emitters[e_idx].color_start, emitters[e_idx].color_end, t);
             p.params.x = mix(emitters[e_idx].size_range.x, emitters[e_idx].size_range.y, t);
         }
-    } else if (emitters[e_idx].meta_mode_blend_en.z != 0u) {
-        let old = atomicSub(&emitters[e_idx].spawn_budget, 1u);
-        if (old > 0u && old < 0x80000000u) {
-            let seed = ubo.flags.x ^ (idx * 747796405u + 2891336453u);
-            let r1 = rand01(seed + 1u);
-            let r2 = rand01(seed + 2u);
-            let r3 = rand01(seed + 3u);
-            let r4 = rand01(seed + 4u);
-
-            let speed = mix(emitters[e_idx].speed_life.x, emitters[e_idx].speed_life.y, r1);
-            let life = max(mix(emitters[e_idx].speed_life.z, emitters[e_idx].speed_life.w, r2), 0.01);
-            let phi = r3 * 6.2831853;
-            let cos_theta = mix(1.0, cos(emitters[e_idx].dir_spread.w), r4);
-            let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-            let dir = normalize(emitters[e_idx].dir_spread.xyz);
-            let ref_v = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir.y) < 0.99);
-            let tangent = normalize(cross(dir, ref_v));
-            let bitangent = cross(dir, tangent);
-            let emit_dir = normalize(
-                tangent * (cos(phi) * sin_theta) +
-                bitangent * (sin(phi) * sin_theta) +
-                dir * cos_theta
-            );
-            p.pos_age = vec4<f32>(emitters[e_idx].pos_rate.xyz, 0.0);
-            p.vel_life = vec4<f32>(emit_dir * speed, life);
-            p.color = emitters[e_idx].color_start;
-            p.params = vec4<f32>(emitters[e_idx].size_range.x, phi, f32(found), 1.0);
-            alive = true;
-        }
     }
 
     particles[idx] = p;
-    if (alive) {
-        let slot = atomicAdd(&indirect_cmd.instance_count, 1u);
-        if (slot < arrayLength(&alive_indices)) {
-            alive_indices[slot] = idx;
-        }
+    if (idx < arrayLength(&alive_indices)) {
+        alive_indices[idx] = idx;
+    }
+    if (idx == 0u) {
+        atomicStore(&indirect_cmd.instance_count, total);
     }
 }

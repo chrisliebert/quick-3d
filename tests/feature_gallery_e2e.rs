@@ -84,7 +84,18 @@ fn golden_thresholds() -> ImageCompareThresholds {
     ) {
         ImageCompareThresholds::exact()
     } else {
-        ImageCompareThresholds::tolerant()
+        // Cross-driver / GPU-vs-CPU-rasterizer profile (e.g. RTX goldens vs Mesa Lavapipe CI):
+        // keeps tight structural/error bounds while tolerating 1-2 silhouette edge pixels.
+        // Observed Lavapipe vs RTX 3090 Ti across all 25 shots: min ssim=0.99897, max rmse=0.427,
+        // max bad_ratio=0.00047, max single-pixel edge diff=107.
+        ImageCompareThresholds {
+            tier: quick3d::capture::ImageCompareTier::Tolerant,
+            max_channel_diff: 128,
+            max_rmse: 2.0,
+            bad_pixel_threshold: 4,
+            max_bad_pixel_ratio: 0.01,
+            min_ssim: 0.995,
+        }
     }
 }
 
