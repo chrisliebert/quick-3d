@@ -8,7 +8,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{RenderStats, RendererError};
+#[cfg(target_arch = "wasm32")]
+use crate::renderer_wasm::{RenderStats, RendererError};
 
 /// Adapter selection preference for headless rendering backends.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -649,7 +652,7 @@ pub fn compare_images(
             let lb = 0.2126 * after.rgba[idx] as f64
                 + 0.7152 * after.rgba[idx + 1] as f64
                 + 0.0722 * after.rgba[idx + 2] as f64;
-            luma_a.push(if masked_out { la } else { la });
+            luma_a.push(la);
             luma_b.push(if masked_out { la } else { lb });
 
             if masked_out {
