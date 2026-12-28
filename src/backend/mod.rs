@@ -663,6 +663,44 @@ pub(crate) trait RendererBackend {
         Ok(())
     }
 
+    /// Active adapter/device name reported by the GPU driver (e.g. for `*.meta.json`).
+    fn adapter_name(&self) -> String {
+        self.kind().as_str().to_string()
+    }
+
+    /// Snapshot of multi-frame pass readiness (shadows, SSR history, motion blur, Hi-Z).
+    fn readiness_state(&self) -> crate::capture::RenderReadiness {
+        crate::capture::RenderReadiness::default()
+    }
+
+    /// Override frame delta time (seconds) for deterministic captures (`None` uses wall clock).
+    fn set_fixed_dt(&mut self, _dt: Option<f32>) {}
+
+    /// Reset temporal/history buffers (particles, SSR history, motion-blur prev matrix, shadows, Hi-Z)
+    /// so repeated canonical captures produce order-independent results.
+    fn reset_temporal_state(&mut self) {}
+
+    /// Render a single frame and read back tightly packed RGBA8 pixels into a `CapturedImage`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_and_readback(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _shader: &Shader,
+        _camera: &Camera,
+        _scene: &Scene,
+        _scene_graph: &mut SceneGraph,
+        _cull_bvh: &mut CullBvh,
+        _mesh_infos: &[MeshRenderInfo],
+        _format: crate::capture::ReadbackFormat,
+    ) -> Result<(crate::capture::CapturedImage, RenderStats), RendererError> {
+        Err(RendererError::VulkanError(format!(
+            "headless image readback is not implemented for backend '{}'",
+            self.kind().as_str()
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,

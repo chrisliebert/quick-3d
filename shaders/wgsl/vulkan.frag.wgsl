@@ -257,7 +257,8 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 
 fn shadow_calculation_layer(light_space_pos: vec4<f32>, normal: vec3<f32>, light_dir: vec3<f32>, layer: i32) -> f32 {
     let proj_coords = light_space_pos.xyz / max(light_space_pos.w, 0.0001);
-    let uv = proj_coords.xy * 0.5 + vec2<f32>(0.5);
+    // WebGPU NDC is +Y up while texture UV v=0 is at the top of the depth attachment.
+    let uv = vec2<f32>(proj_coords.x * 0.5 + 0.5, 0.5 - proj_coords.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj_coords.z < 0.0 || proj_coords.z > 1.0) {
         return 0.0;
     }

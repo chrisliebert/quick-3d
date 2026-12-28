@@ -104,6 +104,13 @@ name = "rtx_compare"
 path = "examples/rtx_compare.rs"
 required-features = ["native-gpu"]
 
+# Headless offscreen image capture, deterministic comparator, and scripted
+# `/interactive-testing` driver (GH #48). No winit window required.
+[[example]]
+name = "headless_capture"
+path = "examples/headless_capture.rs"
+required-features = ["native-gpu"]
+
 [[test]]
 name = "asset_formats_e2e"
 path = "tests/asset_formats_e2e.rs"

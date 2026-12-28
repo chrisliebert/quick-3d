@@ -68,7 +68,8 @@ For each dispatchable lane in `wave["lanes"]`:
 3. **Launch concurrent workers** with `invoke_subagent` (`TypeName: "self"`, unique `Role` per lane such as `"FFI Stream Worker"`, `"Docs Stream Worker"`, embedding the full brief directly in `Prompt` with zero scratch files on disk).
    - **Serialization rules**:
      - Never launch two lanes that both edit `src/lib.rs` (if `tests` edits `src/lib.rs`, scope it explicitly and wait for `core` to finish).
-     - Never run two `interactive-testing` GUI window captures concurrently.
+     - Never run two windowed `interactive-testing` GUI captures concurrently; prefer headless E2E (`tests/headless_capture_e2e.rs`, `examples/headless_capture.rs`) whenever possible with unique `target/` output dirs.
+     - For rendering/shader/backend work, instruct workers to run headless cross-backend parity: **WebGPU vs Vulkan** on Windows/Linux, and **WebGPU vs Metal** on macOS.
      - Cross-cutting items touching multiple streams wait until all required streams are unreserved, then run in an exclusive lane holding the union of scopes.
 
 ---
@@ -94,6 +95,7 @@ Once all sprint work (or all non-blocked work) is verified:
 
 1. Run final verification gates across all accumulated changes:
    - `cargo check` and `cargo test`
+   - Rendering/shader/backend changes: `cargo test --test headless_capture_e2e --features webgpu` and cross-backend parity (**WebGPU vs Vulkan** on Windows/Linux via `cargo run --example headless_capture --features webgpu -- parity --scene test.bin.gz --webgpu-adapter software`, or **WebGPU vs Metal** on macOS)
    - `python scripts\backlog_test.py` (if tooling changed)
    - `python scripts\backlog.py check --strict`
 2. Sync and close/update sprint status when complete:

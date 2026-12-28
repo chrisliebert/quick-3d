@@ -27,7 +27,13 @@ You are an autonomous backlog-driven developer for the `quick-3d` workspace.
 7. Verify (record the exact command and result):
    - Core/docs/build/tests rows: `cargo check`, `cargo test` (and `cargo check --features sqlite` when touching sqlite paths).
    - Backlog/sprint tooling rows: `python scripts\backlog_test.py` and `python scripts\backlog.py check`.
-   - Visual rendering changes: use `.agents/skills/interactive-testing/SKILL.md` ONLY when holding exclusive window-capture rights (never run two interactive visual tests concurrently).
+   - **Rendering / shader / lighting / post-processing / backend changes — prefer headless E2E + cross-backend parity whenever possible:**
+     - Run `cargo test --test headless_capture_e2e --features webgpu` (surface-less, `winit`-free, deterministic `pixel_sha256` + before/after image comparison; safe across worker lanes without exclusive GUI window rights).
+     - **Cross-backend parity (OS-dependent):**
+       - **Windows / Linux:** compare **WebGPU vs Vulkan** (`cargo run --example headless_capture --features webgpu -- parity --scene test.bin.gz --webgpu-adapter software --diff-dir target\e2e_diffs\parity` plus `vulkan_vs_webgpu_parity` in `tests/headless_capture_e2e.rs`).
+       - **macOS (`target_os = "macos"`):** compare **WebGPU vs Metal** (`cargo test --test metal_visual_parity` + `Renderer::new_webgpu_headless` / `headless_capture` on WebGPU, and `headless_capture parity` against Metal once Metal `render_and_readback` is wired).
+     - **Before/after regression checks:** capture baseline PNGs with `headless_capture shot` before changes and compare with `headless_capture compare <before.png> <after.png> --tier exact` (same GPU/driver) or `--tier tolerant` (cross-backend/cross-driver).
+   - Windowed GUI verification: use `.agents/skills/interactive-testing/SKILL.md` (`interactive_visual_test.py`) ONLY when testing `winit`/swapchain/focus/OS-input behavior AND holding exclusive window-capture rights (never run two windowed GUI tests concurrently).
 8. Close the row:
    `python scripts\backlog.py close <ID> --agent <your-name> --lane <your-lane-id> --notes "<one line: what changed + verification result>"`
 9. Release the stream when your queue is done (or if handing back):
@@ -50,5 +56,8 @@ For dispatching multiple concurrent agents across sprints and disjoint streams, 
 
 - `quick-3d` targets Rust 2021 (`ash 0.38`, `winit 0.30`, `glam 0.25`, `serde 1.0`, `frustum_query 0.1.4`, `tobj 4.0`).
 - `cargo check`, `cargo check --examples`, and `cargo test` run headless without opening a window.
-- Never run two `interactive-testing` sessions concurrently (window overlap corrupts frame captures).
+- Prefer headless E2E image capture (`examples/headless_capture.rs`, `tests/headless_capture_e2e.rs`) over opening OS windows whenever possible:
+  - Always verify **WebGPU vs Vulkan** on Windows/Linux, and **WebGPU vs Metal** on macOS.
+  - Use `Q3D_E2E_JOBS=1` (the default in `tests/headless_capture_e2e.rs`) when running multiple Vulkan tests on Windows drivers sensitive to concurrent instance initialization.
+- Never run two windowed `interactive-testing` GUI sessions concurrently (window overlap corrupts `PrintWindow`/`screencapture` frame captures). Headless E2E captures do not open a window and may run across lanes with unique `--out`/`--diff-dir` paths under `target/`.
 - Leave the working tree clean of scratch files when a row is closed.

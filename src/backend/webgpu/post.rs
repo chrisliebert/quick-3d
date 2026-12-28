@@ -1430,6 +1430,19 @@ impl WebGpuPostProcessor {
         self.compute_supported && self.compute.is_some()
     }
 
+    /// Returns `true` when the previous-frame view-projection matrix is valid for motion blur.
+    #[inline]
+    #[must_use]
+    pub fn prev_view_proj_valid(&self) -> bool {
+        self.prev_view_proj_valid
+    }
+
+    /// Clear temporal motion-blur history so subsequent canonical captures are order-independent.
+    #[inline]
+    pub fn reset_history(&mut self) {
+        self.prev_view_proj_valid = false;
+    }
+
     /// Ensure the HDR render target and post-processing targets match `(width, height)`.
     pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let w = width.max(1);

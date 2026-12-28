@@ -86,17 +86,124 @@ const VULKAN_OIT_FRAG_SPV: &[u8] =
 
 type MeshLodEntry = ((u32, u32), Vec<(u32, u32)>);
 
+/// Offscreen color target and persistent host-visible staging buffer for headless
+/// Vulkan readback (GH #48).
+pub(crate) struct HeadlessTarget {
+    pub(crate) color_image: vk::Image,
+    pub(crate) color_memory: vk::DeviceMemory,
+    pub(crate) color_view: vk::ImageView,
+    pub(crate) color_format: vk::Format,
+    pub(crate) color_layout: vk::ImageLayout,
+    pub(crate) readback_buffer: vk::Buffer,
+    pub(crate) readback_memory: vk::DeviceMemory,
+    pub(crate) readback_mapped: *mut u8,
+    pub(crate) readback_size: vk::DeviceSize,
+}
+
+unsafe extern "system" fn vulkan_debug_callback(
+    message_severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _message_type: vk::DebugUtilsMessageTypeFlagsEXT,
+    p_callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    p_user_data: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    if message_severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+        && !p_callback_data.is_null()
+        && !p_user_data.is_null()
+    {
+        let data = &*p_callback_data;
+        if !data.p_message.is_null() {
+            let msg = std::ffi::CStr::from_ptr(data.p_message)
+                .to_string_lossy()
+                .into_owned();
+            let slot = &*(p_user_data as *const std::sync::Mutex<Option<String>>);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(msg);
+            }
+        }
+    }
+    vk::FALSE
+}
+
+fn create_headless_target(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent2D,
+    readback_format: crate::capture::ReadbackFormat,
+) -> Result<HeadlessTarget, RendererError> {
+    let preferred_format = match readback_format {
+        crate::capture::ReadbackFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+        crate::capture::ReadbackFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+    };
+    let props = unsafe {
+        instance.get_physical_device_format_properties(physical_device, preferred_format)
+    };
+    let color_format = if props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::TRANSFER_SRC)
+    {
+        preferred_format
+    } else {
+        match readback_format {
+            crate::capture::ReadbackFormat::Rgba8Srgb => vk::Format::B8G8R8A8_SRGB,
+            crate::capture::ReadbackFormat::Rgba8Unorm => vk::Format::B8G8R8A8_UNORM,
+        }
+    };
+    let (color_image, color_memory, color_view) = create_image_and_view(
+        instance,
+        physical_device,
+        device,
+        extent,
+        color_format,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let readback_size =
+        (extent.width.max(1) as vk::DeviceSize) * (extent.height.max(1) as vk::DeviceSize) * 4;
+    let (readback_buffer, readback_memory) = create_buffer(
+        instance,
+        physical_device,
+        device,
+        readback_size,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+    let readback_mapped = unsafe {
+        device.map_memory(readback_memory, 0, readback_size, vk::MemoryMapFlags::empty())?
+            as *mut u8
+    };
+    Ok(HeadlessTarget {
+        color_image,
+        color_memory,
+        color_view,
+        color_format,
+        color_layout: vk::ImageLayout::UNDEFINED,
+        readback_buffer,
+        readback_memory,
+        readback_mapped,
+        readback_size,
+    })
+}
+
 pub(crate) struct VulkanState {
     _entry: ash::Entry,
     instance: ash::Instance,
-    surface_loader: ash::khr::surface::Instance,
+    surface_loader: Option<ash::khr::surface::Instance>,
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     graphics_queue: vk::Queue,
     queue_family_index: u32,
+    adapter_name: String,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    debug_utils: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    headless_target: Option<HeadlessTarget>,
+    fixed_dt: Option<f32>,
 
-    swapchain_loader: ash::khr::swapchain::Device,
+    swapchain_loader: Option<ash::khr::swapchain::Device>,
     swapchain: vk::SwapchainKHR,
     swapchain_format: vk::Format,
     swapchain_extent: vk::Extent2D,
@@ -444,6 +551,43 @@ impl VulkanState {
         shader: &Shader,
         renderer_guard: Option<DisplayRendererGuard>,
     ) -> Result<(Self, SceneGpuInit), RendererError> {
+        Self::new_internal(
+            Some((raw_display, raw_window, renderer_guard)),
+            None,
+            win_w,
+            win_h,
+            scene,
+            shader,
+        )
+    }
+
+    pub(crate) fn new_headless(
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        shader: &Shader,
+        config: &crate::capture::HeadlessConfig,
+    ) -> Result<(Self, SceneGpuInit), RendererError> {
+        unsafe {
+            Self::new_internal(
+                None,
+                Some(config),
+                width.max(1),
+                height.max(1),
+                scene,
+                shader,
+            )
+        }
+    }
+
+    unsafe fn new_internal(
+        window_init: Option<(RawDisplayHandle, RawWindowHandle, Option<DisplayRendererGuard>)>,
+        headless_cfg: Option<&crate::capture::HeadlessConfig>,
+        win_w: u32,
+        win_h: u32,
+        scene: &Scene,
+        shader: &Shader,
+    ) -> Result<(Self, SceneGpuInit), RendererError> {
         // Validate index bounds up front so invalid meshes fail before allocating GPU resources.
         // Empty scenes (0 meshes or 0 vertices) are allowed so editors can render skybox/overlays.
         let total_verts: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
@@ -484,7 +628,36 @@ impl VulkanState {
         let entry = ash_entry()
             .map_err(|e| RendererError::VulkanError(format!("Failed to load Vulkan: {}", e)))?;
 
-        let required_extensions = ash_window::enumerate_required_extensions(raw_display)?;
+        let is_headless = window_init.is_none();
+        let want_validation = headless_cfg.map(|c| c.validation).unwrap_or(false);
+        let mut instance_exts: Vec<*const libc::c_char> = if let Some((raw_display, _, _)) = &window_init {
+            ash_window::enumerate_required_extensions(*raw_display)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut enabled_layers: Vec<*const libc::c_char> = Vec::new();
+        let mut use_debug_utils = false;
+        if want_validation {
+            let layer_name = c"VK_LAYER_KHRONOS_validation";
+            if let Ok(layers) = unsafe { entry.enumerate_instance_layer_properties() } {
+                if layers.iter().any(|l| {
+                    let n = unsafe { std::ffi::CStr::from_ptr(l.layer_name.as_ptr()) };
+                    n == layer_name
+                }) {
+                    enabled_layers.push(layer_name.as_ptr());
+                }
+            }
+            if let Ok(exts) = unsafe { entry.enumerate_instance_extension_properties(None) } {
+                if exts.iter().any(|e| {
+                    let n = unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) };
+                    n == ash::ext::debug_utils::NAME
+                }) {
+                    instance_exts.push(ash::ext::debug_utils::NAME.as_ptr());
+                    use_debug_utils = true;
+                }
+            }
+        }
+
         let app_name = c"quick3d";
         let engine_name = c"quick3d-vulkan";
         let app_info = vk::ApplicationInfo::default()
@@ -496,16 +669,47 @@ impl VulkanState {
 
         let instance_create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
-            .enabled_extension_names(required_extensions);
+            .enabled_layer_names(&enabled_layers)
+            .enabled_extension_names(&instance_exts);
 
         let instance = unsafe { entry.create_instance(&instance_create_info, None)? };
-        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
-        let surface = unsafe {
-            ash_window::create_surface(&entry, &instance, raw_display, raw_window, None)?
+        let last_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let debug_utils = if use_debug_utils {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let msg_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
+                )
+                .pfn_user_callback(Some(vulkan_debug_callback))
+                .user_data(std::sync::Arc::as_ptr(&last_error) as *mut std::ffi::c_void);
+            unsafe { loader.create_debug_utils_messenger(&msg_info, None) }
+                .ok()
+                .map(|m| (loader, m))
+        } else {
+            None
         };
 
-        let (physical_device, queue_family_index) =
-            pick_physical_device(&instance, &surface_loader, surface)?;
+        let (surface_loader, surface, renderer_guard, physical_device, queue_family_index, adapter_name) =
+            if let Some((raw_display, raw_window, guard)) = window_init {
+                let sl = ash::khr::surface::Instance::new(&entry, &instance);
+                let surf = unsafe {
+                    ash_window::create_surface(&entry, &instance, raw_display, raw_window, None)?
+                };
+                let (pd, qidx) = pick_physical_device(&instance, &sl, surf)?;
+                let props = unsafe { instance.get_physical_device_properties(pd) };
+                let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                (Some(sl), surf, guard, pd, qidx, name)
+            } else {
+                let pref = headless_cfg
+                    .map(|c| c.adapter)
+                    .unwrap_or(crate::capture::HeadlessAdapter::Auto);
+                let (pd, qidx, name) = pick_physical_device_headless(&instance, pref)?;
+                (None, vk::SurfaceKHR::null(), None, pd, qidx, name)
+            };
 
         let queue_priorities = [1.0f32];
         let queue_create_info = [vk::DeviceQueueCreateInfo::default()
@@ -524,7 +728,11 @@ impl VulkanState {
             device_max_lod_bias,
         );
         let max_anisotropy = sampler_config.anisotropy;
-        let msaa_samples = choose_msaa_samples(&dev_props);
+        let msaa_samples = if let Some(cfg) = headless_cfg {
+            choose_msaa_samples_clamped(&dev_props, cfg.msaa_samples)
+        } else {
+            choose_msaa_samples(&dev_props)
+        };
         let cube_array_supported = dev_features.image_cube_array == vk::TRUE;
         let independent_blend_supported = dev_features.independent_blend == vk::TRUE;
         let multi_draw_indirect_supported = dev_features.multi_draw_indirect == vk::TRUE;
@@ -572,7 +780,10 @@ impl VulkanState {
             ray_tracing_supported,
         };
 
-        let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+        let mut device_extensions = Vec::new();
+        if !is_headless {
+            device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
         if ray_tracing_supported {
             device_extensions.push(ash::khr::deferred_host_operations::NAME.as_ptr());
             device_extensions.push(ash::khr::acceleration_structure::NAME.as_ptr());
@@ -601,25 +812,43 @@ impl VulkanState {
         let device = unsafe { instance.create_device(physical_device, &device_create_info, None)? };
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
-        let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
         let (
+            swapchain_loader,
             swapchain,
             swapchain_format,
             swapchain_extent,
             swapchain_images,
+            swapchain_image_views,
             swapchain_transfer_src,
             swapchain_transfer_dst,
-        ) = create_swapchain(
-            &surface_loader,
-            &swapchain_loader,
-            physical_device,
-            surface,
-            win_w,
-            win_h,
-            vk::SwapchainKHR::null(),
-        )?;
-        let swapchain_image_views =
-            create_swapchain_image_views(&device, &swapchain_images, swapchain_format)?;
+            headless_target,
+        ) = if is_headless {
+            let extent = vk::Extent2D {
+                width: win_w.max(1),
+                height: win_h.max(1),
+            };
+            let rfmt = headless_cfg
+                .map(|c| c.readback_format)
+                .unwrap_or(crate::capture::ReadbackFormat::Rgba8Srgb);
+            let hl = create_headless_target(&instance, physical_device, &device, extent, rfmt)?;
+            let fmt = hl.color_format;
+            let img = hl.color_image;
+            let view = hl.color_view;
+            (None, vk::SwapchainKHR::null(), fmt, extent, vec![img], vec![view], true, true, Some(hl))
+        } else {
+            let scl = ash::khr::swapchain::Device::new(&instance, &device);
+            let (sc, fmt, ext, imgs, tsrc, tdst) = create_swapchain(
+                surface_loader.as_ref().unwrap(),
+                &scl,
+                physical_device,
+                surface,
+                win_w,
+                win_h,
+                vk::SwapchainKHR::null(),
+            )?;
+            let views = create_swapchain_image_views(&device, &imgs, fmt)?;
+            (Some(scl), sc, fmt, ext, imgs, views, tsrc, tdst, None)
+        };
 
         let hdr_format = pick_hdr_color_format(&instance, physical_device);
         let hdr_target = hdr_format.is_some() && swapchain_transfer_dst;
@@ -1804,6 +2033,11 @@ impl VulkanState {
                 device,
                 graphics_queue,
                 queue_family_index,
+                adapter_name,
+                last_error,
+                debug_utils,
+                headless_target,
+                fixed_dt: headless_cfg.and_then(|c| c.fixed_dt),
                 swapchain_loader,
                 swapchain,
                 swapchain_format,
@@ -2119,19 +2353,54 @@ impl VulkanState {
         }
         self.destroy_reflection_history();
 
-        let old_swapchain = self.swapchain;
-        let (swapchain, format, extent, images, transfer_src, transfer_dst) = create_swapchain(
-            &self.surface_loader,
-            &self.swapchain_loader,
-            self.physical_device,
-            self.surface,
-            w,
-            h,
-            old_swapchain,
-        )?;
-        unsafe {
-            self.swapchain_loader.destroy_swapchain(old_swapchain, None);
-        }
+        let (swapchain, format, extent, images, transfer_src, transfer_dst) =
+            if let Some(hl_old) = self.headless_target.take() {
+                unsafe {
+                    self.device.unmap_memory(hl_old.readback_memory);
+                    self.device.destroy_buffer(hl_old.readback_buffer, None);
+                    self.device.free_memory(hl_old.readback_memory, None);
+                    self.device.destroy_image(hl_old.color_image, None);
+                    self.device.free_memory(hl_old.color_memory, None);
+                }
+                let extent = vk::Extent2D {
+                    width: w.max(1),
+                    height: h.max(1),
+                };
+                let rfmt = match hl_old.color_format {
+                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM => {
+                        crate::capture::ReadbackFormat::Rgba8Unorm
+                    }
+                    _ => crate::capture::ReadbackFormat::Rgba8Srgb,
+                };
+                let hl = create_headless_target(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    extent,
+                    rfmt,
+                )?;
+                let fmt = hl.color_format;
+                let img = hl.color_image;
+                self.headless_target = Some(hl);
+                (vk::SwapchainKHR::null(), fmt, extent, vec![img], true, true)
+            } else {
+                let old_swapchain = self.swapchain;
+                let scl = self.swapchain_loader.as_ref().unwrap();
+                let sl = self.surface_loader.as_ref().unwrap();
+                let res = create_swapchain(
+                    sl,
+                    scl,
+                    self.physical_device,
+                    self.surface,
+                    w,
+                    h,
+                    old_swapchain,
+                )?;
+                unsafe {
+                    scl.destroy_swapchain(old_swapchain, None);
+                }
+                res
+            };
 
         if images.len() != self.render_finished_semaphores.len() {
             let semaphore_info = vk::SemaphoreCreateInfo::default();
@@ -2158,11 +2427,15 @@ impl VulkanState {
         // are stable for the lifetime of the surface.
         let _ = transfer_dst;
         self.reflections_history_valid = false;
-        self.swapchain_image_views = create_swapchain_image_views(
-            &self.device,
-            &self.swapchain_images,
-            self.swapchain_format,
-        )?;
+        self.swapchain_image_views = if let Some(hl) = self.headless_target.as_ref() {
+            vec![hl.color_view]
+        } else {
+            create_swapchain_image_views(
+                &self.device,
+                &self.swapchain_images,
+                self.swapchain_format,
+            )?
+        };
         self.destroy_reflection_history();
         let depth_usage = if self.msaa_samples == vk::SampleCountFlags::TYPE_1 {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -3697,6 +3970,33 @@ impl VulkanState {
         cull_bvh: &mut CullBvh,
         mesh_infos: &[MeshRenderInfo],
     ) -> Result<RenderStats, RendererError> {
+        self.render_frame_internal(
+            win_w,
+            win_h,
+            shader,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+            None,
+        )
+        .map(|(_, stats)| stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame_internal(
+        &mut self,
+        win_w: u32,
+        win_h: u32,
+        shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+        capture_format: Option<crate::capture::ReadbackFormat>,
+    ) -> Result<(Option<crate::capture::CapturedImage>, RenderStats), RendererError> {
         // B-089: grow the local shadow cube atlas lazily when shadow-casting
         // local lights are present and exceed the allocated layer capacity.
         let local_light_count = if self.local_light_shadows_enabled && self.local_lights_enabled {
@@ -3711,21 +4011,21 @@ impl VulkanState {
 
         match classify_swapchain_extent(self.swapchain_dirty, self.swapchain_extent, win_w, win_h) {
             SwapchainExtentAction::SkipZero => {
-                return Ok(RenderStats {
+                return Ok((None, RenderStats {
                     total_objects: scene.meshes.len(),
                     culled_objects: scene.meshes.len(),
                     msaa_samples: self.msaa_samples.as_raw(),
                     ..Default::default()
-                });
+                }));
             }
             SwapchainExtentAction::Recreate(w, h) => {
                 if !self.recreate_swapchain(w, h)? {
-                    return Ok(RenderStats {
+                    return Ok((None, RenderStats {
                         total_objects: scene.meshes.len(),
                         culled_objects: scene.meshes.len(),
                         msaa_samples: self.msaa_samples.as_raw(),
                         ..Default::default()
-                    });
+                    }));
                 }
                 self.swapchain_dirty = false;
             }
@@ -3744,57 +4044,62 @@ impl VulkanState {
         }
         self.flush_retired_for_frame(frame);
 
-        let mut acquired_image_index = None;
-        for attempt in 0..2 {
-            let acquire = unsafe {
-                self.swapchain_loader.acquire_next_image(
-                    self.swapchain,
-                    u64::MAX,
-                    self.image_available_semaphores[frame],
-                    vk::Fence::null(),
-                )
-            };
-            match acquire {
-                Ok((idx, suboptimal)) => {
-                    if suboptimal {
-                        self.swapchain_dirty = true;
+        let is_headless = self.headless_target.is_some();
+        let image_index = if is_headless {
+            0u32
+        } else {
+            let mut acquired_image_index = None;
+            for attempt in 0..2 {
+                let acquire = unsafe {
+                    self.swapchain_loader.as_ref().unwrap().acquire_next_image(
+                        self.swapchain,
+                        u64::MAX,
+                        self.image_available_semaphores[frame],
+                        vk::Fence::null(),
+                    )
+                };
+                match acquire {
+                    Ok((idx, suboptimal)) => {
+                        if suboptimal {
+                            self.swapchain_dirty = true;
+                        }
+                        acquired_image_index = Some(idx);
+                        break;
                     }
-                    acquired_image_index = Some(idx);
-                    break;
-                }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
-                    self.swapchain_dirty = true;
-                    if !self.recreate_swapchain(win_w, win_h)? {
-                        return Ok(RenderStats {
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
+                        self.swapchain_dirty = true;
+                        if !self.recreate_swapchain(win_w, win_h)? {
+                            return Ok((None, RenderStats {
+                                total_objects: scene.meshes.len(),
+                                culled_objects: scene.meshes.len(),
+                                msaa_samples: self.msaa_samples.as_raw(),
+                                ..Default::default()
+                            }));
+                        }
+                        self.swapchain_dirty = false;
+                    }
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        self.swapchain_dirty = true;
+                        return Ok((None, RenderStats {
                             total_objects: scene.meshes.len(),
                             culled_objects: scene.meshes.len(),
                             msaa_samples: self.msaa_samples.as_raw(),
                             ..Default::default()
-                        });
+                        }));
                     }
-                    self.swapchain_dirty = false;
+                    Err(e) => return Err(RendererError::from(e)),
                 }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.swapchain_dirty = true;
-                    return Ok(RenderStats {
+            }
+            match acquired_image_index {
+                Some(idx) => idx,
+                None => {
+                    return Ok((None, RenderStats {
                         total_objects: scene.meshes.len(),
                         culled_objects: scene.meshes.len(),
                         msaa_samples: self.msaa_samples.as_raw(),
                         ..Default::default()
-                    });
+                    }));
                 }
-                Err(e) => return Err(RendererError::from(e)),
-            }
-        }
-        let image_index = match acquired_image_index {
-            Some(idx) => idx,
-            None => {
-                return Ok(RenderStats {
-                    total_objects: scene.meshes.len(),
-                    culled_objects: scene.meshes.len(),
-                    msaa_samples: self.msaa_samples.as_raw(),
-                    ..Default::default()
-                });
             }
         };
 
@@ -4781,7 +5086,9 @@ impl VulkanState {
                     rt_ds,
                 );
             }
-            let particle_dt = {
+            let particle_dt = if let Some(fixed) = self.fixed_dt {
+                fixed.max(0.0)
+            } else {
                 let now = std::time::Instant::now();
                 let dt = self
                     .last_particle_instant
@@ -5705,24 +6012,31 @@ impl VulkanState {
                 self.record_overlay_pass(cmd, frame, camera, scene, mesh_infos)?;
                 self.device.cmd_end_render_pass(cmd);
             }
-            self.blit_hdr_to_swapchain(cmd, frame, image_index);
+            let want_readback = capture_format.is_some();
+            if is_headless {
+                self.blit_hdr_to_headless(cmd, frame, want_readback);
+            } else {
+                self.blit_hdr_to_swapchain(cmd, frame, image_index);
+            }
             self.device.end_command_buffer(cmd)?;
         }
 
+        let command_buffers = [self.command_buffers[frame]];
+        let render_finished = self.render_finished_semaphores[image_index as usize];
         let wait_semaphores = [self.image_available_semaphores[frame]];
-        // Wait at BOTH COLOR_ATTACHMENT_OUTPUT (direct swapchain render pass)
-        // and TRANSFER (HDR->swapchain blit and reflection history copy) (B-101).
         let wait_stages = [
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
         ];
-        let render_finished = self.render_finished_semaphores[image_index as usize];
         let signal_semaphores = [render_finished];
-        let command_buffers = [self.command_buffers[frame]];
-        let submit_info = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(&command_buffers)
-            .signal_semaphores(&signal_semaphores);
+        let submit_info = if is_headless {
+            vk::SubmitInfo::default().command_buffers(&command_buffers)
+        } else {
+            vk::SubmitInfo::default()
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&command_buffers)
+                .signal_semaphores(&signal_semaphores)
+        };
 
         unsafe {
             self.device.queue_submit(
@@ -5734,23 +6048,62 @@ impl VulkanState {
 
         let cpu_frame_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
 
-        let swapchains = [self.swapchain];
-        let image_indices = [image_index];
-        let present_info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&signal_semaphores)
-            .swapchains(&swapchains)
-            .image_indices(&image_indices);
-
-        let present_res = unsafe {
-            self.swapchain_loader
-                .queue_present(self.graphics_queue, &present_info)
-        };
-        match present_res {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {
-                self.swapchain_dirty = true;
+        let captured_image = if let Some(req_fmt) = capture_format {
+            if let Some(hl) = self.headless_target.as_ref() {
+                unsafe {
+                    self.device
+                        .wait_for_fences(&[self.in_flight_fences[frame]], true, u64::MAX)?;
+                }
+                let w = self.swapchain_extent.width.max(1);
+                let h = self.swapchain_extent.height.max(1);
+                let expected = (w as usize) * (h as usize) * 4;
+                let raw = unsafe {
+                    std::slice::from_raw_parts(hl.readback_mapped, expected)
+                };
+                let is_bgra = matches!(
+                    hl.color_format,
+                    vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
+                );
+                let rgba = if is_bgra {
+                    let mut out = Vec::with_capacity(expected);
+                    for px in raw.chunks_exact(4) {
+                        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    }
+                    out
+                } else {
+                    raw.to_vec()
+                };
+                Some(crate::capture::CapturedImage::new(w, h, req_fmt, rgba)?)
+            } else {
+                None
             }
-            Err(e) => return Err(RendererError::from(e)),
+        } else {
+            None
+        };
+
+        if !is_headless {
+            let swapchains = [self.swapchain];
+            let image_indices = [image_index];
+            let present_info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signal_semaphores)
+                .swapchains(&swapchains)
+                .image_indices(&image_indices);
+
+            let present_res = unsafe {
+                self.swapchain_loader
+                    .as_ref()
+                    .unwrap()
+                    .queue_present(self.graphics_queue, &present_info)
+            };
+            match present_res {
+                Ok(false) => {}
+                Ok(true)
+                | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
+                | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                    self.swapchain_dirty = true;
+                }
+                Err(e) => return Err(RendererError::from(e)),
+            }
         }
 
         self.current_frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
@@ -5778,7 +6131,7 @@ impl VulkanState {
                 .unwrap_or(post_passes.len());
             post_passes.insert(insert_at, PostPass::Oit);
         }
-        Ok(RenderStats {
+        Ok((captured_image, RenderStats {
             visible_objects: draw_calls,
             total_objects,
             culled_objects: total_objects.saturating_sub(draw_calls),
@@ -5809,7 +6162,7 @@ impl VulkanState {
             lod_selections,
             auto_batches: auto_batches_drawn,
             post_passes,
-        })
+        }))
     }
 }
 
@@ -5948,6 +6301,13 @@ impl Drop for VulkanState {
             }
             for &iv in &self.swapchain_image_views {
                 self.device.destroy_image_view(iv, None);
+            }
+            if let Some(hl) = self.headless_target.take() {
+                self.device.unmap_memory(hl.readback_memory);
+                self.device.destroy_buffer(hl.readback_buffer, None);
+                self.device.free_memory(hl.readback_memory, None);
+                self.device.destroy_image(hl.color_image, None);
+                self.device.free_memory(hl.color_memory, None);
             }
             for i in 0..MAX_FRAMES_IN_FLIGHT {
                 if let Some(view) = self.msaa_color_view[i].take() {
@@ -6154,10 +6514,16 @@ impl Drop for VulkanState {
             self.device
                 .destroy_render_pass(self.overlay_render_pass, None);
             self.device.destroy_render_pass(self.render_pass, None);
-            self.swapchain_loader
-                .destroy_swapchain(self.swapchain, None);
+            if let Some(scl) = self.swapchain_loader.as_ref() {
+                scl.destroy_swapchain(self.swapchain, None);
+            }
             self.device.destroy_device(None);
-            self.surface_loader.destroy_surface(self.surface, None);
+            if let Some(sl) = self.surface_loader.as_ref() {
+                sl.destroy_surface(self.surface, None);
+            }
+            if let Some((du, messenger)) = self.debug_utils.take() {
+                du.destroy_debug_utils_messenger(messenger, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
@@ -7000,6 +7366,75 @@ impl RendererBackend for VulkanState {
             .and_then(|o| o.as_ref())
             .map(|b| b.count as usize)
             .unwrap_or(1)
+    }
+
+    fn adapter_name(&self) -> String {
+        self.adapter_name.clone()
+    }
+
+    fn take_last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn readiness_state(&self) -> crate::capture::RenderReadiness {
+        let hiz_ready = self
+            .hiz
+            .as_ref()
+            .map(|h| h.frames.iter().all(|f| f.valid))
+            .unwrap_or(false);
+        crate::capture::RenderReadiness {
+            shadows_ready: self.shadow_dirty.iter().all(|&d| !d),
+            reflections_history_ready: self.reflections_history_valid,
+            prev_view_proj_ready: self.prev_view_proj_valid.iter().all(|&v| v),
+            hiz_ready,
+        }
+    }
+
+    fn set_fixed_dt(&mut self, dt: Option<f32>) {
+        self.fixed_dt = dt.map(|v| v.max(0.0));
+    }
+
+    fn reset_temporal_state(&mut self) {
+        self.shadow_dirty = [true; MAX_FRAMES_IN_FLIGHT];
+        self.reflections_history_valid = false;
+        self.prev_view_proj_valid = [false; MAX_FRAMES_IN_FLIGHT];
+        self.last_particle_instant = None;
+        if let Some(hiz) = self.hiz.as_mut() {
+            for f in &mut hiz.frames {
+                f.valid = false;
+            }
+        }
+    }
+
+    fn render_and_readback(
+        &mut self,
+        width: u32,
+        height: u32,
+        shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+        format: crate::capture::ReadbackFormat,
+    ) -> Result<(crate::capture::CapturedImage, RenderStats), RendererError> {
+        let (img_opt, stats) = self.render_frame_internal(
+            width,
+            height,
+            shader,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+            Some(format),
+        )?;
+        let img = img_opt.ok_or_else(|| {
+            RendererError::VulkanError(
+                "render_and_readback is only supported on headless Vulkan targets".to_string(),
+            )
+        })?;
+        Ok((img, stats))
     }
 
     #[allow(clippy::too_many_arguments)]

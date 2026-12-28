@@ -416,6 +416,18 @@ fn default_material_record() -> ResolvedMaterial {
     }
 }
 
+/// Cached offscreen target + CPU-mappable readback buffer reused across multi-shot captures.
+#[cfg(not(target_arch = "wasm32"))]
+struct ReadbackCache {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+    padded_bpr: u32,
+}
+
 /// WebGPU implementation of [`RendererBackend`].
 ///
 /// Works with both native `wgpu` adapters (Vulkan/DX12/Metal/software) and browser
@@ -485,6 +497,9 @@ pub struct WebGpuBackend {
     blended_scratch: Vec<(f32, usize)>,
     draw_uniforms_scratch: Vec<WebGpuDrawUniforms>,
     planned_draws_scratch: Vec<PlannedDraw>,
+    fixed_dt: Option<f32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    readback_cache: Option<ReadbackCache>,
 }
 
 impl WebGpuBackend {
@@ -685,6 +700,9 @@ impl WebGpuBackend {
             blended_scratch: Vec::new(),
             draw_uniforms_scratch: Vec::new(),
             planned_draws_scratch: Vec::new(),
+            fixed_dt: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            readback_cache: None,
         })
     }
 
@@ -2067,30 +2085,81 @@ impl WebGpuBackend {
         cull_bvh: &mut CullBvh,
         mesh_infos: &[MeshRenderInfo],
     ) -> Result<(Vec<u8>, RenderStats), RendererError> {
+        self.render_to_rgba_with_format(
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_to_rgba_with_format(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+    ) -> Result<(Vec<u8>, RenderStats), RendererError> {
         let w = width.max(1);
         let h = height.max(1);
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quick3d-webgpu-offscreen-color"),
-            size: wgpu::Extent3d {
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+
+        let needs_rebuild = match self.readback_cache.as_ref() {
+            Some(c) => c.width != w || c.height != h || c.format != format,
+            None => true,
+        };
+        if needs_rebuild {
+            let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("quick3d-webgpu-offscreen-color"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("quick3d-webgpu-readback"),
+                size: (padded_bpr as u64) * (h as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback_cache = Some(ReadbackCache {
                 width: w,
                 height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                format,
+                color_tex,
+                color_view,
+                staging,
+                padded_bpr,
+            });
+        }
 
+        // Take ownership temporarily so `encode_lit_pass` can borrow `&mut self`.
+        let cache = self.readback_cache.take().unwrap();
         let (render_cmd, stats) = self.encode_lit_pass(
-            &color_tex,
-            &color_view,
-            format,
+            &cache.color_tex,
+            &cache.color_view,
+            cache.format,
             w,
             h,
             camera,
@@ -2100,16 +2169,6 @@ impl WebGpuBackend {
             mesh_infos,
         )?;
 
-        let unpadded_bpr = w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("quick3d-webgpu-readback"),
-            size: (padded_bpr as u64) * (h as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let mut copy_encoder =
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2117,16 +2176,16 @@ impl WebGpuBackend {
                 });
         copy_encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &color_tex,
+                texture: &cache.color_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: &cache.staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_bpr),
+                    bytes_per_row: Some(cache.padded_bpr),
                     rows_per_image: Some(h),
                 },
             },
@@ -2138,27 +2197,31 @@ impl WebGpuBackend {
         );
         self.queue.submit([render_cmd, copy_encoder.finish()]);
 
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|e| RendererError::VulkanError(format!("readback channel error: {e}")))?
-            .map_err(|e| RendererError::VulkanError(format!("readback map_async error: {e}")))?;
+        let res = (|| -> Result<Vec<u8>, RendererError> {
+            let slice = cache.staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv()
+                .map_err(|e| RendererError::VulkanError(format!("readback channel error: {e}")))?
+                .map_err(|e| RendererError::VulkanError(format!("readback map_async error: {e}")))?;
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| RendererError::VulkanError(format!("readback map range error: {e}")))?;
-        let mut rgba = Vec::with_capacity((unpadded_bpr * h) as usize);
-        for row in 0..h as usize {
-            let start = row * (padded_bpr as usize);
-            rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
-        }
-        drop(mapped);
-        staging.unmap();
-        Ok((rgba, stats))
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| RendererError::VulkanError(format!("readback map range error: {e}")))?;
+            let mut rgba = Vec::with_capacity((unpadded_bpr * h) as usize);
+            for row in 0..h as usize {
+                let start = row * (cache.padded_bpr as usize);
+                rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+            }
+            drop(mapped);
+            cache.staging.unmap();
+            Ok(rgba)
+        })();
+        self.readback_cache = Some(cache);
+        Ok((res?, stats))
     }
 }
 
@@ -3091,6 +3154,62 @@ impl RendererBackend for WebGpuBackend {
             .and_then(Option::as_ref)
             .map(|s| s.instance_count as usize)
             .unwrap_or(1)
+    }
+
+    fn adapter_name(&self) -> String {
+        let info = self.adapter.get_info();
+        format!("{} ({:?})", info.name, info.backend)
+    }
+
+    fn readiness_state(&self) -> crate::capture::RenderReadiness {
+        crate::capture::RenderReadiness {
+            shadows_ready: !self.lighting.shadow_dirty,
+            reflections_history_ready: self.ssr_history.valid,
+            prev_view_proj_ready: self.post.prev_view_proj_valid(),
+            hiz_ready: self.gpu_cull.hiz_valid,
+        }
+    }
+
+    fn set_fixed_dt(&mut self, dt: Option<f32>) {
+        self.fixed_dt = dt.map(|v| v.max(0.0));
+    }
+
+    fn reset_temporal_state(&mut self) {
+        self.lighting.shadow_dirty = true;
+        self.ssr_history.valid = false;
+        self.post.reset_history();
+        self.gpu_cull.hiz_valid = false;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_and_readback(
+        &mut self,
+        width: u32,
+        height: u32,
+        _shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+        format: crate::capture::ReadbackFormat,
+    ) -> Result<(crate::capture::CapturedImage, RenderStats), RendererError> {
+        let wgpu_fmt = match format {
+            crate::capture::ReadbackFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            crate::capture::ReadbackFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let (rgba, stats) = self.render_to_rgba_with_format(
+            width,
+            height,
+            wgpu_fmt,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+        )?;
+        let img = crate::capture::CapturedImage::new(width.max(1), height.max(1), format, rgba)?;
+        Ok((img, stats))
     }
 
     fn render_frame(

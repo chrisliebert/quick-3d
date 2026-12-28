@@ -64,3 +64,30 @@ Every test session produces:
 - `test_report.md`: Human-readable summary table with verdict (`PASS`, `WARN`, `FAIL`).
 
 Refer to the [Visual Defect Catalog](./references/defect_catalog.md) for full descriptions of defect classifications and thresholds.
+
+---
+
+## Headless E2E & Cross-Backend Parity (Preferred When Possible)
+
+When testing rendering, shaders, lighting, shadows, or post-processing without requiring OS window/input/swapchain verification, prefer the surface-less headless E2E pipeline (`examples/headless_capture.rs`, `tests/headless_capture_e2e.rs`):
+
+- **Parallel E2E test suite (Vulkan + WebGPU + cross-backend parity):**
+  ```powershell
+  cargo test --test headless_capture_e2e --features webgpu -- --nocapture
+  ```
+- **Cross-backend parity check (OS-aware):**
+  - **Windows / Linux (WebGPU vs Vulkan):**
+    ```powershell
+    cargo run --example headless_capture --features webgpu -- parity --scene test.bin.gz --webgpu-adapter software --diff-dir target\e2e_diffs\parity
+    ```
+  - **macOS (WebGPU vs Metal):** compare WebGPU headless captures against Apple Metal (`cargo test --test metal_visual_parity` + `Renderer::new_webgpu_headless`, and `headless_capture parity` once Metal `render_and_readback` lands).
+- **Deterministic before/after regression compare:**
+  ```powershell
+  cargo run --example headless_capture --features webgpu -- shot --scene test.bin.gz --out target\e2e_captures\before.png --meta target\e2e_captures\before.meta.json
+  # ... make changes ...
+  cargo run --example headless_capture --features webgpu -- shot --scene test.bin.gz --out target\e2e_captures\after.png
+  cargo run --example headless_capture --features webgpu -- compare target\e2e_captures\before.png target\e2e_captures\after.png --tier exact --diff-dir target\e2e_diffs\regression
+  ```
+  Use `--tier exact` for same-GPU/driver A/B checks and `--tier tolerant` for cross-backend or cross-driver comparisons.
+- **Scripted stdin capture mode (no OS window required):**
+  `headless_capture script --scene test.bin.gz --out-dir target\headless_script` accepts `move`, `strafe`, `aim`, `torus`, `set <feature> <val>`, `resize <w> <h>`, `settle <n>`, `shot <name>`, and `quit`.

@@ -1,0 +1,334 @@
+#![cfg(all(feature = "native-gpu", not(target_arch = "wasm32")))]
+// Copyright(C) 2016-2026 Chris Liebert
+//! Parallel headless E2E tests for Vulkan and WebGPU offscreen rendering,
+//! deterministic `pixel_sha256` repeatability, `SettlePolicy`, multi-shot
+//! capture, and before/after regression comparison (GH #48).
+//!
+//! Uses standard `#[test]` (no `winit`, no `harness = false` required).
+
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, OnceLock};
+
+use glam::Vec3;
+use quick3d::camera::Camera;
+use quick3d::capture::{
+    compare_images, CaptureOptions, CapturedImage, ContentCheck, HeadlessAdapter, HeadlessConfig,
+    ImageCompareThresholds, ReadbackFormat, SettlePolicy, ShotSpec,
+};
+use quick3d::renderer::Renderer;
+use quick3d::scene::Scene;
+use quick3d::shader::Shader;
+
+struct GpuSemaphore {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl GpuSemaphore {
+    fn acquire(&self) -> GpuPermit<'_> {
+        let mut avail = self.state.lock().unwrap();
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap();
+        }
+        *avail -= 1;
+        GpuPermit(self)
+    }
+}
+
+struct GpuPermit<'a>(&'a GpuSemaphore);
+impl Drop for GpuPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.lock().unwrap();
+        *avail += 1;
+        self.0.cvar.notify_one();
+    }
+}
+
+fn gpu_permit() -> GpuPermit<'static> {
+    static SEM: OnceLock<GpuSemaphore> = OnceLock::new();
+    let sem = SEM.get_or_init(|| {
+        let jobs = std::env::var("Q3D_E2E_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        GpuSemaphore {
+            state: Mutex::new(jobs),
+            cvar: Condvar::new(),
+        }
+    });
+    sem.acquire()
+}
+
+fn load_test_scene() -> Scene {
+    Scene::from_compressed_binary_file("test.bin.gz".to_string()).expect("load test.bin.gz")
+}
+
+fn test_camera(w: u32, h: u32) -> Camera {
+    Camera::look_at(
+        w as f32,
+        h as f32,
+        Vec3::new(7.2, 4.6, 11.2),
+        Vec3::new(1.0, 1.2, 1.4),
+    )
+}
+
+fn test_out_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from("target").join("e2e_captures").join(name);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn vulkan_headless_deterministic_repeat_and_png_roundtrip() {
+    let _permit = gpu_permit();
+    let w = 320u32;
+    let h = 180u32;
+    let scene = load_test_scene();
+    let cfg = HeadlessConfig {
+        adapter: HeadlessAdapter::Auto,
+        msaa_samples: 1,
+        validation: false,
+        readback_format: ReadbackFormat::Rgba8Srgb,
+        fixed_dt: Some(1.0 / 60.0),
+    };
+    let renderer = match Renderer::new_headless_with_config(w, h, scene, cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping vulkan_headless_deterministic_repeat_and_png_roundtrip: {e:?}");
+            return;
+        }
+    };
+    let shader = Shader::default_vulkan().expect("default Vulkan shader");
+    let camera = test_camera(w, h);
+    let mut settle = SettlePolicy::deterministic(2, 1.0 / 60.0);
+    settle.wait_for_content = Some(ContentCheck {
+        min_non_clear_ratio: 0.05,
+        clear_color: [0, 0, 0, 255],
+        clear_tolerance: 2,
+        max_interframe_mean_diff: None,
+        max_frames: 8,
+    });
+    let opts = CaptureOptions {
+        settle,
+        readback_format: ReadbackFormat::Rgba8Srgb,
+    };
+
+    let (img1, stats1, frames1) = renderer
+        .capture_frame(&shader, &camera, &opts)
+        .expect("capture 1");
+    let (img2, _stats2, _frames2) = renderer
+        .capture_frame(&shader, &camera, &opts)
+        .expect("capture 2");
+
+    assert!(frames1 >= 2);
+    assert!(stats1.visible_objects > 0);
+    assert!(img1.non_uniform_ratio(2) > 0.05, "capture must not be blank");
+
+    let (rep, _, _) =
+        compare_images(&img1, &img2, None, &ImageCompareThresholds::exact(), false);
+    assert!(
+        rep.passed && rep.pixel_sha256_match,
+        "repeated deterministic captures diverged: {}",
+        rep.reason
+    );
+
+    let out_png = test_out_dir("vulkan_determinism").join("test_scene.png");
+    img1.save_png(&out_png).expect("save png");
+    let reloaded = CapturedImage::from_png_file(&out_png).expect("reload png");
+    assert_eq!(img1.pixel_sha256(), reloaded.pixel_sha256());
+}
+
+#[test]
+fn vulkan_headless_multi_shot_and_feature_toggle_diff() {
+    let _permit = gpu_permit();
+    let w = 256u32;
+    let h = 144u32;
+    let scene = load_test_scene();
+    let renderer = match Renderer::new_headless(w, h, scene) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping vulkan_headless_multi_shot_and_feature_toggle_diff: {e:?}");
+            return;
+        }
+    };
+    let shader = Shader::default_vulkan().expect("default Vulkan shader");
+    let cam_a = test_camera(w, h);
+    let cam_b = cam_a.clone().move_right(3.0).aim(-0.25, 0.05);
+
+    let dir = test_out_dir("vulkan_multishot");
+    let shots = vec![
+        ShotSpec {
+            name: "a".to_string(),
+            output_path: dir.join("a.png"),
+            camera: cam_a,
+            options: CaptureOptions {
+                settle: SettlePolicy::deterministic(2, 1.0 / 60.0),
+                readback_format: ReadbackFormat::Rgba8Srgb,
+            },
+        },
+        ShotSpec {
+            name: "b".to_string(),
+            output_path: dir.join("b.png"),
+            camera: cam_b,
+            options: CaptureOptions {
+                settle: SettlePolicy::deterministic(2, 1.0 / 60.0),
+                readback_format: ReadbackFormat::Rgba8Srgb,
+            },
+        },
+    ];
+    let results = renderer.capture_shots(&shader, &shots).expect("capture_shots");
+    assert_eq!(results.len(), 2);
+    assert_ne!(
+        results[0].pixel_sha256, results[1].pixel_sha256,
+        "distinct camera poses must produce different pixel hashes"
+    );
+    assert!(results[0].output_path.is_file());
+    assert!(results[1].output_path.is_file());
+}
+
+#[cfg(feature = "webgpu")]
+#[test]
+fn webgpu_headless_capture_and_determinism() {
+    let _permit = gpu_permit();
+    let w = 256u32;
+    let h = 144u32;
+    let scene = load_test_scene();
+    let cfg = HeadlessConfig {
+        adapter: HeadlessAdapter::Software,
+        msaa_samples: 1,
+        validation: false,
+        readback_format: ReadbackFormat::Rgba8Srgb,
+        fixed_dt: Some(1.0 / 60.0),
+    };
+    let renderer = match pollster::block_on(Renderer::new_webgpu_headless_with_config(
+        w, h, scene, cfg,
+    )) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping webgpu_headless_capture_and_determinism: {e:?}");
+            return;
+        }
+    };
+    assert_eq!(renderer.backend_name(), "webgpu");
+    let shader = Shader::default_vulkan().expect("default shader");
+    let camera = test_camera(w, h);
+    let opts = CaptureOptions {
+        settle: SettlePolicy::deterministic(2, 1.0 / 60.0),
+        readback_format: ReadbackFormat::Rgba8Srgb,
+    };
+
+    let (img1, stats1, _) = renderer
+        .capture_frame(&shader, &camera, &opts)
+        .expect("webgpu capture 1");
+    let (img2, _, _) = renderer
+        .capture_frame(&shader, &camera, &opts)
+        .expect("webgpu capture 2");
+
+    assert!(stats1.visible_objects > 0);
+    assert!(img1.non_uniform_ratio(2) > 0.01);
+    let (rep, _, _) =
+        compare_images(&img1, &img2, None, &ImageCompareThresholds::exact(), false);
+    assert!(
+        rep.passed && rep.pixel_sha256_match,
+        "WebGPU repeated captures diverged: {}",
+        rep.reason
+    );
+
+    let out_png = test_out_dir("webgpu_determinism").join("test_scene.png");
+    img1.save_png(&out_png).expect("save webgpu png");
+    assert!(out_png.is_file());
+}
+
+#[cfg(feature = "webgpu")]
+#[test]
+fn vulkan_vs_webgpu_parity() {
+    let _permit = gpu_permit();
+    let w = 320u32;
+    let h = 180u32;
+    let shader = Shader::default_vulkan().expect("default shader");
+    let camera = test_camera(w, h);
+    let opts = CaptureOptions {
+        settle: SettlePolicy::deterministic(2, 1.0 / 60.0),
+        readback_format: ReadbackFormat::Rgba8Srgb,
+    };
+
+    let vk = match Renderer::new_headless_with_config(
+        w,
+        h,
+        load_test_scene(),
+        HeadlessConfig {
+            adapter: HeadlessAdapter::Auto,
+            msaa_samples: 1,
+            validation: false,
+            readback_format: ReadbackFormat::Rgba8Srgb,
+            fixed_dt: Some(1.0 / 60.0),
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping vulkan_vs_webgpu_parity (vulkan): {e:?}");
+            return;
+        }
+    };
+    let (vk_img, _, _) = vk
+        .capture_frame(&shader, &camera, &opts)
+        .expect("vulkan parity capture");
+    drop(vk);
+
+    let wg = match pollster::block_on(Renderer::new_webgpu_headless_with_config(
+        w,
+        h,
+        load_test_scene(),
+        HeadlessConfig {
+            adapter: HeadlessAdapter::Software,
+            msaa_samples: 1,
+            validation: false,
+            readback_format: ReadbackFormat::Rgba8Srgb,
+            fixed_dt: Some(1.0 / 60.0),
+        },
+    )) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping vulkan_vs_webgpu_parity (webgpu): {e:?}");
+            return;
+        }
+    };
+    let (wg_img, _, _) = wg
+        .capture_frame(&shader, &camera, &opts)
+        .expect("webgpu parity capture");
+    drop(wg);
+
+    // Tolerant cross-backend/cross-driver profile catches shadow/projection/lighting
+    // bugs (e.g. flipped shadow UVs: ssim=0.896, rmse=19.7, bad_ratio=0.256) while
+    // tolerating single-pixel silhouette differences between GPU and CPU rasterizers.
+    let thresholds = ImageCompareThresholds {
+        tier: quick3d::capture::ImageCompareTier::Tolerant,
+        max_channel_diff: 64,
+        max_rmse: 3.0,
+        bad_pixel_threshold: 4,
+        max_bad_pixel_ratio: 0.06,
+        min_ssim: 0.985,
+    };
+    let (report, heatmap, sbs) = compare_images(&vk_img, &wg_img, None, &thresholds, !false);
+    if !report.passed {
+        let dir = PathBuf::from("target")
+            .join("e2e_diffs")
+            .join("vulkan_vs_webgpu_parity");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = vk_img.save_png(dir.join("vulkan.png"));
+        let _ = wg_img.save_png(dir.join("webgpu.png"));
+        if let Some(hm) = heatmap {
+            let _ = hm.save_png(dir.join("diff_heatmap.png"));
+        }
+        if let Some(s) = sbs {
+            let _ = s.save_png(dir.join("side_by_side.png"));
+        }
+        let _ = std::fs::write(dir.join("compare_report.json"), report.to_json());
+    }
+    assert!(
+        report.passed,
+        "Vulkan vs WebGPU parity failed (ssim={:.5}, rmse={:.3}, max_diff={}, bad_ratio={:.5}): {}",
+        report.ssim, report.rmse, report.max_channel_diff, report.bad_pixel_ratio, report.reason
+    );
+}
