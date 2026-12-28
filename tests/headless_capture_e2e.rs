@@ -332,3 +332,91 @@ fn vulkan_vs_webgpu_parity() {
         report.ssim, report.rmse, report.max_channel_diff, report.bad_pixel_ratio, report.reason
     );
 }
+
+#[test]
+fn vulkan_msaa_overlay_preserves_post_processing() {
+    let _permit = gpu_permit();
+    let w = 320u32;
+    let h = 180u32;
+    let shader = Shader::default_vulkan().expect("default vulkan shader");
+    let camera = test_camera(w, h);
+    let opts = CaptureOptions::default();
+
+    let render_case = |msaa_samples: u32, with_overlay: bool, exposure: f32| {
+        let cfg = HeadlessConfig {
+            adapter: HeadlessAdapter::Auto,
+            msaa_samples,
+            validation: false,
+            readback_format: ReadbackFormat::Rgba8Srgb,
+            fixed_dt: Some(1.0 / 60.0),
+        };
+        let renderer = match Renderer::new_headless_with_config(w, h, load_test_scene(), cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping vulkan_msaa_overlay_preserves_post_processing: {e:?}");
+                return None;
+            }
+        };
+        renderer.set_tonemap_mode(quick3d::renderer::TonemapMode::Aces);
+        renderer.set_exposure(exposure);
+        if with_overlay {
+            let mut batch = quick3d::renderer::OverlayBatch::new();
+            batch.add_grid(6, 1.0, [0.35, 0.38, 0.44, 0.6]);
+            renderer.set_overlay_batch(batch);
+        }
+        let (img, _, _) = renderer
+            .capture_frame(&shader, &camera, &opts)
+            .expect("msaa overlay capture");
+        Some(img.rgba)
+    };
+
+    let diff_stats = |a: &[u8], b: &[u8]| -> (u8, f64) {
+        let mut max_d = 0u8;
+        let mut sum = 0u64;
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let d = pa[0]
+                .abs_diff(pb[0])
+                .max(pa[1].abs_diff(pb[1]))
+                .max(pa[2].abs_diff(pb[2]));
+            max_d = max_d.max(d);
+            sum += d as u64;
+        }
+        (max_d, sum as f64 / (a.len() / 4).max(1) as f64)
+    };
+
+    let (Some(no_ov_1), Some(no_ov_25)) = (
+        render_case(4, false, 1.0),
+        render_case(4, false, 2.5),
+    ) else {
+        return;
+    };
+    let (Some(ov4_1), Some(ov4_25)) = (
+        render_case(4, true, 1.0),
+        render_case(4, true, 2.5),
+    ) else {
+        return;
+    };
+    let (Some(ov1_1), Some(ov1_25)) = (
+        render_case(1, true, 1.0),
+        render_case(1, true, 2.5),
+    ) else {
+        return;
+    };
+
+    let (max_no_ov, mean_no_ov) = diff_stats(&no_ov_1, &no_ov_25);
+    let (max_ov4, mean_ov4) = diff_stats(&ov4_1, &ov4_25);
+    let (max_ov1, mean_ov1) = diff_stats(&ov1_1, &ov1_25);
+
+    assert!(
+        max_no_ov > 20 && mean_no_ov > 5.0,
+        "baseline MSAA=4 without overlay should react to exposure (max={max_no_ov}, mean={mean_no_ov:.3})"
+    );
+    assert!(
+        max_ov4 > 20 && mean_ov4 > 5.0,
+        "MSAA=4 with overlay wiped post-processing exposure delta (max={max_ov4}, mean={mean_ov4:.3}); baseline=(max={max_no_ov}, mean={mean_no_ov:.3}), msaa1=(max={max_ov1}, mean={mean_ov1:.3})"
+    );
+    assert!(
+        max_ov1 > 20 && mean_ov1 > 5.0,
+        "MSAA=1 with overlay should react to exposure (max={max_ov1}, mean={mean_ov1:.3})"
+    );
+}
