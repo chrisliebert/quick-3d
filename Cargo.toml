@@ -111,6 +111,12 @@ name = "headless_capture"
 path = "examples/headless_capture.rs"
 required-features = ["native-gpu"]
 
+# Feature gallery CLI and golden-image regression driver (GH #48).
+[[example]]
+name = "feature_gallery"
+path = "examples/feature_gallery.rs"
+required-features = ["native-gpu"]
+
 [[test]]
 name = "asset_formats_e2e"
 path = "tests/asset_formats_e2e.rs"

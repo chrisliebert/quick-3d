@@ -1045,6 +1045,7 @@ struct EmitterSlot {
     id: usize,
     config: ParticleEmitterConfig,
     spawn_acc: f32,
+    spawn_cursor: u32,
 }
 
 /// GPU compute particle emitter manager with indirect billboard/ribbon rendering.
@@ -1289,6 +1290,7 @@ impl WebGpuParticleSystem {
                 id: pos,
                 config: clamped,
                 spawn_acc: 0.0,
+                spawn_cursor: 0,
             });
             return Some(ParticleEmitterId(pos));
         }
@@ -1297,6 +1299,7 @@ impl WebGpuParticleSystem {
             id,
             config: clamped,
             spawn_acc: 0.0,
+            spawn_cursor: 0,
         }));
         Some(ParticleEmitterId(id))
     }
@@ -1377,11 +1380,13 @@ impl WebGpuParticleSystem {
             if count == 0 {
                 continue;
             }
+            let cursor = slot.spawn_cursor % count;
             if slot.config.enabled {
                 slot.spawn_acc += slot.config.emit_rate * step_dt;
             }
-            let spawn_budget = slot.spawn_acc.floor().max(0.0) as u32;
+            let spawn_budget = (slot.spawn_acc.floor().max(0.0) as u32).min(count);
             slot.spawn_acc = (slot.spawn_acc - spawn_budget as f32).max(0.0);
+            slot.spawn_cursor = (cursor + spawn_budget) % count;
             if matches!(slot.config.mode, ParticleRenderMode::Ribbon) {
                 any_ribbon = true;
             }
@@ -1391,7 +1396,7 @@ impl WebGpuParticleSystem {
             packed.push(GpuParticleEmitter {
                 pos_rate: [cfg.position[0], cfg.position[1], cfg.position[2], cfg.emit_rate],
                 dir_spread: [cfg.direction[0], cfg.direction[1], cfg.direction[2], cfg.spread],
-                gravity_pad: [cfg.gravity[0], cfg.gravity[1], cfg.gravity[2], 0.0],
+                gravity_pad: [cfg.gravity[0], cfg.gravity[1], cfg.gravity[2], cursor as f32],
                 color_start: cfg.color_start,
                 color_end: cfg.color_end,
                 speed_life: [

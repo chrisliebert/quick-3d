@@ -56,6 +56,12 @@ fn vs_main(
         return out;
     }
     let p = particles[p_idx];
+    if (p.params.w < 0.5) {
+        out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.uv = vec2<f32>(0.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
     let base_corner = quad_offset(vertex_index % 6u);
     var corner = base_corner;
     let size = max(p.params.x, 0.001);

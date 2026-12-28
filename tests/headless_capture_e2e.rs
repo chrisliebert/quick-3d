@@ -420,3 +420,106 @@ fn vulkan_msaa_overlay_preserves_post_processing() {
         "MSAA=1 with overlay should react to exposure (max={max_ov1}, mean={mean_ov1:.3})"
     );
 }
+
+#[test]
+fn vulkan_selection_wireframe_no_zfight() {
+    use std::cell::RefCell;
+    use glam::Mat4;
+    use quick3d::common::{Material, Mesh, Vertex8f32};
+
+    let _permit = gpu_permit();
+    let unit_cube = || {
+        let p = [
+            [-0.5, -0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+        ];
+        let faces = [
+            ([0, 1, 2, 3], [0.0, 0.0, 1.0]),
+            ([5, 4, 7, 6], [0.0, 0.0, -1.0]),
+            ([1, 5, 6, 2], [1.0, 0.0, 0.0]),
+            ([4, 0, 3, 7], [-1.0, 0.0, 0.0]),
+            ([3, 2, 6, 7], [0.0, 1.0, 0.0]),
+            ([4, 5, 1, 0], [0.0, -1.0, 0.0]),
+        ];
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for (idx, normal) in faces {
+            let base = vertices.len() as u32;
+            for &vi in &idx {
+                vertices.push(Vertex8f32 {
+                    position: p[vi],
+                    normal,
+                    texcoord: [0.0, 0.0],
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Mesh {
+            name: "Cube".to_owned(),
+            vertices,
+            indices,
+            lods: Vec::new(),
+            material_index: 0,
+            radius: 1.0,
+            center: [0.0; 3],
+            matrix: RefCell::new(Mat4::IDENTITY),
+        }
+    };
+
+    let mut counts = [0usize; 2];
+    for (slot, msaa_samples) in [4u32, 1u32].into_iter().enumerate() {
+        let scene = Scene {
+            materials: vec![Material::new("Slate", [0.55, 0.60, 0.68], "")],
+            meshes: vec![unit_cube()],
+            images: Vec::new(),
+        };
+        let cfg = HeadlessConfig {
+            adapter: HeadlessAdapter::Auto,
+            msaa_samples,
+            validation: false,
+            readback_format: ReadbackFormat::Rgba8Srgb,
+            fixed_dt: Some(1.0 / 60.0),
+        };
+        let renderer = match Renderer::new_headless_with_config(320, 240, scene, cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping vulkan_selection_wireframe_no_zfight: {e:?}");
+                return;
+            }
+        };
+        renderer.set_selected_meshes(&renderer.mesh_ids());
+        let shader = Shader::default_vulkan().expect("shader");
+        let cam = Camera::look_at(320.0, 240.0, Vec3::new(2.2, 1.8, 3.0), Vec3::ZERO);
+        let (img, _, _) = renderer
+            .capture_frame(&shader, &cam, &CaptureOptions::default())
+            .expect("wireframe capture");
+        let wire_px = img
+            .rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] > 140 && px[2] < 130)
+            .count();
+        counts[slot] = wire_px;
+        let out_png = test_out_dir("gh52_wireframe").join(format!("msaa_{msaa_samples}.png"));
+        let _ = img.save_png(&out_png);
+    }
+
+    // Previously z-fighting dropped front edges/diagonals to ~450 (msaa=4) / ~488 (msaa=1).
+    assert!(
+        counts[0] >= 700 && counts[1] >= 700,
+        "selection wireframe still z-fighting (msaa=4: {}, msaa=1: {})",
+        counts[0],
+        counts[1]
+    );
+    assert!(
+        counts[0].abs_diff(counts[1]) <= 60,
+        "msaa=4 ({}) and msaa=1 ({}) wireframe coverage diverged",
+        counts[0],
+        counts[1]
+    );
+}

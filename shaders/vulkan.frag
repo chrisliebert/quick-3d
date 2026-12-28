@@ -298,15 +298,18 @@ float localShadowLinearDepth(float ndc, float near, float far) {
     return 2.0 * near * far / (z * (near - far) + far + near);
 }
 
-// Point-light shadow: 3x3 PCF around the fragment-to-light direction in the light's cube.
+// Point-light shadow: 3x3 PCF around the light-to-fragment direction in the light's cube.
+// Compares planar view-space depth (L-inf norm of `fromLight`) against the linearized cube sample.
 float pointLocalShadow(int i, vec3 worldPos) {
-    vec3 toLight = ubo.localShadows[i].positionFar.xyz - worldPos;
-    float dist = length(toLight);
-    vec3 dir = toLight / max(dist, 1e-4);
+    vec3 fromLight = worldPos - ubo.localShadows[i].positionFar.xyz;
+    vec3 absFrom = abs(fromLight);
+    float dist = max(absFrom.x, max(absFrom.y, absFrom.z));
+    float radial = length(fromLight);
+    vec3 dir = fromLight / max(radial, 1e-4);
     float layer = ubo.localShadows[i].params.x;
     float near = ubo.localShadows[i].params.z;
     float far = ubo.localShadows[i].params.w > 0.5 ? ubo.localShadows[i].positionFar.w : 1.0;
-    float bias = 0.02 * far;
+    float bias = max(0.008 * far, 0.04);
     float shadow = 0.0;
     // Offset the sampling direction on a small tangent disc.
     vec3 tangent = normalize(cross(dir, abs(dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
@@ -327,7 +330,7 @@ float pointLocalShadow(int i, vec3 worldPos) {
 float spotLocalShadow(int i, vec3 worldPos) {
     vec4 ls = ubo.localShadows[i].spotMatrix * vec4(worldPos, 1.0);
     vec3 ndc = ls.xyz / max(ls.w, 1e-6);
-    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z > 1.0) {
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 0.0;
     }
     float s = ndc.x * 0.5 + 0.5;
@@ -336,9 +339,8 @@ float spotLocalShadow(int i, vec3 worldPos) {
     float layer = ubo.localShadows[i].params.x;
     float near = ubo.localShadows[i].params.z;
     float far = ubo.localShadows[i].positionFar.w;
-    vec3 toLight = ubo.localShadows[i].positionFar.xyz - worldPos;
-    float dist = length(toLight);
-    float bias = 0.02 * far;
+    float dist = localShadowLinearDepth(ndc.z, near, far);
+    float bias = max(0.008 * far, 0.04);
     float shadow = 0.0;
     float radius = 1.5 / float(textureSize(localShadowCube, 0).x);
     for (int k = 0; k < 9; ++k) {

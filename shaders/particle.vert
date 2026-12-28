@@ -52,6 +52,12 @@ void main() {
         return;
     }
     GpuParticle p = particleBuf.particles[pIdx];
+    if (p.params.w < 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        fragUv = vec2(0.0);
+        fragColor = vec4(0.0);
+        return;
+    }
     vec2 corner = QUAD_OFFSETS[gl_VertexIndex % 6];
     float size = max(p.params.x, 0.001);
 

@@ -20,6 +20,7 @@ Central map of documentation for **`quick-3d`** (`0.2.0`).
 | :--- | :--- |
 | [`backends.md`](backends.md) | Vulkan 1.2 vs Apple Metal vs WebGPU (`wgpu 31` / WGSL) parity matrix, feature flags, browser viewer quickstart, and device-loss/downlevel guidance |
 | [`rendering-features.md`](rendering-features.md) | Complete runtime API reference for S12–S18 rendering features (lighting, CSM, Forward3D, PBR, IBL/PCC, OIT, decals, HDR post stack, culling, GI, particles, skinning, morph targets, WebGPU) |
+| [`feature-gallery.md`](feature-gallery.md) | Visual feature gallery with golden reference screenshots, copy-paste Rust examples, headless CLI commands, and per-feature E2E regression tests (GH #48) |
 | [`heightfield.md`](heightfield.md) | CPU `Heightfield` terrain, sampling, ray casting, brush deformation, chunked quadtree/geomipmap LOD with skirts, and multi-layer texture splatting |
 
 ## Assets & Formats

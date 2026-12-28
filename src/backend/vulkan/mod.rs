@@ -4232,7 +4232,7 @@ impl VulkanState {
                     light.range.max(0.001),
                 ];
                 entry.params = [
-                    (slot * 6) as f32,
+                    slot as f32,
                     if light.kind == LightType::Spot { 1.0 } else { 6.0 },
                     near,
                     1.0,
@@ -4245,25 +4245,28 @@ impl VulkanState {
                     };
                     let up = spot_up_for_direction(dir);
                     let view = Mat4::look_at_rh(light.position, light.position + dir, up);
-                    let proj = Mat4::perspective_rh_gl(
-                        (2.0 * light.outer_cone.max(0.01)).clamp(0.01, std::f32::consts::PI - 0.01),
-                        1.0,
-                        near,
-                        light.range.max(0.001),
-                    ) * vulkan_clip_matrix();
+                    let proj = vulkan_clip_matrix()
+                        * Mat4::perspective_rh_gl(
+                            (2.0 * light.outer_cone.max(0.01))
+                                .clamp(0.01, std::f32::consts::PI - 0.01),
+                            1.0,
+                            near,
+                            light.range.max(0.001),
+                        );
                     let m = proj * view;
                     entry.spot_matrix = m.to_cols_array_2d();
                     entry.face_matrices[0] = entry.spot_matrix;
                 } else {
-                    let proj = Mat4::perspective_rh_gl(
-                        std::f32::consts::FRAC_PI_2,
-                        1.0,
-                        near,
-                        light.range.max(0.001),
-                    ) * vulkan_clip_matrix();
+                    let proj = vulkan_clip_matrix()
+                        * Mat4::perspective_rh_gl(
+                            std::f32::consts::FRAC_PI_2,
+                            1.0,
+                            near,
+                            light.range.max(0.001),
+                        );
                     for face in 0..6 {
                         let (dir, up) = cube_face_dir_up(face);
-                        let view = Mat4::look_at_rh(light.position, light.position + dir, up);
+                        let view = Mat4::look_at_rh(light.position, light.position + dir, -up);
                         entry.face_matrices[face] = (proj * view).to_cols_array_2d();
                     }
                 }

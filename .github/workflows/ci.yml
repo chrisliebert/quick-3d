@@ -292,3 +292,48 @@ jobs:
 
       - name: Check native build with webgpu feature
         run: cargo check --features webgpu
+
+  headless-software-e2e:
+    name: Headless E2E (Vulkan Lavapipe + WebGPU)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system & software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            vulkan-tools \
+            glslang-tools
+
+      - name: Setup Rust toolchain (stable, Edition 2021)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run headless capture & cross-backend parity E2E tests
+        run: cargo test --test headless_capture_e2e --features webgpu -- --nocapture
+
+      - name: Run Feature Gallery E2E regression tests (procedural scene)
+        run: cargo test --test feature_gallery_e2e -- --nocapture
+
+      - name: Upload diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-e2e-diffs
+          path: target/e2e_diffs/
+          if-no-files-found: ignore

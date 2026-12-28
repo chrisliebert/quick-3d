@@ -62,6 +62,9 @@ impl VulkanState {
         self.overlay_scratch.clear();
         self.overlay_scratch
             .extend_from_slice(&self.overlay_batch.depth_lines);
+        let depth_line_count = self.overlay_scratch.len() as u32;
+
+        let selection_line_start = self.overlay_scratch.len() as u32;
         if has_selection {
             let mut tmp = OverlayBatch::new();
             for &mesh_idx in &self.selected_mesh_indices {
@@ -79,7 +82,7 @@ impl VulkanState {
             }
             self.overlay_scratch.extend_from_slice(&tmp.depth_lines);
         }
-        let depth_line_count = self.overlay_scratch.len() as u32;
+        let selection_line_count = (self.overlay_scratch.len() as u32) - selection_line_start;
 
         let gizmo_line_start = self.overlay_scratch.len() as u32;
         self.overlay_scratch
@@ -108,8 +111,17 @@ impl VulkanState {
 
         let vp = Mat4::from_cols_array_2d(&camera.projection_matrix)
             * Mat4::from_cols_array_2d(&camera.modelview_matrix);
-        let pc = OverlayPushConstants {
+        let pc_base = OverlayPushConstants {
             view_proj: vp.to_cols_array_2d(),
+            params: [0.0; 4],
+        };
+        let pc_selection = OverlayPushConstants {
+            view_proj: vp.to_cols_array_2d(),
+            params: if camera.is_orthographic() {
+                [0.0, 0.0005, 0.0, 0.0]
+            } else {
+                [0.006, 0.0, 0.0, 0.0]
+            },
         };
 
         unsafe {
@@ -124,7 +136,7 @@ impl VulkanState {
                 self.overlay_pipeline_layout,
                 vk::ShaderStageFlags::VERTEX,
                 0,
-                bytemuck::bytes_of(&pc),
+                bytemuck::bytes_of(&pc_base),
             );
             if depth_line_count > 0 {
                 self.device.cmd_bind_pipeline(
@@ -133,6 +145,29 @@ impl VulkanState {
                     self.overlay_depth_line_pipeline,
                 );
                 self.device.cmd_draw(cmd, depth_line_count, 1, 0, 0);
+            }
+            if selection_line_count > 0 {
+                self.device.cmd_push_constants(
+                    cmd,
+                    self.overlay_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&pc_selection),
+                );
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.overlay_depth_line_pipeline,
+                );
+                self.device
+                    .cmd_draw(cmd, selection_line_count, 1, selection_line_start, 0);
+                self.device.cmd_push_constants(
+                    cmd,
+                    self.overlay_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&pc_base),
+                );
             }
             if gizmo_tri_count > 0 {
                 self.device.cmd_bind_pipeline(

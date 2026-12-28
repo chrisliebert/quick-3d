@@ -13,7 +13,7 @@
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod common;
 
@@ -244,13 +244,23 @@ fn main() {
                     std::io::stdout().flush().ok();
                 }
                 Cmd::Shot(name) => {
-                    // Render several frames so SSR history and the RT accel
-                    // structure settle before the capture.
-                    let settle = Instant::now();
+                    // Render warmup frames until multi-frame histories (shadows, SSR, Hi-Z,
+                    // motion blur) report ready instead of spinning for a blind 2s wall-clock sleep.
+                    const MIN_SETTLE_FRAMES: u32 = 3;
+                    const MAX_SETTLE_FRAMES: u32 = 16;
                     let mut frames = 0u32;
-                    while settle.elapsed() < Duration::from_secs(2) {
+                    while frames < MAX_SETTLE_FRAMES {
                         renderer.render(&display, &shader, &camera).expect("render failed");
                         frames += 1;
+                        let ready = renderer.readiness_state().is_ready(
+                            renderer.is_shadows_enabled(),
+                            renderer.is_reflections_enabled(),
+                            false,
+                            false,
+                        );
+                        if frames >= MIN_SETTLE_FRAMES && ready {
+                            break;
+                        }
                     }
                     let stats = renderer.stats();
                     let path = format!("{out_dir}/{name}.png");

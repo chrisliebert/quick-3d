@@ -85,7 +85,42 @@ void main() {
     float dt = max(ubo.simParams.x, 0.0);
     bool alive = p.params.w > 0.5;
 
-    if (alive) {
+    uint base = uint(em.sizeRange.z);
+    uint maxParticles = max(uint(em.sizeRange.w), 1u);
+    uint localIdx = idx - base;
+    uint cursor = uint(em.gravityPad.w) % maxParticles;
+    uint offset = (localIdx + maxParticles - cursor) % maxParticles;
+    bool shouldSpawn = (em.meta.z != 0u) && (offset < em.meta.w);
+
+    if (shouldSpawn) {
+        // Deterministic FIFO ring-cursor spawn (zero atomic race across GPU threads).
+        uint seed = ubo.flags.x ^ (idx * 747796405u + 2891336453u);
+        float r1 = rand01(seed + 1u);
+        float r2 = rand01(seed + 2u);
+        float r3 = rand01(seed + 3u);
+        float r4 = rand01(seed + 4u);
+
+        float speed = mix(em.speedLife.x, em.speedLife.y, r1);
+        float life = max(mix(em.speedLife.z, em.speedLife.w, r2), 0.01);
+        float phi = r3 * 6.2831853;
+        float cosTheta = mix(1.0, cos(em.dirSpread.w), r4);
+        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+        vec3 dir = normalize(em.dirSpread.xyz);
+        vec3 ref = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 tangent = normalize(cross(dir, ref));
+        vec3 bitangent = cross(dir, tangent);
+        vec3 emitDir = normalize(
+            tangent * (cos(phi) * sinTheta) +
+            bitangent * (sin(phi) * sinTheta) +
+            dir * cosTheta
+        );
+
+        p.posAge = vec4(em.posRate.xyz, 0.0);
+        p.velLife = vec4(emitDir * speed, life);
+        p.color = em.colorStart;
+        p.params = vec4(em.sizeRange.x, phi, float(found), 1.0);
+        alive = true;
+    } else if (alive) {
         float age = p.posAge.w + dt;
         float life = max(p.velLife.w, 0.01);
         if (age >= life) {
@@ -100,47 +135,11 @@ void main() {
             p.color = mix(em.colorStart, em.colorEnd, t);
             p.params.x = mix(em.sizeRange.x, em.sizeRange.y, t);
         }
-    } else if (em.meta.z != 0u && em.meta.w > 0u) {
-        // Atomically consume one spawn slot from this emitter's per-frame budget.
-        uint prevBudget = atomicAdd(emitterBuf.emitters[found].meta.w, 0u);
-        if (prevBudget > 0u) {
-            uint old = atomicAdd(emitterBuf.emitters[found].meta.w, uint(-1));
-            if (old > 0u && old < 0x80000000u) {
-                uint seed = ubo.flags.x ^ (idx * 747796405u + 2891336453u);
-                float r1 = rand01(seed + 1u);
-                float r2 = rand01(seed + 2u);
-                float r3 = rand01(seed + 3u);
-                float r4 = rand01(seed + 4u);
-
-                float speed = mix(em.speedLife.x, em.speedLife.y, r1);
-                float life = max(mix(em.speedLife.z, em.speedLife.w, r2), 0.01);
-                float phi = r3 * 6.2831853;
-                float cosTheta = mix(1.0, cos(em.dirSpread.w), r4);
-                float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-                vec3 dir = normalize(em.dirSpread.xyz);
-                vec3 ref = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-                vec3 tangent = normalize(cross(dir, ref));
-                vec3 bitangent = cross(dir, tangent);
-                vec3 emitDir = normalize(
-                    tangent * (cos(phi) * sinTheta) +
-                    bitangent * (sin(phi) * sinTheta) +
-                    dir * cosTheta
-                );
-
-                p.posAge = vec4(em.posRate.xyz, 0.0);
-                p.velLife = vec4(emitDir * speed, life);
-                p.color = em.colorStart;
-                p.params = vec4(em.sizeRange.x, phi, float(found), 1.0);
-                alive = true;
-            }
-        }
     }
 
     particleBuf.particles[idx] = p;
-    if (alive) {
-        uint slot = atomicAdd(indirectCmd.instanceCount, 1u);
-        if (slot < uint(aliveBuf.indices.length())) {
-            aliveBuf.indices[slot] = idx;
-        }
+    // Write deterministic identity mapping so vertex draw order never races on atomics.
+    if (idx < uint(aliveBuf.indices.length())) {
+        aliveBuf.indices[idx] = idx;
     }
 }
