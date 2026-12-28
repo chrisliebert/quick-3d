@@ -55,6 +55,9 @@ jobs:
             Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
             Expand-Archive -Path $zip -DestinationPath $dest -Force
             $bin = Join-Path $dest 'bin'
+            if ((Test-Path (Join-Path $bin 'glslang.exe')) -and -not (Test-Path (Join-Path $bin 'glslangValidator.exe'))) {
+              Copy-Item (Join-Path $bin 'glslang.exe') (Join-Path $bin 'glslangValidator.exe')
+            }
             Add-Content -Path $env:GITHUB_PATH -Value $bin
           }
 
@@ -271,6 +274,9 @@ jobs:
             Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip' -OutFile $zip
             Expand-Archive -Path $zip -DestinationPath $dest -Force
             $bin = Join-Path $dest 'bin'
+            if ((Test-Path (Join-Path $bin 'glslang.exe')) -and -not (Test-Path (Join-Path $bin 'glslangValidator.exe'))) {
+              Copy-Item (Join-Path $bin 'glslang.exe') (Join-Path $bin 'glslangValidator.exe')
+            }
             Add-Content -Path $env:GITHUB_PATH -Value $bin
           }
 

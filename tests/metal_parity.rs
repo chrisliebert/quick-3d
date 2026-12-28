@@ -40,6 +40,7 @@ fn quad_mesh(name: &str, transform: Mat4) -> Mesh {
             Vertex8f32::from_f64(-1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0),
         ],
         indices: vec![0, 1, 2, 0, 2, 3],
+        lods: Vec::new(),
         material_index: 0,
         radius: std::f32::consts::SQRT_2,
         center: [0.0, 0.0, 0.0],

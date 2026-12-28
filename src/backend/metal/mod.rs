@@ -2277,6 +2277,7 @@ mod tests {
                 material_diffuse: [1.0; 4],
                 alive,
                 has_custom_buffers: false,
+                lod_ranges: Vec::new(),
             };
         let mesh_infos = vec![
             info(true, 3, crate::common::AlphaMode::Opaque), // 0 near
@@ -2403,6 +2404,7 @@ mod device_runtime_tests {
             name: "quad".to_string(),
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
+            lods: Vec::new(),
             material_index: 0,
             radius: 2.0,
             center: [0.0, 0.0, -5.0],
@@ -2614,6 +2616,7 @@ mod device_runtime_tests {
             name: "quad".to_string(),
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
+            lods: Vec::new(),
             material_index: 0,
             radius: 2.0,
             center: [0.0, 0.0, -5.0],
