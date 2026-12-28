@@ -938,7 +938,7 @@ impl VulkanState {
         let render_pass =
             create_main_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
         let overlay_render_pass =
-            create_overlay_render_pass(&device, color_format, depth_format, msaa_samples, hdr_target)?;
+            create_overlay_render_pass(&device, color_format, depth_format, hdr_target)?;
         // With an HDR target each frame-in-flight slot owns its own offscreen
         // target + framebuffer (B-145); otherwise each swapchain image is a target.
         let mut framebuffers = Vec::new();
@@ -958,9 +958,9 @@ impl VulkanState {
                     &device,
                     overlay_render_pass,
                     &[hdr_color_view[i]],
-                    msaa_color_view[i],
-                    depth_view[i],
-                    ssr_depth_resolve_view[i],
+                    None,
+                    ssr_depth_resolve_view[i].unwrap_or(depth_view[i]),
+                    None,
                     swapchain_extent,
                 )?);
             }
@@ -978,9 +978,9 @@ impl VulkanState {
                 &device,
                 overlay_render_pass,
                 &swapchain_image_views,
-                msaa_color_view[0],
-                depth_view[0],
-                ssr_depth_resolve_view[0],
+                None,
+                ssr_depth_resolve_view[0].unwrap_or(depth_view[0]),
+                None,
                 swapchain_extent,
             )?;
         }
@@ -1255,7 +1255,7 @@ impl VulkanState {
             overlay_depth_line_pipeline,
             overlay_xray_line_pipeline,
             overlay_xray_tri_pipeline,
-        ) = create_overlay_pipelines(&device, overlay_render_pass, msaa_samples)?;
+        ) = create_overlay_pipelines(&device, overlay_render_pass, vk::SampleCountFlags::TYPE_1)?;
         let overlay_byte_cap =
             (INITIAL_OVERLAY_VERTEX_CAP * std::mem::size_of::<OverlayVertex>()) as vk::DeviceSize;
         let mut overlay_vertex_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -2536,9 +2536,9 @@ impl VulkanState {
                     &self.device,
                     self.overlay_render_pass,
                     &[self.hdr_color_view[i]],
-                    self.msaa_color_view[i],
-                    self.depth_view[i],
-                    self.ssr_depth_resolve_view[i],
+                    None,
+                    self.ssr_depth_resolve_view[i].unwrap_or(self.depth_view[i]),
+                    None,
                     self.swapchain_extent,
                 )?);
             }
@@ -2556,9 +2556,9 @@ impl VulkanState {
                 &self.device,
                 self.overlay_render_pass,
                 &self.swapchain_image_views,
-                self.msaa_color_view[0],
-                self.depth_view[0],
-                self.ssr_depth_resolve_view[0],
+                None,
+                self.ssr_depth_resolve_view[0].unwrap_or(self.depth_view[0]),
+                None,
                 self.swapchain_extent,
             )?;
         }
