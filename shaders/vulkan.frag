@@ -687,18 +687,30 @@ vec3 reconstructWorld(vec2 uv, float depth) {
     return world.xyz / max(world.w, 1e-5);
 }
 
-vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
+vec3 traceScreenSpaceReflection(vec3 origin, vec3 N, vec3 R, vec3 fallback) {
     if (ubo.reflectionParams.w < 0.5) {
         return fallback;
     }
 
     mat4 viewProj = vulkanClipMatrix() * ubo.projection * ubo.view;
+    vec2 originUv = vec2(0.0);
+    float originDepth = 0.0;
+    bool hasOriginUv = projectWorldToUv(origin, viewProj, originUv, originDepth);
+
+    // Offset ray origin along the surface normal so grazing rays clear the originating plane.
+    float camDist = length(origin - ubo.cameraPos.xyz);
+    float normalBias = max(0.02, camDist * 0.004);
+    vec3 pos = origin + N * normalBias + R * max(0.05, normalBias);
+    vec3 prevPos = pos;
+
     float stepLen = 0.18;
-    vec3 pos = origin + R * 0.08;
+    const float depthBias = 0.0005;
+    const float minUvDist = 0.012;
     vec3 hitColor = fallback;
     float hitWeight = 0.0;
 
     for (int i = 0; i < 24; ++i) {
+        prevPos = pos;
         pos += R * stepLen;
         stepLen *= 1.12;
 
@@ -708,20 +720,54 @@ vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
             break;
         }
 
+        if (i < 2 && hasOriginUv && length(uv - originUv) < minUvDist) {
+            continue;
+        }
+
         float sceneDepth = texture(sceneHistoryDepth, uv).r;
         if (sceneDepth >= 0.9995) {
             continue;
         }
-        if (rayDepth + 0.0015 < sceneDepth) {
+        // In Vulkan [0=near, 1=far], a ray is behind a surface when rayDepth > sceneDepth.
+        if (rayDepth < sceneDepth + depthBias) {
             continue;
         }
 
-        vec3 scenePos = reconstructWorld(uv, sceneDepth);
-        float delta = length(pos - scenePos);
-        if (delta < 0.65 + float(i) * 0.04) {
-            vec2 edge = min(uv, 1.0 - uv);
+        // Binary refinement between prevPos (in front) and pos (behind).
+        vec3 lo = prevPos;
+        vec3 hi = pos;
+        vec2 hitUv = uv;
+        float hitRayDepth = rayDepth;
+        float hitSceneDepth = sceneDepth;
+        for (int b = 0; b < 4; ++b) {
+            vec3 mid = 0.5 * (lo + hi);
+            vec2 midUv;
+            float midRayDepth;
+            if (!projectWorldToUv(mid, viewProj, midUv, midRayDepth)) {
+                break;
+            }
+            float midSceneDepth = texture(sceneHistoryDepth, midUv).r;
+            if (midSceneDepth < 0.9995 && midRayDepth >= midSceneDepth + depthBias) {
+                hi = mid;
+                hitUv = midUv;
+                hitRayDepth = midRayDepth;
+                hitSceneDepth = midSceneDepth;
+            } else {
+                lo = mid;
+            }
+        }
+
+        if (hasOriginUv && length(hitUv - originUv) < minUvDist) {
+            continue;
+        }
+
+        vec3 scenePos = reconstructWorld(hitUv, hitSceneDepth);
+        float delta = length(hi - scenePos);
+        float maxThickness = clamp(stepLen * 0.75, 0.04, 0.35);
+        if (delta < maxThickness && hitRayDepth >= hitSceneDepth + depthBias) {
+            vec2 edge = min(hitUv, 1.0 - hitUv);
             float edgeFade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-            hitColor = texture(sceneHistoryColor, uv).rgb;
+            hitColor = texture(sceneHistoryColor, hitUv).rgb;
             hitWeight = edgeFade;
             break;
         }
@@ -1046,7 +1092,7 @@ void main() {
         // Screen-space scene hits replace the environment on smooth surfaces.
         float ssrWeight = (1.0 - roughness) * (1.0 - roughness);
         if (ssrWeight > 0.02) {
-            reflected = mix(env, traceScreenSpaceReflection(fragWorldPos, R, env), ssrWeight);
+            reflected = mix(env, traceScreenSpaceReflection(fragWorldPos, N, R, env), ssrWeight);
         }
         // Baked probe radiance takes over from SSR as roughness rises.
         if (ubo.probePosition.w > 0.0) {
