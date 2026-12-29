@@ -363,6 +363,30 @@ pub fn create_buffer_init(
     buffer
 }
 
+/// Transform an axis-aligned bounding box by `mat` and return the tight enclosing world AABB.
+#[inline]
+#[must_use]
+fn transform_aabb(min: Vec3, max: Vec3, mat: Mat4) -> (Vec3, Vec3) {
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+    ];
+    let mut out_min = Vec3::splat(f32::INFINITY);
+    let mut out_max = Vec3::splat(f32::NEG_INFINITY);
+    for c in corners {
+        let p = mat.transform_point3(c);
+        out_min = out_min.min(p);
+        out_max = out_max.max(p);
+    }
+    (out_min, out_max)
+}
+
 /// GPU resources backing one mesh slot in [`super::WebGpuBackend`].
 pub struct WebGpuMeshSlot {
     pub vertex_buffer: wgpu::Buffer,
@@ -373,6 +397,9 @@ pub struct WebGpuMeshSlot {
     pub instance_count: u32,
     pub model: Mat4,
     pub normal_cols: [[f32; 4]; 3],
+    pub local_aabb_min: Vec3,
+    pub local_aabb_max: Vec3,
+    instance_bounds: Option<(Vec3, Vec3)>,
     pub alive: bool,
 }
 
@@ -399,6 +426,18 @@ impl WebGpuMeshSlot {
         }
 
         let pbr_verts: Vec<VertexPbr> = generate_pbr_vertices(&mesh.vertices, &indices);
+        let (local_aabb_min, local_aabb_max) = if mesh.vertices.is_empty() {
+            (Vec3::ZERO, Vec3::ZERO)
+        } else {
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for v in &mesh.vertices {
+                let p = Vec3::from_array(v.position);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+            (bmin, bmax)
+        };
         let vertex_buffer = create_buffer_init(
             device,
             queue,
@@ -431,8 +470,25 @@ impl WebGpuMeshSlot {
             instance_count: 1,
             model,
             normal_cols,
+            local_aabb_min,
+            local_aabb_max,
+            instance_bounds: None,
             alive: true,
         })
+    }
+
+    /// Compute the world-space `(aabb_min, aabb_max, sphere_center, sphere_radius)` enclosing
+    /// this mesh (expanded across all instance transforms when instanced).
+    #[inline]
+    #[must_use]
+    pub fn world_bounds(&self) -> (Vec3, Vec3, Vec3, f32) {
+        let (base_min, base_max) = self
+            .instance_bounds
+            .unwrap_or((self.local_aabb_min, self.local_aabb_max));
+        let (world_min, world_max) = transform_aabb(base_min, base_max, self.model);
+        let center = 0.5 * (world_min + world_max);
+        let radius = (world_max - center).length();
+        (world_min, world_max, center, radius)
     }
 
     /// Replace per-instance model transforms (`&[]` resets to single identity instance).
@@ -452,7 +508,15 @@ impl WebGpuMeshSlot {
                 wgpu::BufferUsages::VERTEX,
             );
             self.instance_count = 1;
+            self.instance_bounds = None;
             return;
+        }
+        let mut union_min = Vec3::splat(f32::INFINITY);
+        let mut union_max = Vec3::splat(f32::NEG_INFINITY);
+        for m in transforms {
+            let (imin, imax) = transform_aabb(self.local_aabb_min, self.local_aabb_max, *m);
+            union_min = union_min.min(imin);
+            union_max = union_max.max(imax);
         }
         let mats: Vec<[[f32; 4]; 4]> = transforms.iter().map(|m| m.to_cols_array_2d()).collect();
         self.instance_buffer = create_buffer_init(
@@ -463,6 +527,7 @@ impl WebGpuMeshSlot {
             wgpu::BufferUsages::VERTEX,
         );
         self.instance_count = mats.len() as u32;
+        self.instance_bounds = Some((union_min, union_max));
     }
 }
 

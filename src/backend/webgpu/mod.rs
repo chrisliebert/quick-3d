@@ -519,8 +519,11 @@ impl WebGpuBackend {
     ) -> Result<Self, RendererError> {
         let msaa_samples = capabilities.clamp_msaa_samples(config.msaa_samples);
         let sampler_config = SamplerConfig::default();
+        let cube_array_supported = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES);
 
-        let pipeline_cache = LitPipelineCache::new(&device);
         let frame_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quick3d-webgpu-frame-ubo"),
             size: std::mem::size_of::<WebGpuFrameUniforms>() as u64,
@@ -529,6 +532,17 @@ impl WebGpuBackend {
         });
         let min_align = device.limits().min_uniform_buffer_offset_alignment;
         let draw_ring = DrawUniformRing::new(&device, min_align, 64);
+
+        let lighting = WebGpuLightingSystem::new(
+            &device,
+            &queue,
+            &capabilities,
+            cube_array_supported,
+            &frame_uniform_buffer,
+            &draw_ring.buffer,
+        );
+        let pipeline_cache =
+            LitPipelineCache::new(&device, lighting.local_cube_array_view.is_some());
 
         let white_tex = WebGpuTextureSlot::solid_1x1(
             &device,
@@ -559,13 +573,6 @@ impl WebGpuBackend {
             &skybox_sampler,
         );
 
-        let lighting = WebGpuLightingSystem::new(
-            &device,
-            &queue,
-            &capabilities,
-            &frame_uniform_buffer,
-            &draw_ring.buffer,
-        );
         let skybox = SkyboxResources::new(&device, &queue);
         let skybox_bind_group = skybox.create_bind_group(
             &device,
@@ -890,7 +897,9 @@ impl WebGpuBackend {
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&lighting.local_cube_array_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        lighting.local_shadow_binding_view(),
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
@@ -1496,12 +1505,16 @@ impl WebGpuBackend {
                 cull_backface: key.cull_backface,
                 alpha_blend: key.alpha_blend,
             });
-            let center = slot.model.w_axis.truncate();
-            let extent = 100.0f32;
+            let (world_min, world_max, sphere_center, sphere_radius) = slot.world_bounds();
             cull_objects.push(GpuCullObject {
-                sphere_center_radius: [center.x, center.y, center.z, 0.0],
-                aabb_min: [center.x - extent, center.y - extent, center.z - extent, 0.0],
-                aabb_max: [center.x + extent, center.y + extent, center.z + extent, 0.0],
+                sphere_center_radius: [
+                    sphere_center.x,
+                    sphere_center.y,
+                    sphere_center.z,
+                    sphere_radius,
+                ],
+                aabb_min: [world_min.x, world_min.y, world_min.z, 0.0],
+                aabb_max: [world_max.x, world_max.y, world_max.z, 0.0],
                 cmd0: [slot.index_count, slot.instance_count, 0, 0],
                 cmd1: [0, 0, 0, 0],
             });
@@ -1802,6 +1815,19 @@ impl WebGpuBackend {
             }
         }
 
+        // Apply SSAO to the opaque HDR buffer *before* OIT transparencies and additive/emissive
+        // particles are composited so neither is darkened by SSAO (matching Vulkan's render order).
+        if sc == 1 && (use_oit || particle_step.is_some()) {
+            self.post.encode_pre_transparency_ssao(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.attachments.depth_view,
+                true,
+                Mat4::from_cols_array_2d(&camera.projection_matrix),
+            );
+        }
+
         // Weighted blended OIT accumulation + fullscreen resolve pass (non-MSAA).
         if use_oit {
             {
@@ -1940,10 +1966,12 @@ impl WebGpuBackend {
                 &self.attachments.depth_view,
                 w,
                 h,
+                Mat4::from_cols_array_2d(&camera.projection_matrix),
+                Mat4::from_cols_array_2d(&camera.modelview_matrix),
             );
         } else {
             self.ssr_history.valid = false;
-            self.gpu_cull.hiz_valid = false;
+            self.gpu_cull.invalidate_hiz();
         }
 
         // For MSAA paths, composite overlays into the HDR MSAA target before post-processing.
@@ -2278,7 +2306,7 @@ impl RendererBackend for WebGpuBackend {
             surface.configure(&self.device, cfg);
         }
         self.post.ensure_size(&self.device, w, h);
-        self.gpu_cull.hiz_valid = false;
+        self.gpu_cull.invalidate_hiz();
         self.attachments =
             FrameAttachments::new(&self.device, w, h, self.msaa_samples, HDR_COLOR_FORMAT);
         Ok(true)
@@ -2989,7 +3017,7 @@ impl RendererBackend for WebGpuBackend {
     fn set_hiz_culling_enabled(&mut self, enabled: bool) {
         self.gpu_cull.hiz_culling_enabled = enabled;
         if !enabled {
-            self.gpu_cull.hiz_valid = false;
+            self.gpu_cull.invalidate_hiz();
         }
     }
 
@@ -3178,7 +3206,7 @@ impl RendererBackend for WebGpuBackend {
         self.lighting.shadow_dirty = true;
         self.ssr_history.valid = false;
         self.post.reset_history();
-        self.gpu_cull.hiz_valid = false;
+        self.gpu_cull.invalidate_hiz();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

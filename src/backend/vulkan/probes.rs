@@ -15,13 +15,15 @@ pub(crate) struct ReflectionProbe {
 }
 
 /// Face order matches Vulkan cubemap layers: +X, -X, +Y, -Y, +Z, -Z.
+/// `up` is negated relative to the raw cubemap table to cancel the
+/// `vulkan_clip_matrix()` Y-flip applied when rendering each face (B-195).
 pub(crate) const PROBE_FACE_DIRS: [(Vec3, Vec3); 6] = [
-    (Vec3::X, Vec3::NEG_Y),
-    (Vec3::NEG_X, Vec3::NEG_Y),
-    (Vec3::Y, Vec3::Z),
-    (Vec3::NEG_Y, Vec3::NEG_Z),
-    (Vec3::Z, Vec3::NEG_Y),
-    (Vec3::NEG_Z, Vec3::NEG_Y),
+    (Vec3::X, Vec3::Y),
+    (Vec3::NEG_X, Vec3::Y),
+    (Vec3::Y, Vec3::NEG_Z),
+    (Vec3::NEG_Y, Vec3::Z),
+    (Vec3::Z, Vec3::Y),
+    (Vec3::NEG_Z, Vec3::Y),
 ];
 
 /// Resolution of each baked probe cubemap face.
@@ -68,7 +70,6 @@ impl VulkanState {
         }
         self.ensure_probe_resources(shader)?;
 
-        let cmd = begin_single_time_commands(&self.device, self.command_pool)?;
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -100,20 +101,13 @@ impl VulkanState {
         let probe_bounds = scene_graph.compute_scene_bounds();
         let _ = camera;
         let frame = self.current_frame;
-        unsafe {
-            self.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.probe_pipeline,
-            );
-            self.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            self.device.cmd_set_scissor(cmd, 0, &[scissor]);
-        }
         for probe_idx in 0..probe_count {
             let probe_pos = self.reflection_probes[probe_idx].position;
             for (face, (forward, up)) in PROBE_FACE_DIRS.iter().enumerate() {
                 let face_camera = probe_face_camera(probe_pos, *forward, *up);
                 // Frame uniforms: reuse the frame UBO scratch of the current frame slot.
+                // Submit & wait per face below so the GPU reads this face's uniforms before
+                // the CPU overwrites frame_ubo_mapped[frame] for the next face (B-195).
                 let mut dir_lights =
                     [DirectionalLightUniforms::default(); MAX_DIRECTIONAL_LIGHTS];
                 let (dir_light_count, primary_dir_idx, primary_dir) =
@@ -166,6 +160,16 @@ impl VulkanState {
                         std::mem::size_of::<FrameUniforms>(),
                     );
                 }
+                let cmd = begin_single_time_commands(&self.device, self.command_pool)?;
+                unsafe {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.probe_pipeline,
+                    );
+                    self.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                    self.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                }
                 let rp_begin = vk::RenderPassBeginInfo::default()
                     .render_pass(self.probe_render_pass)
                     .framebuffer(self.probe_framebuffers[face])
@@ -193,12 +197,13 @@ impl VulkanState {
                     base_array_layer: 0,
                     layer_count: 1,
                 };
+                // Transition only this face's layer so previous faces are preserved (B-195).
                 let cube_range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
                     level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 6,
+                    base_array_layer: face as u32,
+                    layer_count: 1,
                 };
                 let probe_image = self.reflection_probes[probe_idx].cubemap.image;
                 let barriers = [
@@ -289,10 +294,15 @@ impl VulkanState {
                         &restore,
                     );
                 }
+                end_single_time_commands(
+                    &self.device,
+                    self.command_pool,
+                    self.graphics_queue,
+                    cmd,
+                )?;
             }
             self.reflection_probes[probe_idx].baked = true;
         }
-        end_single_time_commands(&self.device, self.command_pool, self.graphics_queue, cmd)?;
         self.write_probe_descriptor();
         Ok(())
     }

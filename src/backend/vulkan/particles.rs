@@ -5,7 +5,7 @@ use ash::vk;
 use glam::Mat4;
 
 use super::swapchain::create_buffer;
-use super::{create_shader_module, MAX_FRAMES_IN_FLIGHT};
+use super::{create_shader_module, vulkan_clip_matrix, MAX_FRAMES_IN_FLIGHT};
 use crate::camera::Camera;
 use crate::particles::{
     GpuParticle, GpuParticleComputeUniforms, GpuParticleEmitter, GpuParticleViewUniforms,
@@ -626,7 +626,7 @@ impl VulkanParticleResources {
             first_vertex: 0,
             first_instance: 0,
         };
-        let proj = Mat4::from_cols_array_2d(&camera.projection_matrix);
+        let proj = vulkan_clip_matrix() * Mat4::from_cols_array_2d(&camera.projection_matrix);
         let view = Mat4::from_cols_array_2d(&camera.modelview_matrix);
         let vp = proj * view;
         let has_ribbon = self

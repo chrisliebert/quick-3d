@@ -750,18 +750,21 @@ struct PostTargets {
     ssao_view: wgpu::TextureView,
     bloom_mips: [(u32, u32, wgpu::TextureView); MAX_BLOOM_MIPS],
     bloom_scratch: [wgpu::TextureView; MAX_BLOOM_MIPS],
+    ping_a_tex: wgpu::Texture,
     ping_a_view: wgpu::TextureView,
     ping_b_view: wgpu::TextureView,
 }
 
-fn create_hdr_rw_view(
+fn create_hdr_rw_tex_and_view(
     device: &wgpu::Device,
     label: &str,
     w: u32,
     h: u32,
     allow_storage: bool,
-) -> wgpu::TextureView {
-    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::COPY_SRC;
     if allow_storage {
         usage |= wgpu::TextureUsages::STORAGE_BINDING;
     }
@@ -780,7 +783,18 @@ fn create_hdr_rw_view(
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_hdr_rw_view(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+    allow_storage: bool,
+) -> wgpu::TextureView {
+    create_hdr_rw_tex_and_view(device, label, w, h, allow_storage).1
 }
 
 impl PostTargets {
@@ -816,8 +830,8 @@ impl PostTargets {
                 compute_enabled,
             )
         });
-        let ping_a_view =
-            create_hdr_rw_view(device, "quick3d-webgpu-post-ping-a", w, h, compute_enabled);
+        let (ping_a_tex, ping_a_view) =
+            create_hdr_rw_tex_and_view(device, "quick3d-webgpu-post-ping-a", w, h, compute_enabled);
         let ping_b_view =
             create_hdr_rw_view(device, "quick3d-webgpu-post-ping-b", w, h, compute_enabled);
         Self {
@@ -826,6 +840,7 @@ impl PostTargets {
             ssao_view,
             bloom_mips,
             bloom_scratch,
+            ping_a_tex,
             ping_a_view,
             ping_b_view,
         }
@@ -846,6 +861,8 @@ struct ComputePipelines {
     composite_pipe: wgpu::ComputePipeline,
     fog_ubo: wgpu::Buffer,
     composite_ubo: wgpu::Buffer,
+    ssao_apply_fog_ubo: wgpu::Buffer,
+    ssao_apply_composite_ubo: wgpu::Buffer,
     fxaa_bgl: wgpu::BindGroupLayout,
     fxaa_pipe: wgpu::ComputePipeline,
     fxaa_ubo: wgpu::Buffer,
@@ -1080,6 +1097,34 @@ impl ComputePipelines {
             }),
             wgpu::BufferUsages::UNIFORM,
         );
+        // Constant UBOs used exclusively by `encode_pre_transparency_ssao` so it cannot race
+        // with `queue.write_buffer` updates made later in the same frame by `encode`.
+        let ssao_apply_fog_ubo = create_buffer_init(
+            device,
+            queue,
+            "quick3d-webgpu-ssao-apply-fog-ubo",
+            bytemuck::bytes_of(&FogUniforms {
+                inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                camera_pos: [0.0; 4],
+                sun_dir_and_active: [0.0, 1.0, 0.0, 0.0],
+                color_and_density: [0.0; 4],
+                height_and_start: [0.0; 4],
+                height_base_and_aerial: [0.0; 4],
+                horizon_color: [0.0; 4],
+                sun_color: [0.0; 4],
+            }),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let ssao_apply_composite_ubo = create_buffer_init(
+            device,
+            queue,
+            "quick3d-webgpu-ssao-apply-composite-ubo",
+            bytemuck::bytes_of(&PostCompositeUniforms {
+                params: [0.0, 1.0, 0.0, 1.0], // bloom off, SSAO on
+                oit_params: [0.0, 0.0, 1.0, 0.0], // OIT off, tonemap off, exposure 1.0
+            }),
+            wgpu::BufferUsages::UNIFORM,
+        );
 
         // FXAA
         let fxaa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1206,6 +1251,8 @@ impl ComputePipelines {
             composite_pipe,
             fog_ubo,
             composite_ubo,
+            ssao_apply_fog_ubo,
+            ssao_apply_composite_ubo,
             fxaa_bgl,
             fxaa_pipe,
             fxaa_ubo,
@@ -1245,6 +1292,7 @@ pub struct WebGpuPostProcessor {
     blit_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     prev_view_proj: Mat4,
     prev_view_proj_valid: bool,
+    ssao_applied_this_frame: bool,
 }
 
 impl WebGpuPostProcessor {
@@ -1412,7 +1460,182 @@ impl WebGpuPostProcessor {
             blit_pipelines: HashMap::new(),
             prev_view_proj: Mat4::IDENTITY,
             prev_view_proj_valid: false,
+            ssao_applied_this_frame: false,
         }
+    }
+
+    /// Compute half-resolution SSAO from opaque depth and apply it directly to `hdr_target`
+    /// **before** OIT transparencies and additive/emissive particles are composited (matching
+    /// Vulkan's render order so transparent/emissive layers are never darkened by SSAO).
+    ///
+    /// Returns `true` if SSAO was computed and applied this frame; the subsequent `encode`
+    /// call will skip re-applying SSAO while still reporting `stats.ssao_ran = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pre_transparency_ssao(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_view: &wgpu::TextureView,
+        depth_is_single_sample: bool,
+        proj: Mat4,
+    ) -> bool {
+        self.ssao_applied_this_frame = false;
+        let want_ssao = self.settings.is_pass_enabled(WebGpuPostPass::Ssao)
+            && depth_is_single_sample
+            && self.settings.ssao_intensity > 1e-4;
+        if !want_ssao {
+            return false;
+        }
+        let Some(comp) = &self.compute else {
+            return false;
+        };
+        let w = self.hdr_target.width;
+        let h = self.hdr_target.height;
+        let clip_proj = webgpu_clip_matrix() * proj;
+        let inv_proj = clip_proj.inverse();
+        let ssao_w = w.div_ceil(2);
+        let ssao_h = h.div_ceil(2);
+        queue.write_buffer(
+            &comp.ssao_ubo,
+            0,
+            bytemuck::bytes_of(&SsaoUniforms {
+                proj: clip_proj.to_cols_array_2d(),
+                inv_proj: inv_proj.to_cols_array_2d(),
+                params: [
+                    self.settings.ssao_radius,
+                    self.settings.ssao_bias,
+                    self.settings.ssao_intensity,
+                    self.settings.ssao_power,
+                ],
+                kernel: self.ssao_kernel,
+            }),
+        );
+        let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quick3d-webgpu-pre-ssao-bg"),
+            layout: &comp.ssao_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.ssao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: comp.ssao_ubo.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("quick3d-webgpu-pre-ssao-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&comp.ssao_pipe);
+            cpass.set_bind_group(0, &ssao_bg, &[]);
+            cpass.dispatch_workgroups(ssao_w.div_ceil(8), ssao_h.div_ceil(8), 1);
+        }
+
+        let apply_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quick3d-webgpu-pre-ssao-apply-bg"),
+            layout: &comp.composite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.hdr_target.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.ssao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.ping_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: comp.ssao_apply_fog_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: comp.ssao_apply_composite_ubo.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("quick3d-webgpu-pre-ssao-apply-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&comp.composite_pipe);
+            cpass.set_bind_group(0, &apply_bg, &[]);
+            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.targets.ping_a_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.hdr_target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.ssao_applied_this_frame = true;
+        true
     }
 
     /// Whether the adapter supports `float32-filterable` (depth passes always use non-filtering
@@ -1639,11 +1862,15 @@ impl WebGpuPostProcessor {
             &self.dummy_depth_view
         };
 
-        // 1. Half-resolution SSAO compute pass.
-        let want_ssao = self.settings.is_pass_enabled(WebGpuPostPass::Ssao)
+        // 1. Half-resolution SSAO compute pass (skipped if already applied pre-transparency).
+        let ssao_pre_applied = std::mem::take(&mut self.ssao_applied_this_frame);
+        let want_ssao = !ssao_pre_applied
+            && self.settings.is_pass_enabled(WebGpuPostPass::Ssao)
             && depth_is_single_sample
             && self.settings.ssao_intensity > 1e-4;
-        if want_ssao {
+        if ssao_pre_applied {
+            stats.ssao_ran = true;
+        } else if want_ssao {
             let ssao_w = w.div_ceil(2);
             let ssao_h = h.div_ceil(2);
             queue.write_buffer(
@@ -1898,7 +2125,11 @@ impl WebGpuPostProcessor {
                     self.settings.bloom_intensity,
                     active_bloom_mips as f32,
                     if want_bloom { 1.0 } else { 0.0 },
-                    if stats.ssao_ran { 1.0 } else { 0.0 },
+                    if stats.ssao_ran && !ssao_pre_applied {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ],
                 oit_params: [
                     0.0, // OIT already resolved directly onto hdr_target
@@ -1918,11 +2149,13 @@ impl WebGpuPostProcessor {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(if stats.ssao_ran {
-                        &self.targets.ssao_view
-                    } else {
-                        &self.dummy_white_view
-                    }),
+                    resource: wgpu::BindingResource::TextureView(
+                        if stats.ssao_ran && !ssao_pre_applied {
+                            &self.targets.ssao_view
+                        } else {
+                            &self.dummy_white_view
+                        },
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

@@ -552,6 +552,8 @@ pub struct WebGpuGpuCullSystem {
     hiz_height: u32,
     hiz_mip_count: u32,
     pub hiz_valid: bool,
+    prev_vp: Mat4,
+    pub prev_vp_valid: bool,
 }
 
 impl WebGpuGpuCullSystem {
@@ -778,7 +780,16 @@ impl WebGpuGpuCullSystem {
             hiz_height: 1,
             hiz_mip_count,
             hiz_valid: false,
+            prev_vp: Mat4::IDENTITY,
+            prev_vp_valid: false,
         }
+    }
+
+    /// Invalidate both the Hi-Z pyramid and its previous-frame view-projection matrix.
+    #[inline]
+    pub fn invalidate_hiz(&mut self) {
+        self.hiz_valid = false;
+        self.prev_vp_valid = false;
     }
 
     pub fn is_active(&self) -> bool {
@@ -796,7 +807,7 @@ impl WebGpuGpuCullSystem {
             self.hiz_width = w;
             self.hiz_height = h;
             self.hiz_mip_count = count;
-            self.hiz_valid = false;
+            self.invalidate_hiz();
         }
     }
 
@@ -851,9 +862,14 @@ impl WebGpuGpuCullSystem {
         queue.write_buffer(&self.draw_counts_buf, 0, bytemuck::cast_slice(&[0u32; 4]));
 
         let vp = webgpu_clip_matrix() * proj * view;
-        let use_hiz = self.hiz_culling_enabled && self.hiz_valid;
+        let use_hiz = self.hiz_culling_enabled && self.hiz_valid && self.prev_vp_valid;
+        let hiz_vp = if self.prev_vp_valid {
+            self.prev_vp
+        } else {
+            vp
+        };
         let ubo = CullUniforms {
-            view_proj: vp.to_cols_array_2d(),
+            view_proj: hiz_vp.to_cols_array_2d(),
             frustum_planes: extract_frustum_planes_webgpu(vp),
             hiz_params: [
                 self.hiz_width as f32,
@@ -914,9 +930,11 @@ impl WebGpuGpuCullSystem {
         depth_view: &wgpu::TextureView,
         width: u32,
         height: u32,
+        proj: Mat4,
+        view: Mat4,
     ) {
         if !self.hiz_culling_enabled || !self.compute_supported {
-            self.hiz_valid = false;
+            self.invalidate_hiz();
             return;
         }
         if self.hiz_bgl.is_none() || self.hiz_pipe.is_none() {
@@ -982,6 +1000,8 @@ impl WebGpuGpuCullSystem {
             src_h = dst_h;
         }
         self.hiz_valid = true;
+        self.prev_vp = webgpu_clip_matrix() * proj * view;
+        self.prev_vp_valid = true;
     }
 
     #[inline]

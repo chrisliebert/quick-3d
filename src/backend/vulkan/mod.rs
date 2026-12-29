@@ -257,7 +257,7 @@ pub(crate) struct VulkanState {
     /// Runtime toggle + per-frame instance buffers for automatic GPU instancing (B-095).
     auto_instancing_enabled: bool,
     auto_instance_buffers: [(vk::Buffer, vk::DeviceMemory, *mut u8); MAX_FRAMES_IN_FLIGHT],
-    auto_instance_capacity: usize,
+    auto_instance_capacity: [usize; MAX_FRAMES_IN_FLIGHT],
     /// GPU compute frustum culling & multi-draw indirect state (B-143).
     draw_indirect_count_supported: bool,
     multi_draw_indirect_supported: bool,
@@ -2086,7 +2086,7 @@ impl VulkanState {
                     vk::DeviceMemory::null(),
                     std::ptr::null_mut(),
                 ); MAX_FRAMES_IN_FLIGHT],
-                auto_instance_capacity: 0,
+                auto_instance_capacity: [0; MAX_FRAMES_IN_FLIGHT],
                 draw_indirect_count_supported,
                 multi_draw_indirect_supported,
                 draw_indirect_first_instance_supported,
@@ -3666,7 +3666,9 @@ impl VulkanState {
         let mut cur_local_shadow_ds = false;
         let mut last_local_morph_offset = 0u32;
         for &slot in light_slots {
-            let light = match self.light_table.get(slot) {
+            // `slot` is the packed index among live lights (matching FrameUniforms.local_shadows
+            // and the packed LightBuffer SSBO, B-196).
+            let light = match self.light_table.lights.iter().flatten().nth(slot) {
                 Some(l) => l,
                 None => continue,
             };
@@ -4920,16 +4922,18 @@ impl VulkanState {
                 && self.local_lights_enabled
                 && !self.local_shadow_framebuffers[frame].is_empty()
             {
+                // Use packed indices among live lights to match FrameUniforms.local_shadows
+                // and LightBuffer (B-196).
                 self.light_table
                     .lights
                     .iter()
+                    .flatten()
                     .enumerate()
-                    .filter_map(|(slot, l)| {
-                        l.as_ref()
-                            .filter(|lt| matches!(lt.kind, LightType::Point | LightType::Spot))
-                            .map(|_| slot)
+                    .filter_map(|(slot, lt)| {
+                        (slot < MAX_LOCAL_SHADOW_LIGHTS
+                            && matches!(lt.kind, LightType::Point | LightType::Spot))
+                        .then_some(slot)
                     })
-                    .take(MAX_LOCAL_SHADOW_LIGHTS)
                     .collect()
             } else {
                 Vec::new()

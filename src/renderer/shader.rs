@@ -310,19 +310,28 @@ impl<V> Default for ShaderPermutationCache<V> {
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn shader_default(display: u64) -> u64 {
-    if crate::ffi_handles::with::<crate::display::Display, _>(
-        display,
-        crate::ffi_handles::DISPLAY,
-        |_| (),
-    )
-    .is_none()
-    {
-        return 0;
-    }
-    match Shader::default_vulkan() {
-        Ok(s) => crate::ffi_handles::insert(crate::ffi_handles::SHADER, s),
-        Err(e) => panic!("Unable to load default Vulkan shader: {:?}", e),
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if crate::ffi_handles::with::<crate::display::Display, _>(
+            display,
+            crate::ffi_handles::DISPLAY,
+            |_| (),
+        )
+        .is_none()
+        {
+            return 0;
+        }
+        match Shader::default_vulkan() {
+            Ok(s) => crate::ffi_handles::insert(crate::ffi_handles::SHADER, s),
+            Err(e) => {
+                eprintln!("quick3d: Unable to load default Vulkan shader: {:?}", e);
+                0
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in shader_default");
+        0
+    })
 }
 
 /// `extern void free_shader(Shader shader);`
@@ -343,32 +352,48 @@ pub unsafe extern "C" fn get_shader_from_dbloader(
     dbloader: u64,
     display: u64,
 ) -> u64 {
-    let Some(shader) = (unsafe {
-        crate::ffi_handles::with::<DBLoader, _>(
-            dbloader,
-            crate::ffi_handles::DB_LOADER,
-            |dbloader| {
-                if crate::ffi_handles::with::<crate::display::Display, _>(
-                    display,
-                    crate::ffi_handles::DISPLAY,
-                    |_| (),
-                )
-                .is_none()
-                {
-                    return None;
-                }
-                let shader_name = crate::cstr_to_string(shader_name_cstr, "shader_name");
-                Some(
-                    Shader::from_dbloader(&shader_name, dbloader)
-                        .expect("Unable to load shader from database"),
-                )
-            },
-        )
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if shader_name_cstr.is_null() {
+            eprintln!("quick3d: get_shader_from_dbloader shader_name pointer must not be null");
+            return 0;
+        }
+        let Some(shader) = (unsafe {
+            crate::ffi_handles::with::<DBLoader, _>(
+                dbloader,
+                crate::ffi_handles::DB_LOADER,
+                |dbloader| {
+                    if crate::ffi_handles::with::<crate::display::Display, _>(
+                        display,
+                        crate::ffi_handles::DISPLAY,
+                        |_| (),
+                    )
+                    .is_none()
+                    {
+                        return None;
+                    }
+                    let shader_name = crate::cstr_to_string(shader_name_cstr, "shader_name");
+                    match Shader::from_dbloader(&shader_name, dbloader) {
+                        Ok(shader) => Some(shader),
+                        Err(e) => {
+                            eprintln!(
+                                "quick3d: Unable to load shader '{}' from database: {:?}",
+                                shader_name, e
+                            );
+                            None
+                        }
+                    }
+                },
+            )
+        })
+        .flatten() else {
+            return 0;
+        };
+        crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in get_shader_from_dbloader");
+        0
     })
-    .flatten() else {
-        return 0;
-    };
-    crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader)
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -381,7 +406,8 @@ pub unsafe extern "C" fn get_shader_from_dbloader(
     _dbloader: u64,
     _display: u64,
 ) -> u64 {
-    panic!("The SQLite feature is not enabled");
+    eprintln!("quick3d: The SQLite feature is not enabled");
+    0
 }
 
 /// `extern Shader get_shader_from_source(const char* vertex, const char* fragment, Display display);`
@@ -394,19 +420,34 @@ pub unsafe extern "C" fn get_shader_from_source(
     fragment_cstr: *const libc::c_char,
     display: u64,
 ) -> u64 {
-    if crate::ffi_handles::with::<crate::display::Display, _>(
-        display,
-        crate::ffi_handles::DISPLAY,
-        |_| (),
-    )
-    .is_none()
-    {
-        return 0;
-    }
-    let vertex = unsafe { crate::cstr_to_string(vertex_cstr, "vertex") };
-    let fragment = unsafe { crate::cstr_to_string(fragment_cstr, "fragment") };
-    let shader = Shader::from_source(&vertex, &fragment).expect("Unable to create shader");
-    crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if vertex_cstr.is_null() || fragment_cstr.is_null() {
+            eprintln!("quick3d: get_shader_from_source source pointer must not be null");
+            return 0;
+        }
+        if crate::ffi_handles::with::<crate::display::Display, _>(
+            display,
+            crate::ffi_handles::DISPLAY,
+            |_| (),
+        )
+        .is_none()
+        {
+            return 0;
+        }
+        let vertex = unsafe { crate::cstr_to_string(vertex_cstr, "vertex") };
+        let fragment = unsafe { crate::cstr_to_string(fragment_cstr, "fragment") };
+        match Shader::from_source(&vertex, &fragment) {
+            Ok(shader) => crate::ffi_handles::insert(crate::ffi_handles::SHADER, shader),
+            Err(e) => {
+                eprintln!("quick3d: Unable to create shader: {:?}", e);
+                0
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in get_shader_from_source");
+        0
+    })
 }
 
 /// `extern bool shader_source_is_valid(const char* vertex, const char* fragment, Display display);`
@@ -419,20 +460,26 @@ pub unsafe extern "C" fn shader_source_is_valid(
     fragment_cstr: *const libc::c_char,
     display: u64,
 ) -> bool {
-    if vertex_cstr.is_null()
-        || fragment_cstr.is_null()
-        || crate::ffi_handles::with::<crate::display::Display, _>(
-            display,
-            crate::ffi_handles::DISPLAY,
-            |_| (),
-        )
-        .is_none()
-    {
-        return false;
-    }
-    let vertex = unsafe { std::ffi::CStr::from_ptr(vertex_cstr).to_string_lossy() };
-    let fragment = unsafe { std::ffi::CStr::from_ptr(fragment_cstr).to_string_lossy() };
-    Shader::from_source(&vertex, &fragment).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if vertex_cstr.is_null()
+            || fragment_cstr.is_null()
+            || crate::ffi_handles::with::<crate::display::Display, _>(
+                display,
+                crate::ffi_handles::DISPLAY,
+                |_| (),
+            )
+            .is_none()
+        {
+            return false;
+        }
+        let vertex = unsafe { std::ffi::CStr::from_ptr(vertex_cstr).to_string_lossy() };
+        let fragment = unsafe { std::ffi::CStr::from_ptr(fragment_cstr).to_string_lossy() };
+        Shader::from_source(&vertex, &fragment).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in shader_source_is_valid");
+        false
+    })
 }
 
 #[cfg(test)]

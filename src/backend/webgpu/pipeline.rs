@@ -51,7 +51,14 @@ pub struct LitPipelineCache {
 
 impl LitPipelineCache {
     /// Build bind group layouts, pipeline layout, and compile the core lit WGSL modules.
-    pub fn new(device: &wgpu::Device) -> Self {
+    ///
+    /// When `cube_array_supported` is `false` (downlevel/WebGL2 adapters missing
+    /// `DownlevelFlags::CUBE_ARRAY_TEXTURES` or local-shadow capacity `0`), `@group(2) @binding(8)`
+    /// uses a `Cube` view dimension instead of `CubeArray`.
+    /// Note: `shaders/wgsl/vulkan.frag.wgsl` currently declares `texture_depth_cube_array` and
+    /// 7 read-only storage buffers; a full UBO-only, non-`CubeArray` downlevel WebGL2 fragment
+    /// shader variant requires a separate follow-up task.
+    pub fn new(device: &wgpu::Device, cube_array_supported: bool) -> Self {
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("quick3d-webgpu-frame-bgl"),
             entries: &[
@@ -222,13 +229,17 @@ impl LitPipelineCache {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
-                // @binding(8): local-light Depth32Float cube array
+                // @binding(8): local-light Depth32Float cube array (falls back to Cube on downlevel)
                 wgpu::BindGroupLayoutEntry {
                     binding: 8,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::CubeArray,
+                        view_dimension: if cube_array_supported {
+                            wgpu::TextureViewDimension::CubeArray
+                        } else {
+                            wgpu::TextureViewDimension::Cube
+                        },
                         multisampled: false,
                     },
                     count: None,

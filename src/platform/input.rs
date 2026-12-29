@@ -775,19 +775,29 @@ pub extern "C" fn console_is_closed(handle: u64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn read_console_buffer(handle: u64) -> *mut libc::c_char {
-    crate::ffi_handles::with::<ConsoleInput, _>(
-        handle,
-        crate::ffi_handles::CONSOLE_INPUT,
-        |console| {
-            let mut mutex = console.buffer.lock().unwrap_or_else(|e| e.into_inner());
-            let retval = std::mem::take(&mut *mutex);
-            match CString::new(retval) {
-                Ok(s) => s.into_raw(),
-                Err(e) => panic!("Unable to read console buffer: {:?}", e),
-            }
-        },
-    )
-    .unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::with::<ConsoleInput, _>(
+            handle,
+            crate::ffi_handles::CONSOLE_INPUT,
+            |console| {
+                let mut mutex = console.buffer.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retval = std::mem::take(&mut *mutex);
+                retval.retain(|c| c != '\0');
+                match CString::new(retval) {
+                    Ok(s) => s.into_raw(),
+                    Err(e) => {
+                        eprintln!("quick3d: Unable to read console buffer: {:?}", e);
+                        std::ptr::null_mut()
+                    }
+                }
+            },
+        )
+        .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in read_console_buffer");
+        std::ptr::null_mut()
+    })
 }
 
 /// `extern void free_console_buffer(char* buffer);`

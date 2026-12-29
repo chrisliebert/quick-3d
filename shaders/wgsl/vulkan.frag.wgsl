@@ -340,7 +340,8 @@ fn spot_local_shadow(slot: i32, world_pos: vec3<f32>) -> f32 {
         return 0.0;
     }
     let s = ndc.x * 0.5 + 0.5;
-    let t = ndc.y * 0.5 + 0.5;
+    // WebGPU NDC is +Y up while texture UV v=0 is at the top of the depth attachment.
+    let t = 0.5 - ndc.y * 0.5;
     let layer = i32(ls.params.x + 0.5);
     let ref_depth = clamp(ndc.z - 0.002, 0.0, 1.0);
     let dims = max(f32(textureDimensions(local_shadow_cubes, 0).x), 1.0);
