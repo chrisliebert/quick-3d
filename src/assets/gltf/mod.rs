@@ -225,7 +225,16 @@ fn gltf_buffer_data(doc: &gltf::Gltf) -> Result<Vec<Vec<u8>>, String> {
 #[cfg(feature = "format-gltf")]
 fn decode_gltf_data_uri(uri: &str) -> Option<Vec<u8>> {
     let (header, payload) = uri.split_once(',')?;
-    let payload: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let stripped: Vec<u8>;
+    let payload_bytes: &[u8] = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        stripped = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        &stripped
+    } else {
+        payload.as_bytes()
+    };
     let alphabet = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
         b'a'..=b'z' => Some(c - b'a' + 26),
@@ -235,9 +244,9 @@ fn decode_gltf_data_uri(uri: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     if header.ends_with(";base64") {
-        let mut out = Vec::with_capacity(payload.len() / 4 * 3);
+        let mut out = Vec::with_capacity(payload_bytes.len() / 4 * 3);
         let mut chunk = [0u8; 4];
-        for group in payload.as_bytes().chunks(4) {
+        for group in payload_bytes.chunks(4) {
             let mut padding = 0;
             for (i, c) in group.iter().enumerate() {
                 if *c == b'=' {
@@ -265,7 +274,7 @@ fn decode_gltf_data_uri(uri: &str) -> Option<Vec<u8>> {
         }
         Some(out)
     } else {
-        let bytes = payload.as_bytes();
+        let bytes = payload_bytes;
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
@@ -385,8 +394,8 @@ fn read_gltf_primitive(
     };
     let positions: Vec<[f32; 3]> = pos_iter.collect();
     let texcoords: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
-        Some(gltf::mesh::util::ReadTexCoords::F32(coords)) => coords.collect(),
-        _ => vec![[0.0; 2]; positions.len()],
+        Some(coords) => coords.into_f32().collect(),
+        None => vec![[0.0; 2]; positions.len()],
     };
     let normals: Vec<[f32; 3]> = reader
         .read_normals()
@@ -594,7 +603,9 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
         let mut out = SceneGraphNode::new(gltf_node_name(&node));
         gltf_node_transform(&node, &mut out);
         let node_id = graph.add_child(parent_id, out);
-        nodes[node.index()] = Some(node_id);
+        if let Some(slot) = nodes.get_mut(node.index()) {
+            *slot = Some(node_id);
+        }
         let skin_info = node.skin().and_then(|s| {
             let idx = s.index();
             skin_joint_counts.get(idx).map(|&count| (idx, count))
@@ -689,12 +700,16 @@ fn build_gltf_model(doc: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<GltfModel, 
                 let mut flags = vec![false; doc.nodes().count()];
                 for node in doc.nodes() {
                     for child in node.children() {
-                        flags[child.index()] = true;
+                        if let Some(flag) = flags.get_mut(child.index()) {
+                            *flag = true;
+                        }
                     }
                 }
                 flags
             };
-            doc.nodes().filter(|n| !has_parent[n.index()]).collect()
+            doc.nodes()
+                .filter(|n| !has_parent.get(n.index()).copied().unwrap_or(false))
+                .collect()
         }
     };
     for node in scene_roots {

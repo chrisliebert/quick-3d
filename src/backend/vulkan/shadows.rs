@@ -435,16 +435,14 @@ pub(super) fn create_shadow_render_pass(
             .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
             .src_access_mask(vk::AccessFlags::SHADER_READ)
-            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
             .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
     ];
 
     let info = vk::RenderPassCreateInfo::default()

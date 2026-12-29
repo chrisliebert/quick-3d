@@ -137,15 +137,19 @@ impl VulkanState {
         frame: usize,
         count: usize,
     ) -> Result<*mut InstanceData, RendererError> {
-        if count <= self.auto_instance_capacity {
+        if count <= self.auto_instance_capacity[frame] {
             return Ok(self.auto_instance_buffers[frame].2 as *mut InstanceData);
         }
         unsafe {
-            let (buf, mem, _ptr) = self.auto_instance_buffers[frame];
+            let (buf, mem, ptr) = self.auto_instance_buffers[frame];
             if buf != vk::Buffer::null() {
-                self.device.unmap_memory(mem);
-                self.device.destroy_buffer(buf, None);
-                self.device.free_memory(mem, None);
+                if !ptr.is_null() {
+                    self.device.unmap_memory(mem);
+                }
+                self.retired_buffers[frame].push(RetiredBuffer {
+                    buffer: buf,
+                    memory: mem,
+                });
             }
         }
         let capacity = count.max(64).next_power_of_two();
@@ -174,7 +178,7 @@ impl VulkanState {
                 as *mut u8;
             self.auto_instance_buffers[frame] = (buffer, memory, ptr);
         }
-        self.auto_instance_capacity = capacity;
+        self.auto_instance_capacity[frame] = capacity;
         Ok(self.auto_instance_buffers[frame].2 as *mut InstanceData)
     }
 }

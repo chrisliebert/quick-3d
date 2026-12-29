@@ -95,30 +95,32 @@ impl ParticleEmitterConfig {
     /// Clamp numeric ranges so shaders and CPU reference simulation stay well-defined.
     #[must_use]
     pub fn clamped(&self) -> Self {
-        let speed_min = self.speed_min.max(0.0);
-        let speed_max = self.speed_max.max(speed_min);
-        let life_min = self.lifetime_min.max(0.01);
-        let life_max = self.lifetime_max.max(life_min);
+        let def = Self::default();
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let speed_min = finite_or(self.speed_min, 0.0).max(0.0);
+        let speed_max = finite_or(self.speed_max, speed_min).max(speed_min);
+        let life_min = finite_or(self.lifetime_min, 0.01).max(0.01);
+        let life_max = finite_or(self.lifetime_max, life_min).max(life_min);
         let dir = Vec3::from_array(self.direction);
-        let norm_dir = if dir.length_squared() > 1e-12 {
+        let norm_dir = if dir.is_finite() && dir.length_squared() > 1e-12 {
             dir.normalize().to_array()
         } else {
             [0.0, 1.0, 0.0]
         };
         Self {
-            position: self.position,
+            position: self.position.map(|c| finite_or(c, 0.0)),
             direction: norm_dir,
-            spread: self.spread.clamp(0.0, std::f32::consts::PI),
+            spread: finite_or(self.spread, def.spread).clamp(0.0, std::f32::consts::PI),
             speed_min,
             speed_max,
             lifetime_min: life_min,
             lifetime_max: life_max,
-            size_start: self.size_start.max(0.001),
-            size_end: self.size_end.max(0.0),
-            color_start: self.color_start,
-            color_end: self.color_end,
-            gravity: self.gravity,
-            emit_rate: self.emit_rate.max(0.0),
+            size_start: finite_or(self.size_start, 0.001).max(0.001),
+            size_end: finite_or(self.size_end, 0.0).max(0.0),
+            color_start: self.color_start.map(|c| finite_or(c, 0.0)),
+            color_end: self.color_end.map(|c| finite_or(c, 0.0)),
+            gravity: self.gravity.map(|c| finite_or(c, 0.0)),
+            emit_rate: finite_or(self.emit_rate, 0.0).max(0.0),
             max_particles: self.max_particles.clamp(1, MAX_TOTAL_PARTICLES),
             mode: self.mode,
             blend_mode: self.blend_mode,
@@ -253,6 +255,7 @@ impl ParticleSystem {
                 .config
                 .max_particles
                 .min(MAX_TOTAL_PARTICLES.saturating_sub(cursor));
+            state.config.max_particles = max_p;
             state.base_index = cursor;
             cursor = cursor.saturating_add(max_p);
         }
@@ -375,8 +378,11 @@ impl ParticleSystem {
             };
             if self.enabled && state.config.enabled {
                 state.emit_accumulator += state.config.emit_rate * clamped_dt;
+                if !state.emit_accumulator.is_finite() {
+                    state.emit_accumulator = 0.0;
+                }
                 let n = state.emit_accumulator.floor();
-                if n >= 1.0 {
+                if n >= 1.0 && n.is_finite() {
                     spawn_budget = (n as u32).min(state.config.max_particles);
                     state.emit_accumulator -= n;
                     if state.config.max_particles > 0 {
@@ -421,7 +427,7 @@ impl ParticleSystem {
     /// Headless CPU reference simulation step matching `shaders/particle_update.comp`.
     /// Returns the number of alive particles after advancing by `dt` seconds.
     pub fn step_cpu(&mut self, dt: f32, particles: &mut [GpuParticle]) -> usize {
-        if !self.enabled || dt <= 0.0 {
+        if !self.enabled || !dt.is_finite() || dt <= 0.0 {
             return particles.iter().filter(|p| p.params[3] > 0.5).count();
         }
         let mut packed = Vec::new();

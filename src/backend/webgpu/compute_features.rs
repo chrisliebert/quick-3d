@@ -148,6 +148,10 @@ pub struct WebGpuSkinMorphSystem {
     pub morph_params_ring: wgpu::Buffer,
     pub morph_deltas_buf: wgpu::Buffer,
     pub morph_weights_buf: wgpu::Buffer,
+    skin_matrices_cap: usize,
+    skin_influences_cap: usize,
+    morph_deltas_cap: usize,
+    morph_weights_cap: usize,
     morph_params_stride: usize,
     morph_params_cap: usize,
     dirty_static: bool,
@@ -213,6 +217,10 @@ impl WebGpuSkinMorphSystem {
             morph_params_ring,
             morph_deltas_buf,
             morph_weights_buf,
+            skin_matrices_cap: 1,
+            skin_influences_cap: 1,
+            morph_deltas_cap: 1,
+            morph_weights_cap: 4,
             morph_params_stride,
             morph_params_cap,
             dirty_static: false,
@@ -341,13 +349,23 @@ impl WebGpuSkinMorphSystem {
             if self.packed_mats.is_empty() {
                 self.packed_mats.push(Mat4::IDENTITY.to_cols_array_2d());
             }
-            self.skin_matrices_buf = create_buffer_init(
-                device,
-                queue,
-                "quick3d-webgpu-skin-mats",
-                bytemuck::cast_slice(&self.packed_mats),
-                wgpu::BufferUsages::STORAGE,
-            );
+            if self.packed_mats.len() <= self.skin_matrices_cap {
+                queue.write_buffer(
+                    &self.skin_matrices_buf,
+                    0,
+                    bytemuck::cast_slice(&self.packed_mats),
+                );
+            } else {
+                self.skin_matrices_buf = create_buffer_init(
+                    device,
+                    queue,
+                    "quick3d-webgpu-skin-mats",
+                    bytemuck::cast_slice(&self.packed_mats),
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.skin_matrices_cap = self.packed_mats.len();
+                reallocated = true;
+            }
 
             self.packed_infs.clear();
             self.inf_offsets.clear();
@@ -361,13 +379,23 @@ impl WebGpuSkinMorphSystem {
             if self.packed_infs.is_empty() {
                 self.packed_infs.push(GpuSkinInfluence::default());
             }
-            self.skin_influences_buf = create_buffer_init(
-                device,
-                queue,
-                "quick3d-webgpu-skin-infs",
-                bytemuck::cast_slice(&self.packed_infs),
-                wgpu::BufferUsages::STORAGE,
-            );
+            if self.packed_infs.len() <= self.skin_influences_cap {
+                queue.write_buffer(
+                    &self.skin_influences_buf,
+                    0,
+                    bytemuck::cast_slice(&self.packed_infs),
+                );
+            } else {
+                self.skin_influences_buf = create_buffer_init(
+                    device,
+                    queue,
+                    "quick3d-webgpu-skin-infs",
+                    bytemuck::cast_slice(&self.packed_infs),
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.skin_influences_cap = self.packed_infs.len();
+                reallocated = true;
+            }
 
             self.packed_deltas.clear();
             self.packed_weights.clear();
@@ -397,22 +425,41 @@ impl WebGpuSkinMorphSystem {
             if self.packed_weights.len() < 4 {
                 self.packed_weights.resize(4, 0.0);
             }
-            self.morph_deltas_buf = create_buffer_init(
-                device,
-                queue,
-                "quick3d-webgpu-morph-deltas",
-                bytemuck::cast_slice(&self.packed_deltas),
-                wgpu::BufferUsages::STORAGE,
-            );
-            self.morph_weights_buf = create_buffer_init(
-                device,
-                queue,
-                "quick3d-webgpu-morph-weights",
-                bytemuck::cast_slice(&self.packed_weights),
-                wgpu::BufferUsages::STORAGE,
-            );
+            if self.packed_deltas.len() <= self.morph_deltas_cap {
+                queue.write_buffer(
+                    &self.morph_deltas_buf,
+                    0,
+                    bytemuck::cast_slice(&self.packed_deltas),
+                );
+            } else {
+                self.morph_deltas_buf = create_buffer_init(
+                    device,
+                    queue,
+                    "quick3d-webgpu-morph-deltas",
+                    bytemuck::cast_slice(&self.packed_deltas),
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.morph_deltas_cap = self.packed_deltas.len();
+                reallocated = true;
+            }
+            if self.packed_weights.len() <= self.morph_weights_cap {
+                queue.write_buffer(
+                    &self.morph_weights_buf,
+                    0,
+                    bytemuck::cast_slice(&self.packed_weights),
+                );
+            } else {
+                self.morph_weights_buf = create_buffer_init(
+                    device,
+                    queue,
+                    "quick3d-webgpu-morph-weights",
+                    bytemuck::cast_slice(&self.packed_weights),
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.morph_weights_cap = self.packed_weights.len();
+                reallocated = true;
+            }
             self.dirty_static = false;
-            reallocated = true;
         }
 
         let needed = draw_mesh_indices.len().max(1);
@@ -552,6 +599,8 @@ pub struct WebGpuGpuCullSystem {
     hiz_height: u32,
     hiz_mip_count: u32,
     pub hiz_valid: bool,
+    prev_vp: Mat4,
+    pub prev_vp_valid: bool,
 }
 
 impl WebGpuGpuCullSystem {
@@ -778,7 +827,16 @@ impl WebGpuGpuCullSystem {
             hiz_height: 1,
             hiz_mip_count,
             hiz_valid: false,
+            prev_vp: Mat4::IDENTITY,
+            prev_vp_valid: false,
         }
+    }
+
+    /// Invalidate both the Hi-Z pyramid and its previous-frame view-projection matrix.
+    #[inline]
+    pub fn invalidate_hiz(&mut self) {
+        self.hiz_valid = false;
+        self.prev_vp_valid = false;
     }
 
     pub fn is_active(&self) -> bool {
@@ -796,7 +854,7 @@ impl WebGpuGpuCullSystem {
             self.hiz_width = w;
             self.hiz_height = h;
             self.hiz_mip_count = count;
-            self.hiz_valid = false;
+            self.invalidate_hiz();
         }
     }
 
@@ -851,9 +909,14 @@ impl WebGpuGpuCullSystem {
         queue.write_buffer(&self.draw_counts_buf, 0, bytemuck::cast_slice(&[0u32; 4]));
 
         let vp = webgpu_clip_matrix() * proj * view;
-        let use_hiz = self.hiz_culling_enabled && self.hiz_valid;
+        let use_hiz = self.hiz_culling_enabled && self.hiz_valid && self.prev_vp_valid;
+        let hiz_vp = if self.prev_vp_valid {
+            self.prev_vp
+        } else {
+            vp
+        };
         let ubo = CullUniforms {
-            view_proj: vp.to_cols_array_2d(),
+            view_proj: hiz_vp.to_cols_array_2d(),
             frustum_planes: extract_frustum_planes_webgpu(vp),
             hiz_params: [
                 self.hiz_width as f32,
@@ -914,9 +977,11 @@ impl WebGpuGpuCullSystem {
         depth_view: &wgpu::TextureView,
         width: u32,
         height: u32,
+        proj: Mat4,
+        view: Mat4,
     ) {
         if !self.hiz_culling_enabled || !self.compute_supported {
-            self.hiz_valid = false;
+            self.invalidate_hiz();
             return;
         }
         if self.hiz_bgl.is_none() || self.hiz_pipe.is_none() {
@@ -982,6 +1047,8 @@ impl WebGpuGpuCullSystem {
             src_h = dst_h;
         }
         self.hiz_valid = true;
+        self.prev_vp = webgpu_clip_matrix() * proj * view;
+        self.prev_vp_valid = true;
     }
 
     #[inline]
@@ -1087,7 +1154,9 @@ impl WebGpuParticleSystem {
         let particles_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quick3d-webgpu-particles"),
             size: (particle_cap as usize * std::mem::size_of::<GpuParticle>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let indirect_buf = create_buffer_init(
@@ -1100,7 +1169,9 @@ impl WebGpuParticleSystem {
         let alive_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quick3d-webgpu-particle-alive"),
             size: (particle_cap as usize * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let compute_ubo = create_buffer_init(
@@ -1331,7 +1402,12 @@ impl WebGpuParticleSystem {
         self.emitters.iter().filter(|e| e.is_some()).count()
     }
 
-    fn ensure_particle_capacity(&mut self, device: &wgpu::Device, needed: u32) {
+    fn ensure_particle_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        needed: u32,
+    ) {
         let clamped = needed.clamp(1, MAX_TOTAL_PARTICLES);
         if clamped <= self.particle_cap {
             return;
@@ -1340,18 +1416,45 @@ impl WebGpuParticleSystem {
         while cap < clamped {
             cap = (cap * 2).min(MAX_TOTAL_PARTICLES);
         }
-        self.particles_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let new_particles_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quick3d-webgpu-particles"),
             size: (cap as usize * std::mem::size_of::<GpuParticle>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        self.alive_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let new_alive_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quick3d-webgpu-particle-alive"),
             size: (cap as usize * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let copy_particles_bytes =
+            (self.particle_cap as u64) * (std::mem::size_of::<GpuParticle>() as u64);
+        if copy_particles_bytes > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.particles_buf,
+                0,
+                &new_particles_buf,
+                0,
+                copy_particles_bytes,
+            );
+        }
+        let copy_alive_bytes = (self.particle_cap as u64) * 4;
+        if copy_alive_bytes > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.alive_buf,
+                0,
+                &new_alive_buf,
+                0,
+                copy_alive_bytes,
+            );
+        }
+        self.particles_buf = new_particles_buf;
+        self.alive_buf = new_alive_buf;
         self.particle_cap = cap;
     }
 
@@ -1418,14 +1521,18 @@ impl WebGpuParticleSystem {
         if packed.is_empty() || base == 0 {
             return None;
         }
-        self.ensure_particle_capacity(device, base);
+        self.ensure_particle_capacity(device, encoder, base);
         let (Some(bgl), Some(pipe)) = (&self.update_bgl, &self.update_pipe) else {
             return None;
         };
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         queue.write_buffer(&self.emitters_buf, 0, bytemuck::cast_slice(&packed));
-        queue.write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&[6u32, 0, 0, 0]));
+        queue.write_buffer(
+            &self.indirect_buf,
+            0,
+            bytemuck::cast_slice(&[6u32, base, 0, 0]),
+        );
         queue.write_buffer(
             &self.compute_ubo,
             0,

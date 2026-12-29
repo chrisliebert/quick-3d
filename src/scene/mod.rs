@@ -17,12 +17,15 @@ use flate2::Compression;
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 
-use crate::common::{ImageBlob, Material, Mesh, Vertex8f32};
+use crate::common::{AlphaMode, ImageBlob, Material, Mesh, Vertex8f32};
 use crate::objloader::{load_obj_scene, resolve_model_path};
 
 const Q3D2_MAGIC: &[u8; 4] = b"Q3D2";
 /// Q3D3 = Q3D2 + per-mesh LOD index buffers (B-094). Q3D2 caches remain readable.
 const Q3D3_MAGIC: &[u8; 4] = b"Q3D3";
+/// Q3D4 = Q3D3 + full PBR/alpha/emissive/clearcoat/sheen/transmission `Material` fields (B-204).
+/// Q3D2 and Q3D3 caches remain readable for backward compatibility.
+const Q3D4_MAGIC: &[u8; 4] = b"Q3D4";
 const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCENE_ITEMS: usize = 1_000_000;
@@ -188,10 +191,84 @@ fn write_f32_seq<W: Write, const N: usize>(w: &mut W, vals: &[f32; N]) -> Result
     Ok(())
 }
 
+fn read_u8<R: Read>(r: &mut R) -> Result<u8, SceneError> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+fn write_u8<W: Write>(w: &mut W, v: u8) -> Result<(), SceneError> {
+    w.write_all(&[v])?;
+    Ok(())
+}
+
+fn read_bool<R: Read>(r: &mut R) -> Result<bool, SceneError> {
+    match read_u8(r)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(SceneError::Format(format!(
+            "invalid bool byte {} in scene cache",
+            other
+        ))),
+    }
+}
+
+fn write_bool<W: Write>(w: &mut W, v: bool) -> Result<(), SceneError> {
+    write_u8(w, if v { 1 } else { 0 })
+}
+
+fn read_f32_le<R: Read>(r: &mut R) -> Result<f32, SceneError> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(f32::from_le_bytes(buf))
+}
+
+fn write_f32_le<W: Write>(w: &mut W, v: f32) -> Result<(), SceneError> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
+}
+
+fn read_exact_vec_bytes<R: Read>(r: &mut R, total_bytes: usize) -> Result<Vec<u8>, SceneError> {
+    const INITIAL_CAP: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(total_bytes.min(INITIAL_CAP));
+    let mut scratch = [0u8; 8192];
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        r.read_exact(&mut scratch[..to_read])?;
+        out.extend_from_slice(&scratch[..to_read]);
+        remaining -= to_read;
+    }
+    Ok(out)
+}
+
+fn read_exact_pod_vec<R: Read, T: bytemuck::Pod>(
+    r: &mut R,
+    count: usize,
+    label: &str,
+) -> Result<Vec<T>, SceneError> {
+    let elem_size = std::mem::size_of::<T>();
+    let _total_bytes = count
+        .checked_mul(elem_size)
+        .ok_or_else(|| SceneError::Format(format!("{} byte size overflow", label)))?;
+    let mut out = Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY));
+    if count == 0 {
+        return Ok(out);
+    }
+    let mut chunk = vec![T::zeroed(); count.min(MAX_INITIAL_CAPACITY)];
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(chunk.len());
+        r.read_exact(bytemuck::cast_slice_mut(&mut chunk[..batch]))?;
+        out.extend_from_slice(&chunk[..batch]);
+        remaining -= batch;
+    }
+    Ok(out)
+}
+
 fn read_string_le<R: Read>(r: &mut R) -> Result<String, SceneError> {
     let len = check_len(read_u32_le(r)? as u64, MAX_STRING_BYTES, "string length")?;
-    let mut bytes = vec![0u8; len];
-    r.read_exact(&mut bytes)?;
+    let bytes = read_exact_vec_bytes(r, len)?;
     String::from_utf8(bytes).map_err(|e| SceneError::Format(format!("invalid UTF-8: {}", e)))
 }
 
@@ -360,19 +437,52 @@ impl Scene {
         Ok(())
     }
 
-    /// Write fast native Q3D3 binary cache (supports indexed meshes, LODs + bulk slice I/O).
-    ///
-    /// The material record currently stores only name, diffuse color, and
-    /// diffuse texture name; newer PBR/alpha fields are not serialized.
+    /// Write fast native Q3D4 binary cache (supports indexed meshes, LODs, full PBR `Material` fields, and bulk slice I/O).
     pub fn write_q3d2<W: Write>(&self, w: &mut W) -> Result<(), SceneError> {
-        w.write_all(Q3D3_MAGIC)?;
+        w.write_all(Q3D4_MAGIC)?;
         write_u32_le(w, to_u32_len(self.materials.len(), "material count")?)?;
         for mat in &self.materials {
             write_string_le(w, &mat.name)?;
             for c in mat.diffuse {
-                w.write_all(&c.to_le_bytes())?;
+                write_f32_le(w, c)?;
             }
             write_string_le(w, &mat.diffuse_texname)?;
+            write_string_le(w, &mat.normal_texname)?;
+            write_string_le(w, &mat.roughness_texname)?;
+            write_string_le(w, &mat.metallic_texname)?;
+            write_f32_le(w, mat.metallic_factor)?;
+            write_f32_le(w, mat.roughness_factor)?;
+            write_f32_le(w, mat.opacity)?;
+            match mat.alpha_mode {
+                AlphaMode::Opaque => write_u8(w, 0)?,
+                AlphaMode::Mask(cutoff) => {
+                    write_u8(w, 1)?;
+                    write_f32_le(w, cutoff)?;
+                }
+                AlphaMode::Blend => write_u8(w, 2)?,
+            }
+            write_f32_le(w, mat.uv_scale[0])?;
+            write_f32_le(w, mat.uv_scale[1])?;
+            write_f32_le(w, mat.uv_offset[0])?;
+            write_f32_le(w, mat.uv_offset[1])?;
+            write_string_le(w, &mat.height_texname)?;
+            write_bool(w, mat.parallax_enabled)?;
+            write_bool(w, mat.double_sided)?;
+            for c in mat.emissive_factor {
+                write_f32_le(w, c)?;
+            }
+            write_string_le(w, &mat.emissive_texname)?;
+            write_string_le(w, &mat.ao_texname)?;
+            write_bool(w, mat.unlit)?;
+            write_f32_le(w, mat.clearcoat_factor)?;
+            write_f32_le(w, mat.clearcoat_roughness)?;
+            write_string_le(w, &mat.clearcoat_normal_texname)?;
+            for c in mat.sheen_color {
+                write_f32_le(w, c)?;
+            }
+            write_f32_le(w, mat.sheen_roughness)?;
+            write_f32_le(w, mat.transmission_factor)?;
+            write_f32_le(w, mat.ior)?;
         }
 
         write_u32_le(w, to_u32_len(self.meshes.len(), "mesh count")?)?;
@@ -409,18 +519,27 @@ impl Scene {
         Ok(())
     }
 
-    /// Read fast native Q3D2/Q3D3 binary cache (after the 4-byte magic header).
-    /// `with_lods` selects the Q3D3 layout; legacy Q3D2 caches load without LODs.
+    /// Read fast native Q3D2 binary cache body (after the 4-byte magic header).
+    /// Legacy Q3D2 caches load without LODs or extended PBR material fields.
     pub fn read_q3d2_body<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
-        Self::read_q3d_body(r, false)
+        Self::read_q3d_body(r, false, false)
     }
 
     /// Read a Q3D3 body (Q3D2 layout plus per-mesh LOD index buffers).
     pub fn read_q3d3_body<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
-        Self::read_q3d_body(r, true)
+        Self::read_q3d_body(r, true, false)
     }
 
-    fn read_q3d_body<R: Read>(r: &mut R, with_lods: bool) -> Result<Scene, SceneError> {
+    /// Read a Q3D4 body (Q3D3 layout plus all PBR/alpha/emissive/clearcoat/sheen/transmission `Material` fields).
+    pub fn read_q3d4_body<R: Read>(r: &mut R) -> Result<Scene, SceneError> {
+        Self::read_q3d_body(r, true, true)
+    }
+
+    fn read_q3d_body<R: Read>(
+        r: &mut R,
+        with_lods: bool,
+        full_materials: bool,
+    ) -> Result<Scene, SceneError> {
         let num_materials = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "material count")?;
         let mut materials = Vec::with_capacity(num_materials.min(MAX_INITIAL_CAPACITY));
         for _ in 0..num_materials {
@@ -433,7 +552,43 @@ impl Scene {
                 read_f32_le_at(&dbuf, 8),
             ];
             let diffuse_texname = read_string_le(r)?;
-            materials.push(Material::new(name, diffuse, diffuse_texname));
+            let mut mat = Material::new(name, diffuse, diffuse_texname);
+            if full_materials {
+                mat.normal_texname = read_string_le(r)?;
+                mat.roughness_texname = read_string_le(r)?;
+                mat.metallic_texname = read_string_le(r)?;
+                mat.metallic_factor = read_f32_le(r)?;
+                mat.roughness_factor = read_f32_le(r)?;
+                mat.opacity = read_f32_le(r)?;
+                mat.alpha_mode = match read_u8(r)? {
+                    0 => AlphaMode::Opaque,
+                    1 => AlphaMode::Mask(read_f32_le(r)?),
+                    2 => AlphaMode::Blend,
+                    other => {
+                        return Err(SceneError::Format(format!(
+                            "invalid AlphaMode tag {} in Q3D4 material",
+                            other
+                        )));
+                    }
+                };
+                mat.uv_scale = [read_f32_le(r)?, read_f32_le(r)?];
+                mat.uv_offset = [read_f32_le(r)?, read_f32_le(r)?];
+                mat.height_texname = read_string_le(r)?;
+                mat.parallax_enabled = read_bool(r)?;
+                mat.double_sided = read_bool(r)?;
+                mat.emissive_factor = [read_f32_le(r)?, read_f32_le(r)?, read_f32_le(r)?];
+                mat.emissive_texname = read_string_le(r)?;
+                mat.ao_texname = read_string_le(r)?;
+                mat.unlit = read_bool(r)?;
+                mat.clearcoat_factor = read_f32_le(r)?;
+                mat.clearcoat_roughness = read_f32_le(r)?;
+                mat.clearcoat_normal_texname = read_string_le(r)?;
+                mat.sheen_color = [read_f32_le(r)?, read_f32_le(r)?, read_f32_le(r)?];
+                mat.sheen_roughness = read_f32_le(r)?;
+                mat.transmission_factor = read_f32_le(r)?;
+                mat.ior = read_f32_le(r)?;
+            }
+            materials.push(mat);
         }
 
         let num_meshes = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "mesh count")?;
@@ -454,31 +609,21 @@ impl Scene {
                 *c = read_f32_le_at(&fbuf, 16 + i * 4);
             }
             let num_verts = check_len(read_u64_le(r)?, MAX_VERTICES, "vertex count")?;
-            let mut vertices = vec![
-                Vertex8f32 {
-                    position: [0.0; 3],
-                    normal: [0.0; 3],
-                    texcoord: [0.0; 2],
-                };
-                num_verts
-            ];
-            r.read_exact(bytemuck::cast_slice_mut(&mut vertices))?;
+            let vertices: Vec<Vertex8f32> = read_exact_pod_vec(r, num_verts, "vertices")?;
 
             let num_indices = check_len(read_u64_le(r)?, MAX_INDICES, "index count")?;
-            let mut indices = vec![0u32; num_indices];
-            r.read_exact(bytemuck::cast_slice_mut(&mut indices))?;
+            let indices: Vec<u32> = read_exact_pod_vec(r, num_indices, "indices")?;
             let mut lods = Vec::new();
             if with_lods {
                 let num_lods = check_len(read_u32_le(r)? as u64, MAX_SCENE_ITEMS, "lod count")?;
+                lods.reserve(num_lods.min(MAX_INITIAL_CAPACITY));
                 for _ in 0..num_lods {
                     let n = check_len(read_u64_le(r)?, MAX_INDICES, "lod index count")?;
-                    let mut lod_indices = vec![0u32; n];
-                    r.read_exact(bytemuck::cast_slice_mut(&mut lod_indices))?;
-                    let mut rb = [0u8; 4];
-                    r.read_exact(&mut rb)?;
+                    let lod_indices: Vec<u32> = read_exact_pod_vec(r, n, "lod indices")?;
+                    let ratio = read_f32_le(r)?;
                     lods.push(crate::lod::MeshLod {
                         indices: lod_indices,
-                        ratio: f32::from_le_bytes(rb),
+                        ratio,
                     });
                 }
             }
@@ -500,8 +645,7 @@ impl Scene {
         for _ in 0..num_images {
             let name = read_string_le(r)?;
             let len = check_len(read_u64_le(r)?, MAX_BLOB_BYTES, "image byte length")?;
-            let mut image = vec![0u8; len];
-            r.read_exact(&mut image)?;
+            let image = read_exact_vec_bytes(r, len)?;
             images.push(ImageBlob { name, image });
         }
 
@@ -517,6 +661,9 @@ impl Scene {
         let mut reader = Cursor::new(bytes);
         let mut magic = [0u8; 4];
         if reader.read_exact(&mut magic).is_ok() {
+            if &magic == Q3D4_MAGIC {
+                return Self::read_q3d4_body(&mut reader);
+            }
             if &magic == Q3D3_MAGIC {
                 return Self::read_q3d3_body(&mut reader);
             }
@@ -533,6 +680,9 @@ impl Scene {
         let mut reader = BufReader::new(file);
         let mut magic = [0u8; 4];
         if reader.read_exact(&mut magic).is_ok() {
+            if &magic == Q3D4_MAGIC {
+                return Self::read_q3d4_body(&mut reader);
+            }
             if &magic == Q3D3_MAGIC {
                 return Self::read_q3d3_body(&mut reader);
             }
@@ -599,10 +749,11 @@ impl Scene {
         Ok(())
     }
 
-    /// Load a Wavefront `.obj` file, automatically reading/writing a fast `Q3D2` binary cache
+    /// Load a Wavefront `.obj` file, automatically reading/writing a fast `Q3D4` binary cache
     /// under `cache/` when the `.obj` and referenced `.mtl` modification times
     /// indicate the cache is fresh.
     ///
+    /// Missing or unreadable `.mtl` metadata is treated as stale.
     /// The cache check does not track referenced image texture changes.
     /// Cache read/write failures are best-effort: a stale/unreadable cache
     /// triggers an OBJ reparse, and inability to write the cache does not fail
@@ -624,11 +775,11 @@ impl Scene {
                                 fs::metadata(&mtl)
                                     .and_then(|m| m.modified())
                                     .map(|mtl_t| cache_t >= mtl_t)
-                                    .unwrap_or(true)
+                                    .unwrap_or(false)
                             });
                     cache_t >= obj_t && mtls_fresh
                 }
-                _ => cache_path.is_file(),
+                _ => false,
             }
         } else {
             false
@@ -647,9 +798,26 @@ impl Scene {
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(f) = File::create(&cache_path) {
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            cache_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("scene.q3d"),
+            std::process::id()
+        );
+        let tmp_path = cache_path.with_file_name(tmp_name);
+        if let Ok(f) = File::create(&tmp_path) {
             let mut writer = BufWriter::new(f);
-            let _ = scene.write_q3d2(&mut writer);
+            let write_ok = scene.write_q3d2(&mut writer).is_ok() && writer.flush().is_ok();
+            drop(writer);
+            if write_ok {
+                if fs::rename(&tmp_path, &cache_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
         Ok(scene)
     }
@@ -741,10 +909,10 @@ mod tests {
         indexed
             .write_q3d2(&mut q3d2_buf)
             .expect("write_q3d2 failed");
-        assert!(q3d2_buf.starts_with(Q3D3_MAGIC));
+        assert!(q3d2_buf.starts_with(Q3D4_MAGIC));
 
-        let decoded_q3d2 = Scene::read_q3d3_body(&mut Cursor::new(&q3d2_buf[Q3D3_MAGIC.len()..]))
-            .expect("read_q3d2_body failed");
+        let decoded_q3d2 = Scene::read_q3d4_body(&mut Cursor::new(&q3d2_buf[Q3D4_MAGIC.len()..]))
+            .expect("read_q3d4_body failed");
         assert_eq!(indexed, decoded_q3d2);
 
         let q3d2_file = temp_test_path("q3d2.bin");
@@ -826,19 +994,61 @@ mod tests {
         });
         let mut buf = Vec::new();
         scene.write_q3d2(&mut buf).expect("write");
-        assert!(buf.starts_with(Q3D3_MAGIC));
+        assert!(buf.starts_with(Q3D4_MAGIC));
         let decoded = Scene::from_binary_bytes(&buf).expect("read");
         assert_eq!(decoded.meshes[0].lods.len(), 2);
         assert_eq!(decoded.meshes[0].lods[0].indices, vec![0, 1, 2, 3, 4, 5]);
         assert!((decoded.meshes[0].lods[1].ratio - 0.25).abs() < 1e-6);
-        // A truncated Q3D3 stream must fail rather than panic.
+        // A truncated Q3D4 stream must fail rather than panic.
         let mut truncated = buf.clone();
         truncated.truncate(truncated.len() - 1);
         assert!(Scene::from_binary_bytes(&truncated).is_err());
-        // Q3D2 dispatch stays wired: an empty legacy scene decodes.
+        // Q3D2 and Q3D3 dispatch stay wired: empty legacy scenes decode.
         let mut legacy = Q3D2_MAGIC.to_vec();
         legacy.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(Scene::from_binary_bytes(&legacy).is_ok());
+        let mut legacy3 = Q3D3_MAGIC.to_vec();
+        legacy3.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(Scene::from_binary_bytes(&legacy3).is_ok());
+    }
+
+    #[test]
+    fn test_q3d4_full_material_roundtrip() {
+        let mut mat = Material::new("pbr_glass", [0.8, 0.9, 1.0], "albedo.png");
+        mat.normal_texname = "normal.png".to_string();
+        mat.roughness_texname = "roughness.png".to_string();
+        mat.metallic_texname = "metallic.png".to_string();
+        mat.metallic_factor = 0.75;
+        mat.roughness_factor = 0.22;
+        mat.opacity = 0.45;
+        mat.alpha_mode = AlphaMode::Mask(0.33);
+        mat.uv_scale = [2.5, 3.0];
+        mat.uv_offset = [-0.25, 0.5];
+        mat.height_texname = "height.png".to_string();
+        mat.parallax_enabled = true;
+        mat.double_sided = true;
+        mat.emissive_factor = [1.5, 0.5, 0.1];
+        mat.emissive_texname = "emissive.png".to_string();
+        mat.ao_texname = "ao.png".to_string();
+        mat.unlit = true;
+        mat.clearcoat_factor = 0.9;
+        mat.clearcoat_roughness = 0.12;
+        mat.clearcoat_normal_texname = "cc_normal.png".to_string();
+        mat.sheen_color = [0.6, 0.4, 0.8];
+        mat.sheen_roughness = 0.55;
+        mat.transmission_factor = 0.85;
+        mat.ior = 1.52;
+
+        let scene = Scene {
+            materials: vec![mat.clone()],
+            meshes: Vec::new(),
+            images: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        scene.write_q3d2(&mut buf).expect("write Q3D4");
+        assert!(buf.starts_with(Q3D4_MAGIC));
+        let decoded = Scene::from_binary_bytes(&buf).expect("read Q3D4");
+        assert_eq!(decoded.materials, vec![mat]);
     }
 
     #[test]

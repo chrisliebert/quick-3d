@@ -167,7 +167,17 @@ impl Camera {
     ) -> Camera {
         let aspect = safe_aspect(screen_width, screen_height);
         let (near_plane, far_plane) = clamp_clip_planes(near, far);
-        let ortho_bounds = [left, right, bottom, top];
+        let (l, r) = if left.is_finite() && right.is_finite() && (right - left).abs() > 1e-6 {
+            (left, right)
+        } else {
+            (-1.0, 1.0)
+        };
+        let (b, t) = if bottom.is_finite() && top.is_finite() && (top - bottom).abs() > 1e-6 {
+            (bottom, top)
+        } else {
+            (-1.0, 1.0)
+        };
+        let ortho_bounds = [l, r, b, t];
         let mut cam = Camera::new(screen_width, screen_height);
         cam.aspect = aspect;
         cam.near_plane = near_plane;
@@ -265,9 +275,13 @@ impl Camera {
 
     /// Rotate a `Camera` using mouse-delta `(x, y)` with pitch clamped to `[-1.55, 1.55]`.
     pub fn aim(&self, x: f64, y: f64) -> Camera {
+        let dx = if x.is_finite() { x } else { 0.0 };
+        let dy = if y.is_finite() { y } else { 0.0 };
         let factor: f64 = 0.01;
-        let yaw = self.yaw + x * factor;
-        let pitch = (self.pitch + y * factor).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        let base_yaw = if self.yaw.is_finite() { self.yaw } else { PI };
+        let base_pitch = if self.pitch.is_finite() { self.pitch } else { 0.0 };
+        let yaw = base_yaw + dx * factor;
+        let pitch = (base_pitch + dy * factor).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
 
         let direction = Vec3::new(
             (pitch.cos() * yaw.sin()) as f32,

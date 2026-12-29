@@ -5,7 +5,7 @@ use ash::vk;
 use glam::Mat4;
 
 use super::swapchain::create_buffer;
-use super::{create_shader_module, MAX_FRAMES_IN_FLIGHT};
+use super::{create_shader_module, vulkan_clip_matrix, MAX_FRAMES_IN_FLIGHT};
 use crate::camera::Camera;
 use crate::particles::{
     GpuParticle, GpuParticleComputeUniforms, GpuParticleEmitter, GpuParticleViewUniforms,
@@ -626,14 +626,15 @@ impl VulkanParticleResources {
             first_vertex: 0,
             first_instance: 0,
         };
-        let proj = Mat4::from_cols_array_2d(&camera.projection_matrix);
+        let proj = vulkan_clip_matrix() * Mat4::from_cols_array_2d(&camera.projection_matrix);
         let view = Mat4::from_cols_array_2d(&camera.modelview_matrix);
         let vp = proj * view;
-        let has_ribbon = self
-            .emitter_scratch
-            .iter()
-            .any(|e| e.meta[0] == crate::particles::ParticleRenderMode::Ribbon as u32);
-        let right = [view.col(0).x, view.col(1).x, view.col(2).x, if has_ribbon { 1.0 } else { 0.0 }];
+        let all_ribbon = !self.emitter_scratch.is_empty()
+            && self
+                .emitter_scratch
+                .iter()
+                .all(|e| e.meta[0] == crate::particles::ParticleRenderMode::Ribbon as u32);
+        let right = [view.col(0).x, view.col(1).x, view.col(2).x, if all_ribbon { 1.0 } else { 0.0 }];
         let up = [view.col(0).y, view.col(1).y, view.col(2).y, 0.0];
         let v_ubo = GpuParticleViewUniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -664,6 +665,24 @@ impl VulkanParticleResources {
                 bytemuck::bytes_of(&v_ubo).as_ptr(),
                 fb.view_ubo.2,
                 std::mem::size_of::<GpuParticleViewUniforms>(),
+            );
+
+            let pre_compute_barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.particle_buf.0)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::VERTEX_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[pre_compute_barrier],
+                &[],
             );
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.compute_pipeline);
@@ -722,10 +741,11 @@ impl VulkanParticleResources {
         if !self.last_draw_ready[frame] {
             return;
         }
-        let use_additive = self
-            .emitter_scratch
-            .iter()
-            .any(|e| e.meta[1] == ParticleBlendMode::Additive as u32);
+        let use_additive = !self.emitter_scratch.is_empty()
+            && self
+                .emitter_scratch
+                .iter()
+                .all(|e| e.meta[1] == ParticleBlendMode::Additive as u32);
         let pipe = if use_additive {
             self.additive_pipeline
         } else {

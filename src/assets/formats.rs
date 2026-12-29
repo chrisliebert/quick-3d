@@ -267,7 +267,11 @@ pub fn load_stl_scene<R: std::io::Read + std::io::Seek>(
     for face in &indexed.faces {
         let n = face.normal.0;
         for &vi in &face.vertices {
-            let p = indexed.vertices[vi].0;
+            let p = indexed
+                .vertices
+                .get(vi)
+                .ok_or_else(|| format!("STL face vertex index {} out of bounds", vi))?
+                .0;
             indices.push(vertices.len() as u32);
             vertices.push(crate::common::Vertex8f32 {
                 position: p,

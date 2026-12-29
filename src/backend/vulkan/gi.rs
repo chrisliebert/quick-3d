@@ -183,7 +183,9 @@ impl VulkanGiResources {
                 physical_device,
                 device,
                 probe_bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
             let pptr =
@@ -380,7 +382,9 @@ impl VulkanGiResources {
                 physical_device,
                 device,
                 bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
             let new_ptr =
@@ -471,6 +475,73 @@ impl VulkanGiResources {
         let groups = (self.grid.probe_count() as u32).div_ceil(GI_WORKGROUP_SIZE);
 
         unsafe {
+            // Keep GI probe temporal history consistent across double-buffered frames:
+            // copy previous frame's probe buffer into this frame's buffer before blending.
+            let probe_count = self.grid.probe_count();
+            if self.use_hysteresis_next && MAX_FRAMES_IN_FLIGHT > 1 && probe_count > 0 {
+                let prev_frame = (frame + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT;
+                if self.probe_caps[prev_frame] >= probe_count
+                    && self.probe_caps[frame] >= probe_count
+                {
+                    let copy_bytes =
+                        (probe_count * std::mem::size_of::<GpuGiProbeData>()) as vk::DeviceSize;
+                    let pre_barriers = [
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(self.probe_buffers[prev_frame].0)
+                            .offset(0)
+                            .size(copy_bytes),
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(self.probe_buffers[frame].0)
+                            .offset(0)
+                            .size(copy_bytes),
+                    ];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &pre_barriers,
+                        &[],
+                    );
+                    let region = [vk::BufferCopy::default().size(copy_bytes)];
+                    device.cmd_copy_buffer(
+                        cmd,
+                        self.probe_buffers[prev_frame].0,
+                        self.probe_buffers[frame].0,
+                        &region,
+                    );
+                    let post_barrier = [vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(self.probe_buffers[frame].0)
+                        .offset(0)
+                        .size(copy_bytes)];
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &post_barrier,
+                        &[],
+                    );
+                }
+            }
+
             if let Some(rt_ds) = rt_descriptor_set.filter(|_| self.rt_pipeline != vk::Pipeline::null())
             {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.rt_pipeline);

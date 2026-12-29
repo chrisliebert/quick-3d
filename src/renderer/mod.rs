@@ -1444,7 +1444,10 @@ impl Renderer {
             &camera.projection_matrix,
         )?;
         let graph = self.scene_graph.borrow();
-        let bvh = self.cull_bvh.borrow();
+        let mut bvh = self.cull_bvh.borrow_mut();
+        if bvh.is_dirty() {
+            *bvh = CullBvh::build(&graph, 16);
+        }
         let hit = pick_scene_ray(&self.scene, &graph, &bvh, &ray)?;
         let alive = self
             .mesh_infos
@@ -1576,35 +1579,54 @@ impl Renderer {
             }
         }
         // Strip the removed texture from any live PBR materials and refresh their GPU descriptors.
+        // Attempt every affected material rather than returning early on the first error so no
+        // remaining live material stays bound to a destroyed texture slot.
         let modified_mats = self.material_slots.strip_texture(id);
+        let mut first_err: Option<RendererError> = None;
         for (mat_idx, cleared_albedo) in modified_mats {
+            if cleared_albedo {
+                for info in &mut self.mesh_infos {
+                    if info.material_index == Some(mat_idx) {
+                        info.texture_index = 0;
+                        info.material_diffuse[3] = 0.0;
+                    }
+                }
+            }
             if let Some(desc) = self.material_slots.get(mat_idx).cloned() {
-                let resolved = self.resolve_material_desc(&desc)?;
-                self.backend
-                    .borrow_mut()
-                    .upsert_material_slot(mat_idx, false, &resolved)?;
-                if cleared_albedo {
-                    for info in &mut self.mesh_infos {
-                        if info.material_index == Some(mat_idx) {
-                            info.texture_index = 0;
-                            info.material_diffuse[3] = 0.0;
+                match self.resolve_material_desc(&desc) {
+                    Ok(resolved) => {
+                        if let Err(err) = self
+                            .backend
+                            .borrow_mut()
+                            .upsert_material_slot(mat_idx, false, &resolved)
+                        {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
                         }
                     }
                 }
             }
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
-    fn resolve_optional_texture_slot(
-        &self,
+    fn resolve_optional_texture_slot_in(
+        texture_slots: &SlotTable,
         texture_id: Option<TextureId>,
     ) -> Result<Option<usize>, RendererError> {
         match texture_id {
             None => Ok(None),
             Some(tid) => {
-                let idx = self
-                    .texture_slots
+                let idx = texture_slots
                     .validate(tid.index, tid.generation)
                     .ok_or_else(|| {
                         RendererError::VulkanError("stale or invalid TextureId".to_string())
@@ -1614,20 +1636,23 @@ impl Renderer {
         }
     }
 
-    fn resolve_material_desc(
-        &self,
+    fn resolve_material_desc_with(
+        texture_slots: &SlotTable,
         desc: &MaterialDesc,
     ) -> Result<ResolvedMaterial, RendererError> {
         Ok(ResolvedMaterial {
             diffuse: desc.diffuse,
-            albedo_slot: self.resolve_optional_texture_slot(desc.albedo_texture)?,
-            normal_slot: self.resolve_optional_texture_slot(desc.normal_texture)?,
-            roughness_slot: self.resolve_optional_texture_slot(desc.roughness_texture)?,
-            metallic_slot: self.resolve_optional_texture_slot(desc.metallic_texture)?,
-            height_slot: self.resolve_optional_texture_slot(desc.height_texture)?,
-            emissive_slot: self.resolve_optional_texture_slot(desc.emissive_texture)?,
-            ao_slot: self.resolve_optional_texture_slot(desc.ao_texture)?,
-            clearcoat_normal_slot: self.resolve_optional_texture_slot(desc.clearcoat_normal_texture)?,
+            albedo_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.albedo_texture)?,
+            normal_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.normal_texture)?,
+            roughness_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.roughness_texture)?,
+            metallic_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.metallic_texture)?,
+            height_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.height_texture)?,
+            emissive_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.emissive_texture)?,
+            ao_slot: Self::resolve_optional_texture_slot_in(texture_slots, desc.ao_texture)?,
+            clearcoat_normal_slot: Self::resolve_optional_texture_slot_in(
+                texture_slots,
+                desc.clearcoat_normal_texture,
+            )?,
             parallax_enabled: desc.parallax_enabled,
             metallic_factor: desc.metallic_factor,
             roughness_factor: desc.roughness_factor,
@@ -1645,6 +1670,13 @@ impl Renderer {
             transmission_factor: desc.transmission_factor,
             ior: desc.ior,
         })
+    }
+
+    fn resolve_material_desc(
+        &self,
+        desc: &MaterialDesc,
+    ) -> Result<ResolvedMaterial, RendererError> {
+        Self::resolve_material_desc_with(&self.texture_slots, desc)
     }
 
     /// Look up a live `MaterialId` by material name.
@@ -1743,14 +1775,10 @@ impl Renderer {
                 let mat_slot = self.material_slots.validate(mid).ok_or_else(|| {
                     RendererError::VulkanError("stale or invalid MaterialId".to_string())
                 })?;
-                let desc = self
-                    .material_slots
-                    .get(mat_slot)
-                    .ok_or_else(|| {
-                        RendererError::VulkanError("stale or invalid MaterialId".to_string())
-                    })?
-                    .clone();
-                let resolved = self.resolve_material_desc(&desc)?;
+                let desc = self.material_slots.get(mat_slot).ok_or_else(|| {
+                    RendererError::VulkanError("stale or invalid MaterialId".to_string())
+                })?;
+                let resolved = Self::resolve_material_desc_with(&self.texture_slots, desc)?;
                 let info = &mut self.mesh_infos[mesh_slot];
                 info.material_index = Some(mat_slot);
                 info.alpha_mode = resolved.alpha_mode;
@@ -1981,8 +2009,10 @@ impl Renderer {
         self.mesh_infos[slot_idx].alive = false;
         self.mesh_infos[slot_idx].index_count = 0;
         self.mesh_infos[slot_idx].has_custom_buffers = false;
+        self.mesh_infos[slot_idx].lod_ranges.clear();
         self.scene.meshes[slot_idx].vertices.clear();
         self.scene.meshes[slot_idx].indices.clear();
+        self.scene.meshes[slot_idx].lods.clear();
 
         let mut graph = self.scene_graph.borrow_mut();
         graph.remove_mesh_node(slot_idx);

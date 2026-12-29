@@ -449,16 +449,16 @@ fn q3d3_cache_with_lods_round_trips_and_rejects_truncated_streams() {
     };
 
     let mut buffer = Vec::new();
-    scene.write_q3d2(&mut buffer).expect("write Q3D3 cache");
+    scene.write_q3d2(&mut buffer).expect("write Q3D4 cache");
     assert!(
-        buffer.starts_with(b"Q3D3"),
-        "the cache writer must emit the Q3D3 magic once LODs are serialized"
+        buffer.starts_with(b"Q3D4"),
+        "the cache writer must emit the Q3D4 magic once full PBR materials and LODs are serialized"
     );
 
-    let decoded = Scene::from_binary_bytes(&buffer).expect("read Q3D3 cache");
+    let decoded = Scene::from_binary_bytes(&buffer).expect("read Q3D4 cache");
     assert_eq!(
         decoded, scene,
-        "Q3D3 must round-trip byte-for-byte in memory"
+        "Q3D4 must round-trip byte-for-byte in memory"
     );
     let decoded_mesh = &decoded.meshes[0];
     assert_eq!(decoded_mesh.lods.len(), scene.meshes[0].lods.len());
@@ -468,7 +468,7 @@ fn q3d3_cache_with_lods_round_trips_and_rejects_truncated_streams() {
     }
 
     // The body reader (magic already consumed) must agree with the dispatcher.
-    let body_copy = Scene::read_q3d3_body(&mut &buffer[b"Q3D3".len()..]).expect("read Q3D3 body");
+    let body_copy = Scene::read_q3d4_body(&mut &buffer[b"Q3D4".len()..]).expect("read Q3D4 body");
     assert_eq!(body_copy, scene);
 
     // File round-trip through the magic-dispatching entry point.
@@ -476,7 +476,7 @@ fn q3d3_cache_with_lods_round_trips_and_rejects_truncated_streams() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| repo_path("target/tmp"));
     std::fs::create_dir_all(&tmp_dir).expect("create target tmp dir");
-    let path = tmp_dir.join(format!("s12_q3d3_{}.bin", std::process::id()));
+    let path = tmp_dir.join(format!("s12_q3d4_{}.bin", std::process::id()));
     std::fs::write(&path, &buffer).expect("write cache file");
     let from_file = Scene::from_binary_file(path.to_string_lossy().into_owned())
         .expect("read cache file through the magic dispatcher");
@@ -489,14 +489,14 @@ fn q3d3_cache_with_lods_round_trips_and_rejects_truncated_streams() {
         match Scene::from_binary_bytes(&buffer[..cut]) {
             Err(_) => failures += 1,
             Ok(_) => panic!(
-                "truncated Q3D3 stream ({cut} of {} bytes) must be rejected",
+                "truncated Q3D4 stream ({cut} of {} bytes) must be rejected",
                 buffer.len()
             ),
         }
     }
     assert_eq!(failures, buffer.len());
     // Also drop trailing bytes from the magic-stripped body.
-    assert!(Scene::read_q3d3_body(&mut &buffer[b"Q3D3".len()..buffer.len() - 1]).is_err());
+    assert!(Scene::read_q3d4_body(&mut &buffer[b"Q3D4".len()..buffer.len() - 1]).is_err());
 
     // Legacy Q3D2 caches remain readable after the Q3D3 upgrade.
     let mut legacy = b"Q3D2".to_vec();

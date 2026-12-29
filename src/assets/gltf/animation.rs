@@ -105,6 +105,12 @@ pub(super) fn read_gltf_animations(
                     .read_inputs()
                     .ok_or_else(|| format!("glTF animation sampler {} is not readable", index))?
                     .collect();
+                if times.windows(2).any(|w| !(w[0] <= w[1])) {
+                    return Err(format!(
+                        "glTF animation sampler {} has non-monotonic keyframe times",
+                        index
+                    ));
+                }
                 let output = reader
                     .read_outputs()
                     .ok_or_else(|| format!("glTF animation sampler {} is not readable", index))?;
@@ -180,9 +186,10 @@ pub(super) fn read_gltf_animations(
                 });
             }
             let target = channel.target();
+            let node = nodes.get(target.node().index()).copied().flatten();
             channels.push(GltfAnimationChannel {
                 sampler: index,
-                node: nodes[target.node().index()],
+                node,
                 path: gltf_animation_path(target.property()),
             });
         }
@@ -217,15 +224,28 @@ fn gltf_accessor_f32s(accessor: gltf::Accessor<'_>, buffers: &[Vec<u8>]) -> Opti
     let view = accessor.view()?;
     let data = buffers.get(view.buffer().index())?;
     let item = accessor.size();
-    let start = view.offset() + accessor.offset();
-    let end = start.checked_add(accessor.count().checked_mul(item)?)?;
+    let count = accessor.count();
+    let start = view.offset().checked_add(accessor.offset())?;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let stride = view.stride().unwrap_or(item);
+    if stride < item {
+        return None;
+    }
+    let end = start
+        .checked_add((count - 1).checked_mul(stride)?)?
+        .checked_add(item)?;
     let bytes = data.get(start..end)?;
-    Some(
-        bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-    )
+    let mut out = Vec::with_capacity(count.checked_mul(item / 4)?);
+    for i in 0..count {
+        let base = i * stride;
+        let elem = bytes.get(base..base + item)?;
+        for c in elem.chunks_exact(4) {
+            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+    }
+    Some(out)
 }
 
 /// Samples the output of one glTF animation sampler at a keyframe time.
@@ -239,7 +259,7 @@ fn gltf_sample_sampler(
     interpolation: GltfInterpolation,
 ) -> Option<Vec<f32>> {
     let n = sampler.times.len();
-    if n == 0 || !time.is_finite() || sampler.times.iter().any(|t| !t.is_finite()) {
+    if n == 0 || !time.is_finite() {
         return None;
     }
     let stride = match interpolation {
@@ -247,10 +267,7 @@ fn gltf_sample_sampler(
         _ => sampler.component_count,
     };
     let values = &sampler.values;
-    if sampler.component_count == 0
-        || values.len() != n * stride
-        || values.iter().any(|v| !v.is_finite())
-    {
+    if sampler.component_count == 0 || values.len() != n * stride {
         return None;
     }
     let key = |i: usize| -> &[f32] {
@@ -265,6 +282,9 @@ fn gltf_sample_sampler(
         return Some(value_of(key(n - 1)));
     }
     let upper = sampler.times.partition_point(|&t| t < time);
+    if upper == 0 {
+        return Some(value_of(key(0)));
+    }
     let (a, b) = (upper - 1, upper);
     if interpolation == GltfInterpolation::Step {
         return Some(value_of(key(a)));

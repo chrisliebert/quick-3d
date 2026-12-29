@@ -136,8 +136,8 @@ void main() {
     float selector = pcs.materialDiffuse.x;
     mat4 lightSpace;
     if (selector >= 1000.0) {
-        int face = int(selector) - 1000;
-        int slot = int(pcs.materialDiffuse.y);
+        int face = clamp(int(selector - 1000.0 + 0.5), 0, 5);
+        int slot = clamp(int(pcs.materialDiffuse.y + 0.5), 0, 15);
         lightSpace = ubo.localShadows[slot].faceMatrices[face];
     } else {
         int cascade = int(clamp(selector, 0.0, 2.0));

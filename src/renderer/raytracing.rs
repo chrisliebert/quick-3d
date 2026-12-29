@@ -743,7 +743,8 @@ impl VulkanRayTracing {
             );
         }
         max_scratch = max_scratch.max(tlas_sizes.build_scratch_size);
-        let scratch_size = align_up(max_scratch, self.scratch_align as u64).max(256);
+        let align = self.scratch_align as u64;
+        let scratch_size = align_up(max_scratch.saturating_add(align), align).max(256);
         self.scratch = Some(create_rt_buffer(
             instance,
             physical_device,

@@ -1,5 +1,5 @@
 {
-  "pixel_sha256": "cbda3c4647506d844c87b544da280feb60f4dd9eebbe4b5d31b1618455941516",
+  "pixel_sha256": "66d16e3c2fd1dfa52f141ac3d2f413ee8b9736ff884f8eb8c854db924c1866d0",
   "width": 480,
   "height": 270,
   "backend": "vulkan",
@@ -7,5 +7,5 @@
   "msaa_samples": 1,
   "readback_format": "rgba8_srgb",
   "scene_source": "test.bin.gz",
-  "git_sha": "e60bdf1"
+  "git_sha": "aaba684"
 }

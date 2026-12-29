@@ -574,14 +574,27 @@ pub extern "C" fn free_db_loader(_handle: u64) {}
 /// # Safety
 /// `filename_cstr` must point to a valid NUL-terminated C string.
 pub unsafe extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) -> u64 {
-    assert!(
-        !filename_cstr.is_null(),
-        "filename pointer must not be null"
-    );
-    let filename = unsafe { CStr::from_ptr(filename_cstr).to_string_lossy().into_owned() };
-    let dbloader = DBLoader::new(&filename).expect("Unable to create database loader");
-    println!("Loaded {}", &filename);
-    crate::ffi_handles::insert(crate::ffi_handles::DB_LOADER, dbloader)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if filename_cstr.is_null() {
+            eprintln!("quick3d: create_db_loader filename pointer must not be null");
+            return 0;
+        }
+        let filename = unsafe { CStr::from_ptr(filename_cstr).to_string_lossy().into_owned() };
+        match DBLoader::new(&filename) {
+            Ok(dbloader) => {
+                println!("Loaded {}", &filename);
+                crate::ffi_handles::insert(crate::ffi_handles::DB_LOADER, dbloader)
+            }
+            Err(e) => {
+                eprintln!("quick3d: Unable to create database loader for {}: {:?}", filename, e);
+                0
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in create_db_loader");
+        0
+    })
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -590,7 +603,8 @@ pub unsafe extern "C" fn create_db_loader(filename_cstr: *const libc::c_char) ->
 /// # Safety
 /// `filename_cstr` must point to a valid NUL-terminated C string.
 pub unsafe extern "C" fn create_db_loader(_filename_cstr: *const libc::c_char) -> u64 {
-    panic!("The SQLite feature is not enabled");
+    eprintln!("quick3d: The SQLite feature is not enabled");
+    0
 }
 
 #[cfg(test)]

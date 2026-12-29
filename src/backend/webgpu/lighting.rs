@@ -824,7 +824,8 @@ pub struct WebGpuLightingSystem {
     pub local_shadow_resolution: u32,
     pub local_shadow_capacity: usize,
     pub local_cube_texture: wgpu::Texture,
-    pub local_cube_array_view: wgpu::TextureView,
+    pub local_cube_array_view: Option<wgpu::TextureView>,
+    local_cube_fallback_view: Option<wgpu::TextureView>,
     pub local_face_views: Vec<wgpu::TextureView>,
     pub shadow_sampler: wgpu::Sampler,
     pub shadow_frame_bgl: wgpu::BindGroupLayout,
@@ -875,18 +876,31 @@ pub struct WebGpuLightingSystem {
 impl WebGpuLightingSystem {
     /// Allocate CSM shadow array, local cube-array atlas, dynamic light SSBO,
     /// Forward3D cluster buffers, shadow depth pipeline, and optional compute culler.
+    ///
+    /// When `cube_array_supported` is `false` (downlevel/WebGL2 adapters missing
+    /// `DownlevelFlags::CUBE_ARRAY_TEXTURES`) or `local_shadow_capacity == 0`, no
+    /// `CubeArray` texture view is created and a minimal `1x1x6` `Cube` fallback view
+    /// is allocated instead to prevent unconditional panics. Full UBO-only / non-`CubeArray`
+    /// downlevel WebGL2 fragment shader support requires a separate follow-up task.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         caps: &BackendCapabilities,
+        cube_array_supported: bool,
         frame_ubo: &wgpu::Buffer,
         draw_ring: &wgpu::Buffer,
     ) -> Self {
         let limits = device.limits();
         let csm_resolution = compute_csm_resolution(caps.max_texture_dimension_2d);
         let local_shadow_resolution = compute_local_shadow_resolution(caps.max_texture_dimension_2d);
-        let local_shadow_capacity =
+        let raw_local_shadow_capacity =
             compute_max_local_shadow_lights(limits.max_texture_array_layers);
+        let use_cube_array = cube_array_supported && raw_local_shadow_capacity > 0;
+        let local_shadow_capacity = if use_cube_array {
+            raw_local_shadow_capacity
+        } else {
+            0
+        };
         let local_layers = (local_shadow_capacity.max(1) * 6) as u32;
 
         // 3-cascade CSM Depth32Float 2D array texture.
@@ -920,39 +934,69 @@ impl WebGpuLightingSystem {
             })
         });
 
-        // Local-light cube-array Depth32Float atlas.
-        let local_cube_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("quick3d-webgpu-local-shadow-cubes"),
-            size: wgpu::Extent3d {
-                width: local_shadow_resolution,
-                height: local_shadow_resolution,
-                depth_or_array_layers: local_layers,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::CubeArray),
-        });
-        let local_cube_array_view = local_cube_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("quick3d-webgpu-local-shadow-cube-array-view"),
-            dimension: Some(wgpu::TextureViewDimension::CubeArray),
-            base_array_layer: 0,
-            array_layer_count: Some(local_layers),
-            ..Default::default()
-        });
-        let mut local_face_views = Vec::with_capacity(local_layers as usize);
-        for layer in 0..local_layers {
-            local_face_views.push(local_cube_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("quick3d-webgpu-local-shadow-face-view"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: layer,
-                array_layer_count: Some(1),
-                ..Default::default()
-            }));
-        }
+        // Local-light cube-array Depth32Float atlas (or 1x1x6 Cube fallback on downlevel).
+        let (local_cube_texture, local_cube_array_view, local_cube_fallback_view, local_face_views) =
+            if use_cube_array {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("quick3d-webgpu-local-shadow-cubes"),
+                    size: wgpu::Extent3d {
+                        width: local_shadow_resolution,
+                        height: local_shadow_resolution,
+                        depth_or_array_layers: local_layers,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                });
+                let arr_view = tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("quick3d-webgpu-local-shadow-cube-array-view"),
+                    dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                    base_array_layer: 0,
+                    array_layer_count: Some(local_layers),
+                    ..Default::default()
+                });
+                let mut face_views = Vec::with_capacity(local_layers as usize);
+                for layer in 0..local_layers {
+                    face_views.push(tex.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("quick3d-webgpu-local-shadow-face-view"),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    }));
+                }
+                (tex, Some(arr_view), None, face_views)
+            } else {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("quick3d-webgpu-local-shadow-cube-fallback"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 6,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: Some(wgpu::TextureViewDimension::Cube),
+                });
+                let cube_view = tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("quick3d-webgpu-local-shadow-cube-fallback-view"),
+                    dimension: Some(wgpu::TextureViewDimension::Cube),
+                    base_array_layer: 0,
+                    array_layer_count: Some(6),
+                    ..Default::default()
+                });
+                (tex, None, Some(cube_view), Vec::new())
+            };
 
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("quick3d-webgpu-shadow-cmp-sampler"),
@@ -1383,6 +1427,7 @@ impl WebGpuLightingSystem {
             local_shadow_capacity,
             local_cube_texture,
             local_cube_array_view,
+            local_cube_fallback_view,
             local_face_views,
             shadow_sampler,
             shadow_frame_bgl,
@@ -1423,6 +1468,16 @@ impl WebGpuLightingSystem {
             shadow_dirty: true,
             packed_lights_scratch: Vec::with_capacity(lights_capacity),
         }
+    }
+
+    /// Texture view bound to `@group(2) @binding(8)` (cube-array atlas or `Cube` fallback).
+    #[inline]
+    #[must_use]
+    pub fn local_shadow_binding_view(&self) -> &wgpu::TextureView {
+        self.local_cube_array_view
+            .as_ref()
+            .or(self.local_cube_fallback_view.as_ref())
+            .expect("local shadow binding view must exist")
     }
 
     fn build_shadow_frame_bg(
@@ -1857,7 +1912,7 @@ impl WebGpuLightingSystem {
                 targets.push((&self.csm_layer_views[layer], "quick3d-webgpu-csm-pass"));
             }
         }
-        if self.local_light_shadows_enabled {
+        if self.local_light_shadows_enabled && self.shadow_dirty {
             for &(slot, rec) in local_shadow_slots {
                 let faces = if matches!(rec.kind, WebGpuLightKind::Point) {
                     6usize

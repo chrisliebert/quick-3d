@@ -414,18 +414,23 @@ pub unsafe extern "C" fn renderer_set_post_chain(
     renderer: u64,
     passes: *const libc::c_char,
 ) {
-    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
-        if passes.is_null() {
-            renderer.set_post_chain(&[]);
-            return;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+            if passes.is_null() {
+                renderer.set_post_chain(&[]);
+                return;
+            }
+            let names = unsafe { crate::cstr_to_string(passes, "passes") };
+            let chain: Vec<PassNode> = names
+                .split(',')
+                .filter_map(PostPass::from_name)
+                .map(PassNode::new)
+                .collect();
+            renderer.set_post_chain(&chain);
         }
-        let names = unsafe { crate::cstr_to_string(passes, "passes") };
-        let chain: Vec<PassNode> = names
-            .split(',')
-            .filter_map(PostPass::from_name)
-            .map(PassNode::new)
-            .collect();
-        renderer.set_post_chain(&chain);
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in renderer_set_post_chain");
     }
 }
 
@@ -438,16 +443,22 @@ pub unsafe extern "C" fn renderer_set_post_pass_enabled(
     pass: *const libc::c_char,
     enabled: bool,
 ) -> bool {
-    if pass.is_null() {
-        return false;
-    }
-    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
-        return false;
-    };
-    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
-        r.set_post_pass_enabled(name, enabled)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if pass.is_null() {
+            return false;
+        }
+        let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+            return false;
+        };
+        crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+            r.set_post_pass_enabled(name, enabled)
+        })
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_post_pass_enabled");
+        false
     })
-    .unwrap_or(false)
 }
 
 /// `extern bool renderer_is_post_pass_enabled(Renderer renderer, const char* pass);`
@@ -458,16 +469,22 @@ pub unsafe extern "C" fn renderer_is_post_pass_enabled(
     renderer: u64,
     pass: *const libc::c_char,
 ) -> bool {
-    if pass.is_null() {
-        return false;
-    }
-    let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
-        return false;
-    };
-    crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
-        r.is_post_pass_enabled(name)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if pass.is_null() {
+            return false;
+        }
+        let Some(name) = PostPass::from_name(&unsafe { crate::cstr_to_string(pass, "pass") }) else {
+            return false;
+        };
+        crate::ffi_handles::with(renderer, crate::ffi_handles::RENDERER, |r: &Renderer| {
+            r.is_post_pass_enabled(name)
+        })
+        .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_is_post_pass_enabled");
+        false
     })
-    .unwrap_or(false)
 }
 
 /// `extern int renderer_post_pass_count(Renderer renderer);`
@@ -513,14 +530,20 @@ pub extern "C" fn renderer_remove_reflection_probe(renderer: u64, probe_id: libc
 /// `extern bool renderer_bake_reflection_probes(Renderer renderer, unsigned long long shader, unsigned long long camera);`
 #[no_mangle]
 pub extern "C" fn renderer_bake_reflection_probes(renderer: u64, shader: u64, camera: u64) -> bool {
-    let (Some(renderer), Some(shader), Some(camera)) = (
-        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
-        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
-        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
-    ) else {
-        return false;
-    };
-    renderer.bake_reflection_probes(shader, camera).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(renderer), Some(shader), Some(camera)) = (
+            ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+            ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+            ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+        ) else {
+            return false;
+        };
+        renderer.bake_reflection_probes(shader, camera).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_bake_reflection_probes");
+        false
+    })
 }
 
 /// `extern int renderer_reflection_probe_count(Renderer renderer);`
@@ -980,44 +1003,50 @@ pub unsafe extern "C" fn renderer_upload_texture(
     linear: bool,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return -1;
-    };
-    if rgba.is_null() || width <= 0 || height <= 0 {
-        return -1;
-    }
-    let Some(byte_len) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-    else {
-        return -1;
-    };
-    let name_str = if name.is_null() {
-        String::new()
-    } else {
-        unsafe { crate::cstr_to_string(name, "name") }
-    };
-    let pixels = unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), byte_len) };
-    let color_space = if linear {
-        TextureColorSpace::Linear
-    } else {
-        TextureColorSpace::Srgb
-    };
-    match renderer.upload_texture_with_color_space(
-        name_str,
-        pixels,
-        width as u32,
-        height as u32,
-        color_space,
-    ) {
-        Ok(id) => {
-            if !out_generation.is_null() {
-                unsafe { *out_generation = id.generation() as libc::c_int };
-            }
-            id.index() as libc::c_int
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return -1;
+        };
+        if rgba.is_null() || width <= 0 || height <= 0 {
+            return -1;
         }
-        Err(_) => -1,
-    }
+        let Some(byte_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return -1;
+        };
+        let name_str = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { crate::cstr_to_string(name, "name") }
+        };
+        let pixels = unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), byte_len) };
+        let color_space = if linear {
+            TextureColorSpace::Linear
+        } else {
+            TextureColorSpace::Srgb
+        };
+        match renderer.upload_texture_with_color_space(
+            name_str,
+            pixels,
+            width as u32,
+            height as u32,
+            color_space,
+        ) {
+            Ok(id) => {
+                if !out_generation.is_null() {
+                    unsafe { *out_generation = id.generation() as libc::c_int };
+                }
+                id.index() as libc::c_int
+            }
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_upload_texture");
+        -1
+    })
 }
 
 /// Remove a dynamically uploaded texture by generational handle. Returns `true` on success.
@@ -1027,13 +1056,19 @@ pub extern "C" fn renderer_remove_texture(
     index: libc::c_int,
     generation: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(id) = opt_texture_id(index, generation) else {
-        return false;
-    };
-    renderer.remove_texture(id).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(id) = opt_texture_id(index, generation) else {
+            return false;
+        };
+        renderer.remove_texture(id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_remove_texture");
+        false
+    })
 }
 
 /// Register a runtime PBR material. `alpha_mode`: `0 = Opaque`, `1 = Mask`, `2 = Blend`.
@@ -1068,43 +1103,49 @@ pub unsafe extern "C" fn renderer_add_material(
     metal_gen: libc::c_int,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return -1;
-    };
-    let desc = unsafe {
-        build_material_desc_from_ffi(
-            name,
-            diffuse_r,
-            diffuse_g,
-            diffuse_b,
-            metallic_factor,
-            roughness_factor,
-            opacity,
-            alpha_mode,
-            alpha_cutoff,
-            uv_scale_x,
-            uv_scale_y,
-            uv_offset_x,
-            uv_offset_y,
-            albedo_idx,
-            albedo_gen,
-            normal_idx,
-            normal_gen,
-            rough_idx,
-            rough_gen,
-            metal_idx,
-            metal_gen,
-        )
-    };
-    match renderer.add_material(desc) {
-        Ok(id) => {
-            if !out_generation.is_null() {
-                unsafe { *out_generation = id.generation() as libc::c_int };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return -1;
+        };
+        let desc = unsafe {
+            build_material_desc_from_ffi(
+                name,
+                diffuse_r,
+                diffuse_g,
+                diffuse_b,
+                metallic_factor,
+                roughness_factor,
+                opacity,
+                alpha_mode,
+                alpha_cutoff,
+                uv_scale_x,
+                uv_scale_y,
+                uv_offset_x,
+                uv_offset_y,
+                albedo_idx,
+                albedo_gen,
+                normal_idx,
+                normal_gen,
+                rough_idx,
+                rough_gen,
+                metal_idx,
+                metal_gen,
+            )
+        };
+        match renderer.add_material(desc) {
+            Ok(id) => {
+                if !out_generation.is_null() {
+                    unsafe { *out_generation = id.generation() as libc::c_int };
+                }
+                id.index() as libc::c_int
             }
-            id.index() as libc::c_int
+            Err(_) => -1,
         }
-        Err(_) => -1,
-    }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_add_material");
+        -1
+    })
 }
 
 /// Update an existing live PBR material in place. Returns `true` on success.
@@ -1138,38 +1179,44 @@ pub unsafe extern "C" fn renderer_update_material(
     metal_idx: libc::c_int,
     metal_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(id) = opt_material_id(id_index, id_generation) else {
-        return false;
-    };
-    let desc = unsafe {
-        build_material_desc_from_ffi(
-            name,
-            diffuse_r,
-            diffuse_g,
-            diffuse_b,
-            metallic_factor,
-            roughness_factor,
-            opacity,
-            alpha_mode,
-            alpha_cutoff,
-            uv_scale_x,
-            uv_scale_y,
-            uv_offset_x,
-            uv_offset_y,
-            albedo_idx,
-            albedo_gen,
-            normal_idx,
-            normal_gen,
-            rough_idx,
-            rough_gen,
-            metal_idx,
-            metal_gen,
-        )
-    };
-    renderer.update_material(id, desc).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(id) = opt_material_id(id_index, id_generation) else {
+            return false;
+        };
+        let desc = unsafe {
+            build_material_desc_from_ffi(
+                name,
+                diffuse_r,
+                diffuse_g,
+                diffuse_b,
+                metallic_factor,
+                roughness_factor,
+                opacity,
+                alpha_mode,
+                alpha_cutoff,
+                uv_scale_x,
+                uv_scale_y,
+                uv_offset_x,
+                uv_offset_y,
+                albedo_idx,
+                albedo_gen,
+                normal_idx,
+                normal_gen,
+                rough_idx,
+                rough_gen,
+                metal_idx,
+                metal_gen,
+            )
+        };
+        renderer.update_material(id, desc).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_update_material");
+        false
+    })
 }
 
 /// Remove a live PBR material by generational handle. Returns `true` on success.
@@ -1179,13 +1226,19 @@ pub extern "C" fn renderer_remove_material(
     index: libc::c_int,
     generation: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(id) = opt_material_id(index, generation) else {
-        return false;
-    };
-    renderer.remove_material(id).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(id) = opt_material_id(index, generation) else {
+            return false;
+        };
+        renderer.remove_material(id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_remove_material");
+        false
+    })
 }
 
 /// Look up a live PBR material by name. Returns its slot index (`>= 0`) and writes
@@ -1198,22 +1251,28 @@ pub unsafe extern "C" fn renderer_material_id_by_name(
     name: *const libc::c_char,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return -1;
-    };
-    if name.is_null() {
-        return -1;
-    }
-    let name_str = unsafe { crate::cstr_to_string(name, "name") };
-    match renderer.material_id_by_name(&name_str) {
-        Some(id) => {
-            if !out_generation.is_null() {
-                unsafe { *out_generation = id.generation() as libc::c_int };
-            }
-            id.index() as libc::c_int
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return -1;
+        };
+        if name.is_null() {
+            return -1;
         }
-        None => -1,
-    }
+        let name_str = unsafe { crate::cstr_to_string(name, "name") };
+        match renderer.material_id_by_name(&name_str) {
+            Some(id) => {
+                if !out_generation.is_null() {
+                    unsafe { *out_generation = id.generation() as libc::c_int };
+                }
+                id.index() as libc::c_int
+            }
+            None => -1,
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_material_id_by_name");
+        -1
+    })
 }
 
 /// Assign a runtime PBR material to a live mesh. Pass `mat_index < 0` to clear.
@@ -1225,14 +1284,20 @@ pub extern "C" fn renderer_set_mesh_material(
     mat_index: libc::c_int,
     mat_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return false;
-    };
-    let mat_id = opt_material_id(mat_index, mat_gen);
-    renderer.set_mesh_material(mesh_id, mat_id).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        let mat_id = opt_material_id(mat_index, mat_gen);
+        renderer.set_mesh_material(mesh_id, mat_id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_mesh_material");
+        false
+    })
 }
 
 /// Look up a live mesh by name. Returns its slot index (`>= 0`) and writes its
@@ -1245,22 +1310,28 @@ pub unsafe extern "C" fn renderer_mesh_id_by_name(
     name: *const libc::c_char,
     out_generation: *mut libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return -1;
-    };
-    if name.is_null() {
-        return -1;
-    }
-    let name_str = unsafe { crate::cstr_to_string(name, "name") };
-    match renderer.mesh_id_by_name(&name_str) {
-        Some(id) => {
-            if !out_generation.is_null() {
-                unsafe { *out_generation = id.generation() as libc::c_int };
-            }
-            id.index() as libc::c_int
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return -1;
+        };
+        if name.is_null() {
+            return -1;
         }
-        None => -1,
-    }
+        let name_str = unsafe { crate::cstr_to_string(name, "name") };
+        match renderer.mesh_id_by_name(&name_str) {
+            Some(id) => {
+                if !out_generation.is_null() {
+                    unsafe { *out_generation = id.generation() as libc::c_int };
+                }
+                id.index() as libc::c_int
+            }
+            None => -1,
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_mesh_id_by_name");
+        -1
+    })
 }
 
 /// Update a live mesh's transform from 16 column-major floats. Returns `true` on success.
@@ -1273,18 +1344,24 @@ pub unsafe extern "C" fn renderer_set_mesh_transform(
     mesh_gen: libc::c_int,
     matrix_col_major: *const libc::c_float,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return false;
-    };
-    if matrix_col_major.is_null() {
-        return false;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(matrix_col_major, 16) };
-    let mat = Mat4::from_cols_slice(slice);
-    renderer.set_mesh_transform(mesh_id, mat).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        if matrix_col_major.is_null() {
+            return false;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(matrix_col_major, 16) };
+        let mat = Mat4::from_cols_slice(slice);
+        renderer.set_mesh_transform(mesh_id, mat).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_mesh_transform");
+        false
+    })
 }
 
 /// Remove a live mesh by generational handle. Returns `true` on success.
@@ -1294,13 +1371,19 @@ pub extern "C" fn renderer_remove_mesh(
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return false;
-    };
-    renderer.remove_mesh(mesh_id).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        renderer.remove_mesh(mesh_id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_remove_mesh");
+        false
+    })
 }
 
 /// Set hardware instancing transforms (`instance_count` × 16 column-major floats).
@@ -1316,27 +1399,33 @@ pub unsafe extern "C" fn renderer_set_mesh_instances(
     matrices_col_major: *const libc::c_float,
     instance_count: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return false;
-    };
-    if instance_count < 0 {
-        return false;
-    }
-    if instance_count == 0 {
-        return renderer.clear_mesh_instances(mesh_id).is_ok();
-    }
-    if matrices_col_major.is_null() {
-        return false;
-    }
-    let Some(total_floats) = (instance_count as usize).checked_mul(16) else {
-        return false;
-    };
-    let raw = unsafe { std::slice::from_raw_parts(matrices_col_major, total_floats) };
-    let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
-    renderer.set_mesh_instances(mesh_id, &transforms).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        if instance_count < 0 {
+            return false;
+        }
+        if instance_count == 0 {
+            return renderer.clear_mesh_instances(mesh_id).is_ok();
+        }
+        if matrices_col_major.is_null() {
+            return false;
+        }
+        let Some(total_floats) = (instance_count as usize).checked_mul(16) else {
+            return false;
+        };
+        let raw = unsafe { std::slice::from_raw_parts(matrices_col_major, total_floats) };
+        let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+        renderer.set_mesh_instances(mesh_id, &transforms).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_set_mesh_instances");
+        false
+    })
 }
 
 /// Clear custom hardware instances from a live mesh. Returns `true` on success.
@@ -1346,13 +1435,19 @@ pub extern "C" fn renderer_clear_mesh_instances(
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> bool {
-    let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return false;
-    };
-    renderer.clear_mesh_instances(mesh_id).is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_mut!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return false;
+        };
+        renderer.clear_mesh_instances(mesh_id).is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_clear_mesh_instances");
+        false
+    })
 }
 
 /// Return the active instance count for a live mesh (`1` if non-instanced, `-1` if stale).
@@ -1362,16 +1457,22 @@ pub extern "C" fn renderer_mesh_instance_count(
     mesh_index: libc::c_int,
     mesh_gen: libc::c_int,
 ) -> libc::c_int {
-    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return -1;
-    };
-    let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
-        return -1;
-    };
-    renderer
-        .mesh_instance_count(mesh_id)
-        .map(|c| c as libc::c_int)
-        .unwrap_or(-1)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return -1;
+        };
+        let Some(mesh_id) = opt_mesh_id(mesh_index, mesh_gen) else {
+            return -1;
+        };
+        renderer
+            .mesh_instance_count(mesh_id)
+            .map(|c| c as libc::c_int)
+            .unwrap_or(-1)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_mesh_instance_count");
+        -1
+    })
 }
 
 /// Upload or replace per-vertex 4-bone skeletal skinning influences for a live mesh (`B-096`).
@@ -1545,8 +1646,13 @@ pub extern "C" fn renderer_clear_skin_palette(
 /// Clear any active editor overlay batch.
 #[no_mangle]
 pub extern "C" fn renderer_clear_overlay(renderer: u64) {
-    if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
-        renderer.clear_overlay();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(renderer) = ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer) {
+            renderer.clear_overlay();
+        }
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in renderer_clear_overlay");
     }
 }
 
@@ -1564,38 +1670,50 @@ pub unsafe extern "C" fn renderer_pick_ray(
     out_mesh_gen: *mut libc::c_int,
     out_distance: *mut libc::c_float,
 ) -> libc::c_int {
-    let (Some(renderer), Some(camera)) = (
-        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
-        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
-    ) else {
-        return -1;
-    };
-    match renderer.pick_ray(camera, ndc_x, ndc_y) {
-        Some((mesh_id, hit)) => {
-            if !out_mesh_gen.is_null() {
-                unsafe { *out_mesh_gen = mesh_id.generation() as libc::c_int };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(renderer), Some(camera)) = (
+            ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+            ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+        ) else {
+            return -1;
+        };
+        match renderer.pick_ray(camera, ndc_x, ndc_y) {
+            Some((mesh_id, hit)) => {
+                if !out_mesh_gen.is_null() {
+                    unsafe { *out_mesh_gen = mesh_id.generation() as libc::c_int };
+                }
+                if !out_distance.is_null() {
+                    unsafe { *out_distance = hit.distance };
+                }
+                mesh_id.index() as libc::c_int
             }
-            if !out_distance.is_null() {
-                unsafe { *out_distance = hit.distance };
-            }
-            mesh_id.index() as libc::c_int
+            None => -1,
         }
-        None => -1,
-    }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_pick_ray");
+        -1
+    })
 }
 
 /// Resize the renderer swapchain/surface to `(width, height)`. Returns `true` if resized.
 #[no_mangle]
 pub extern "C" fn renderer_resize(renderer: u64, width: libc::c_int, height: libc::c_int) -> bool {
-    let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
-        return false;
-    };
-    if width <= 0 || height <= 0 {
-        return false;
-    }
-    renderer
-        .resize(width as u32, height as u32)
-        .unwrap_or(false)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(renderer) = (ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer)) else {
+            return false;
+        };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        renderer
+            .resize(width as u32, height as u32)
+            .unwrap_or(false)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_resize");
+        false
+    })
 }
 
 /// Render a frame using an explicit pixel extent `(width, height)`. Returns `true` on success.
@@ -1607,24 +1725,35 @@ pub extern "C" fn renderer_render_with_extent(
     width: libc::c_int,
     height: libc::c_int,
 ) -> bool {
-    let (Some(renderer), Some(shader), Some(camera)) = (
-        ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
-        ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
-        ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
-    ) else {
-        return false;
-    };
-    if width <= 0 || height <= 0 {
-        return false;
-    }
-    renderer
-        .render_with_extent(shader, camera, width as u32, height as u32)
-        .is_ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(renderer), Some(shader), Some(camera)) = (
+            ffi_ref!(Renderer, crate::ffi_handles::RENDERER, renderer),
+            ffi_ref!(Shader, crate::ffi_handles::SHADER, shader),
+            ffi_ref!(Camera, crate::ffi_handles::CAMERA, camera),
+        ) else {
+            return false;
+        };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        renderer
+            .render_with_extent(shader, camera, width as u32, height as u32)
+            .is_ok()
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("quick3d: panic caught in renderer_render_with_extent");
+        false
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn free_renderer(handle: u64) {
-    crate::ffi_handles::remove::<Renderer>(handle, crate::ffi_handles::RENDERER);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi_handles::remove::<Renderer>(handle, crate::ffi_handles::RENDERER);
+    }));
+    if result.is_err() {
+        eprintln!("quick3d: panic caught in free_renderer");
+    }
 }
 
 #[no_mangle]

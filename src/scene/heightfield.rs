@@ -193,18 +193,38 @@ impl Heightfield {
 
         let center_x = center[0];
         let center_z = center[1];
+        let max_col_idx = self.columns - 1;
+        let max_row_idx = self.rows - 1;
+        let min_col_f = ((center_x - radius - self.origin.x) / self.x_spacing).floor();
+        let max_col_f = ((center_x + radius - self.origin.x) / self.x_spacing).ceil();
+        let min_row_f = ((center_z - radius - self.origin.z) / self.z_spacing).floor();
+        let max_row_f = ((center_z + radius - self.origin.z) / self.z_spacing).ceil();
+        if max_col_f < 0.0
+            || max_row_f < 0.0
+            || min_col_f > max_col_idx as f32
+            || min_row_f > max_row_idx as f32
+        {
+            return 0;
+        }
+        let min_col = min_col_f.max(0.0).min(max_col_idx as f32) as usize;
+        let max_col = max_col_f.max(0.0).min(max_col_idx as f32) as usize;
+        let min_row = min_row_f.max(0.0).min(max_row_idx as f32) as usize;
+        let max_row = max_row_f.max(0.0).min(max_row_idx as f32) as usize;
+        let radius_sq = radius * radius;
         let mut affected = 0usize;
 
-        for row in 0..self.rows {
+        for row in min_row..=max_row {
             let z = self.origin.z + row as f32 * self.z_spacing;
-            for column in 0..self.columns {
+            let dz = z - center_z;
+            let dz_sq = dz * dz;
+            for column in min_col..=max_col {
                 let x = self.origin.x + column as f32 * self.x_spacing;
                 let dx = x - center_x;
-                let dz = z - center_z;
-                let distance = (dx * dx + dz * dz).sqrt();
-                if distance > radius {
+                let dist_sq = dx * dx + dz_sq;
+                if dist_sq > radius_sq {
                     continue;
                 }
+                let distance = dist_sq.sqrt();
 
                 let normalized = if radius > f32::EPSILON {
                     (distance / radius).clamp(0.0, 1.0)
@@ -370,6 +390,11 @@ impl Heightfield {
             return None;
         }
         let direction = ray_direction.normalize();
+        let (min_b, max_b) = self.bounds();
+        let pad = Vec3::splat(1e-5);
+        if !ray_aabb_intersect(ray_origin, direction, min_b - pad, max_b + pad, max_distance) {
+            return None;
+        }
         let mut best: Option<HeightfieldRayHit> = None;
         for row in 0..self.rows - 1 {
             for column in 0..self.columns - 1 {
@@ -956,7 +981,7 @@ impl TerrainQuadtree {
             let local_transform = graph
                 .node_for_mesh(mesh_idx)
                 .and_then(|id| graph.node(id))
-                .map(|n| n.world_transform)
+                .map(|n| n.local_matrix())
                 .unwrap_or(Mat4::IDENTITY);
             if graph
                 .update_mesh_node(
@@ -984,6 +1009,41 @@ impl TerrainQuadtree {
         }
         out
     }
+}
+
+fn ray_aabb_intersect(
+    origin: Vec3,
+    direction: Vec3,
+    min_b: Vec3,
+    max_b: Vec3,
+    max_distance: f32,
+) -> bool {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_distance;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = direction[axis];
+        let lo = min_b[axis];
+        let hi = max_b[axis];
+        if d.abs() <= f32::EPSILON {
+            if o < lo || o > hi {
+                return false;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t0 = (lo - o) * inv_d;
+            let mut t1 = (hi - o) * inv_d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn sample_axis_coords(start: usize, end: usize, step: usize) -> Vec<usize> {
@@ -1325,7 +1385,11 @@ impl TerrainSplatMap {
         }
         let width = heightfield.columns();
         let height = heightfield.rows();
-        let mut weights = vec![0.0f32; width * height * layer_count];
+        let total = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(layer_count))
+            .ok_or(HeightfieldError::InvalidDimensions)?;
+        let mut weights = vec![0.0f32; total];
         for row in 0..height {
             for col in 0..width {
                 let h = heightfield.sample(row, col).unwrap_or(0.0);

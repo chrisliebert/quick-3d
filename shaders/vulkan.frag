@@ -408,15 +408,15 @@ float visibilityAshikhmin(float NdotV, float NdotL) {
 // Direct point/spot light radiance using the same Cook-Torrance BRDF as the sun.
 // Attenuation is inverse-square with a smooth range cutoff.
 vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
-                            float metallic, vec3 worldPos, vec3 F0);
+                            float metallic, vec3 worldPos, vec3 F0, float transmission);
 
-vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, vec3 worldPos) {
+vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic,
+                 vec3 worldPos, vec3 F0, float transmission) {
     vec3 acc = vec3(0.0);
     if (ubo.lightParams.x < 0.5) {
         return acc;
     }
     int count = min(clamp(int(ubo.lightParams.y), 0, 1024), lightBuffer.lights.length());
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     // Forward3D clustered froxel lookup (16x16 screen tiles x logarithmic Z slices).
     if (clusterGrid.cells.length() > 0u && clusterGrid.cells[0].y != 0xFFFFFFFFu && ubo.clusterParams.z > 0.5) {
@@ -437,14 +437,14 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
                 if (slot >= maxIdx) { break; }
                 int i = int(clusterIndices.data[1u + slot]);
                 if (i < 0 || i >= count) { continue; }
-                acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+                acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission);
             }
         }
         return acc;
     }
 
     for (int i = 0; i < count; ++i) {
-        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission);
     }
     return acc;
 }
@@ -464,7 +464,8 @@ vec3 decodeOctahedralDir(vec2 oct) {
 
 // Analytical Karis (2013) representative-point shading for Rect & Tube area lights (B-155).
 vec3 evaluateAreaLight(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
-                       float metallic, vec3 worldPos, vec3 F0, float range, float ltype) {
+                       float metallic, vec3 worldPos, vec3 F0, float transmission,
+                       float range, float ltype) {
     vec3 center = lightBuffer.lights[i].position.xyz;
     vec3 axis = lightBuffer.lights[i].direction.xyz;
     float aLenSq = dot(axis, axis);
@@ -560,21 +561,21 @@ vec3 evaluateAreaLight(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
     float NDF = distributionGGX(N, Hs, roughness) * normFactor;
     float G = geometrySmith(N, V, Ls, roughness);
     vec3 F = fresnelSchlick(max(dot(Hs, V), 0.0), F0);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
     vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotLs + 0.0001);
     vec3 radiance = lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w * attenuation * facing;
     return (kD * albedo / PI * NdotLd + specular * NdotLs) * radiance;
 }
 
 vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
-                            float metallic, vec3 worldPos, vec3 F0) {
+                            float metallic, vec3 worldPos, vec3 F0, float transmission) {
         float range = lightBuffer.lights[i].position.w;
         if (range <= 0.0) {
             return vec3(0.0);
         }
         float ltype = lightBuffer.lights[i].direction.w;
         if (ltype > 1.5) {
-            return evaluateAreaLight(i, N, V, albedo, roughness, metallic, worldPos, F0, range, ltype);
+            return evaluateAreaLight(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission, range, ltype);
         }
         vec3 toLight = lightBuffer.lights[i].position.xyz - worldPos;
         float dist = max(length(toLight), 1e-4);
@@ -593,7 +594,7 @@ vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
         float NDF = distributionGGX(N, H, roughness);
         float G = geometrySmith(N, V, L, roughness);
         vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
         vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
         float shadow = 1.0 - localShadow(i, worldPos);
         return (kD * albedo / PI + specular) * lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w
@@ -664,8 +665,7 @@ vec3 sampleIrradiance(vec3 N, vec3 sunDir, vec3 fallback) {
     return fallback;
 }
 
-bool projectWorldToUv(vec3 worldPos, out vec2 uv, out float depth) {
-    mat4 viewProj = vulkanClipMatrix() * ubo.projection * ubo.view;
+bool projectWorldToUv(vec3 worldPos, mat4 viewProj, out vec2 uv, out float depth) {
     vec4 clip = viewProj * vec4(worldPos, 1.0);
     if (clip.w <= 1e-5) {
         return false;
@@ -674,6 +674,11 @@ bool projectWorldToUv(vec3 worldPos, out vec2 uv, out float depth) {
     uv = ndc.xy * 0.5 + 0.5;
     depth = ndc.z;
     return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && depth >= 0.0 && depth <= 1.0;
+}
+
+bool projectWorldToUv(vec3 worldPos, out vec2 uv, out float depth) {
+    mat4 viewProj = vulkanClipMatrix() * ubo.projection * ubo.view;
+    return projectWorldToUv(worldPos, viewProj, uv, depth);
 }
 
 vec3 reconstructWorld(vec2 uv, float depth) {
@@ -687,6 +692,7 @@ vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
         return fallback;
     }
 
+    mat4 viewProj = vulkanClipMatrix() * ubo.projection * ubo.view;
     float stepLen = 0.18;
     vec3 pos = origin + R * 0.08;
     vec3 hitColor = fallback;
@@ -698,7 +704,7 @@ vec3 traceScreenSpaceReflection(vec3 origin, vec3 R, vec3 fallback) {
 
         vec2 uv;
         float rayDepth;
-        if (!projectWorldToUv(pos, uv, rayDepth)) {
+        if (!projectWorldToUv(pos, viewProj, uv, rayDepth)) {
             break;
         }
 
@@ -772,6 +778,7 @@ vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
     vec2 currentTexCoords = texCoords;
     float currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
 
+    int hitLayer = 0;
     for (int i = 0; i < 32; ++i) {
         if (currentLayerDepth >= currentDepthMapValue || float(i) >= numLayers) {
             break;
@@ -779,6 +786,10 @@ vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
         currentTexCoords -= deltaTexCoords;
         currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
         currentLayerDepth += layerDepth;
+        hitLayer = i + 1;
+    }
+    if (hitLayer == 0) {
+        return texCoords;
     }
 
     vec2 prevTexCoords = currentTexCoords + deltaTexCoords;
@@ -1007,7 +1018,7 @@ void main() {
             sheenLo += (1.0 - shadow) * sheenColor * (shD * shV) * radiance * NdotL;
         }
     }
-    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
+    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos, F0, transmission);
 
     // Sky/ground hemisphere irradiance, refined by the prefiltered IBL chain.
     Q3D_MP float up = N.y * 0.5 + 0.5;

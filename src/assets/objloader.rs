@@ -1,7 +1,7 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -279,12 +279,12 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
 
     let mut materials = Vec::with_capacity(tobj_materials.len() + 1);
     let mut images: Vec<ImageBlob> = Vec::new();
-    let mut loaded_textures: HashMap<String, String> = HashMap::new();
+    let mut loaded_textures: HashSet<String> = HashSet::new();
 
     let mut load_tex_blob = |tex_ref: &str| -> Option<String> {
         let (norm_key, full_path) = resolve_texture_path(tex_ref, model_dir)?;
-        if let Some(existing_key) = loaded_textures.get(&norm_key) {
-            return Some(existing_key.clone());
+        if loaded_textures.contains(&norm_key) {
+            return Some(norm_key);
         }
         const MAX_TEXTURE_FILE_BYTES: u64 = 256 * 1024 * 1024;
         if fs::metadata(&full_path)
@@ -299,7 +299,7 @@ pub fn load_obj_scene(requested_path: impl AsRef<Path>) -> Result<Scene, SceneEr
             name: norm_key.clone(),
             image: final_bytes,
         });
-        loaded_textures.insert(norm_key.clone(), norm_key.clone());
+        loaded_textures.insert(norm_key.clone());
         Some(norm_key)
     };
 

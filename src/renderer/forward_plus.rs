@@ -127,7 +127,13 @@ pub fn tile_frustum_planes(
     // `view * inv_view_proj` maps NDC -> view space, so its inverse is the
     // view -> clip matrix whose Gribb-Hartmann rows are the frustum planes.
     let inv = Mat4::from_cols_array_2d(inv_view_proj);
-    let view_to_clip = (Mat4::from_cols_array_2d(view) * inv).inverse();
+    let clip_to_view = Mat4::from_cols_array_2d(view) * inv;
+    let det = clip_to_view.determinant();
+    let view_to_clip = if det.is_finite() && det.abs() > 1e-12 {
+        clip_to_view.inverse()
+    } else {
+        Mat4::IDENTITY
+    };
     let m = view_to_clip.to_cols_array_2d();
     let row = |i: usize| Vec4::new(m[0][i], m[1][i], m[2][i], m[3][i]);
     let r0 = row(0);
@@ -324,29 +330,86 @@ pub fn build_cluster_light_lists(
     let (gx, gy, gz) = cluster_grid_dims(width, height);
     let mut grid = vec![[0u32; 2]; (gx * gy * gz) as usize];
     let mut indices = vec![0u32];
+
+    let view_mat = Mat4::from_cols_array_2d(view);
+    let inv = Mat4::from_cols_array_2d(inv_view_proj);
+    let clip_to_view = view_mat * inv;
+    let det = clip_to_view.determinant();
+    let view_to_clip = if det.is_finite() && det.abs() > 1e-12 {
+        clip_to_view.inverse()
+    } else {
+        Mat4::IDENTITY
+    };
+    let m = view_to_clip.to_cols_array_2d();
+    let row = |i: usize| Vec4::new(m[0][i], m[1][i], m[2][i], m[3][i]);
+    let r0 = row(0);
+    let r1 = row(1);
+    let r3 = row(3);
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+
+    // Precompute tile XY frustum planes once per tile (reused across all Z slices).
+    let mut tile_planes = Vec::with_capacity((gx * gy) as usize);
+    for ty in 0..gy {
+        let y0 = (ty as f32 * TILE_SIZE as f32) / h * 2.0 - 1.0;
+        let y1 = ((ty + 1) as f32 * TILE_SIZE as f32).min(h) / h * 2.0 - 1.0;
+        let bottom = normalize_plane(r1 - r3 * y0);
+        let top = normalize_plane(r3 * y1 - r1);
+        for tx in 0..gx {
+            let x0 = (tx as f32 * TILE_SIZE as f32) / w * 2.0 - 1.0;
+            let x1 = ((tx + 1) as f32 * TILE_SIZE as f32).min(w) / w * 2.0 - 1.0;
+            tile_planes.push([
+                normalize_plane(r0 - r3 * x0),
+                normalize_plane(r3 * x1 - r0),
+                bottom,
+                top,
+                [0.0; 4],
+                [0.0; 4],
+            ]);
+        }
+    }
+
+    // Transform active lights into view space once.
+    let active_lights: Vec<(usize, Vec3, f32)> = lights
+        .iter()
+        .take(light_count.min(MAX_LIGHTS).min(lights.len()))
+        .enumerate()
+        .filter_map(|(i, light)| {
+            let radius = crate::renderer::light_culling_radius(light);
+            if radius <= 0.0 {
+                return None;
+            }
+            let world = Vec3::new(light.position[0], light.position[1], light.position[2]);
+            Some((i, view_mat.transform_point3(world), radius))
+        })
+        .collect();
+
+    let mut scratch = Vec::with_capacity(MAX_LIGHTS_PER_CLUSTER);
     for tz in 0..gz {
+        let (slice_near, slice_far) = cluster_z_bounds(tz, near, far, Z_SLICES);
+        let near_plane = [0.0, 0.0, -1.0, -slice_near];
+        let far_plane = [0.0, 0.0, 1.0, slice_far];
         for ty in 0..gy {
             for tx in 0..gx {
-                let list = cull_froxel_lights(
-                    tx,
-                    ty,
-                    tz,
-                    width,
-                    height,
-                    near,
-                    far,
-                    view,
-                    inv_view_proj,
-                    lights,
-                    light_count,
-                );
+                let mut planes = tile_planes[(ty * gx + tx) as usize];
+                planes[4] = near_plane;
+                planes[5] = far_plane;
+                scratch.clear();
+                for &(i, center, radius) in &active_lights {
+                    if sphere_intersects_planes(center, radius, &planes) {
+                        scratch.push(i);
+                        if scratch.len() >= MAX_LIGHTS_PER_CLUSTER {
+                            break;
+                        }
+                    }
+                }
                 let offset = (indices.len() - 1) as u32;
                 let cell_idx = cluster_index(tx, ty, tz, gx, gy);
-                if list.is_empty() || (offset as usize) + list.len() > MAX_CLUSTER_INDICES {
+                if scratch.is_empty() || (offset as usize) + scratch.len() > MAX_CLUSTER_INDICES {
                     grid[cell_idx] = [0, 0];
                 } else {
-                    grid[cell_idx] = [offset, list.len() as u32];
-                    for idx in list {
+                    grid[cell_idx] = [offset, scratch.len() as u32];
+                    for &idx in &scratch {
                         indices.push(idx as u32);
                     }
                 }

@@ -316,7 +316,7 @@ fn point_local_shadow(slot: i32, world_pos: vec3<f32>) -> f32 {
     let near_p = ls.params.z;
     let far_p = max(ls.position_far.w, near_p + 0.5);
     let major = max(abs(to_light.x), max(abs(to_light.y), abs(to_light.z)));
-    let bias = 0.02 * far_p;
+    let bias = max(0.008 * far_p, 0.04);
     let ref_depth = local_shadow_depth_ref(max(major - bias, near_p), near_p, far_p);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir.y) < 0.99);
     let tangent = normalize(cross(dir, up_ref));
@@ -340,7 +340,8 @@ fn spot_local_shadow(slot: i32, world_pos: vec3<f32>) -> f32 {
         return 0.0;
     }
     let s = ndc.x * 0.5 + 0.5;
-    let t = ndc.y * 0.5 + 0.5;
+    // WebGPU NDC is +Y up while texture UV v=0 is at the top of the depth attachment.
+    let t = 0.5 - ndc.y * 0.5;
     let layer = i32(ls.params.x + 0.5);
     let ref_depth = clamp(ndc.z - 0.002, 0.0, 1.0);
     let dims = max(f32(textureDimensions(local_shadow_cubes, 0).x), 1.0);
@@ -1039,7 +1040,13 @@ fn fs_main(in: FragmentInput) -> @location(0) vec4<f32> {
         if (dot(refract_dir, refract_dir) < 1e-6) {
             refract_dir = -v;
         }
-        let bg_sample = sample_environment_lod(refract_dir, fallback_l, roughness * max_ibl_lod);
+        var bg_sample = sample_environment_lod(refract_dir, fallback_l, roughness * max_ibl_lod);
+        if (ubo.reflection_params.w > 0.5) {
+            let refr_proj = project_world_to_uv(in.world_pos + refract_dir * 0.5);
+            if (refr_proj.w > 0.5) {
+                bg_sample = textureSampleLevel(scene_history_color, skybox_sampler, refr_proj.xy, 0.0).rgb;
+            }
+        }
         transmitted = bg_sample * albedo * (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic) * transmission;
     }
 
