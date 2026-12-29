@@ -7,8 +7,8 @@
 // neighbours (chosen by quadric error) instead of creating a new position.
 
 use crate::common::{Mesh, Vertex8f32};
-use glam::Vec3;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Number of extra LOD levels generated per mesh.
 pub const LOD_LEVELS: usize = 2;
@@ -54,15 +54,18 @@ impl Quadric {
     }
 
     fn error(&self, p: [f64; 3]) -> f64 {
-        let v = [p[0], p[1], p[2], 1.0];
-        let mut e = 0.0;
-        for r in 0..4 {
-            for c in 0..4 {
-                let (rr, cc) = if r <= c { (r, c) } else { (c, r) };
-                e += v[r] * self.m[Self::idx(rr, cc)] * v[c];
-            }
-        }
-        e
+        let [x, y, z] = p;
+        let m = &self.m;
+        m[0] * x * x
+            + 2.0 * m[1] * x * y
+            + 2.0 * m[2] * x * z
+            + 2.0 * m[3] * x
+            + m[4] * y * y
+            + 2.0 * m[5] * y * z
+            + 2.0 * m[6] * y
+            + m[7] * z * z
+            + 2.0 * m[8] * z
+            + m[9]
     }
 }
 
@@ -119,6 +122,9 @@ struct Vert {
     quadric: Quadric,
     /// Live triangles referencing this vertex.
     tris: HashSet<usize>,
+    /// Generation counter incremented whenever this vertex's quadric or
+    /// adjacency changes, used for lazy invalidation in the collapse heap.
+    gen: u32,
     alive: bool,
 }
 
@@ -159,6 +165,39 @@ struct Collapse {
     b: u32,
     keep: u32,
     err: f64,
+    gen_a: u32,
+    gen_b: u32,
+}
+
+impl PartialEq for Collapse {
+    fn eq(&self, other: &Self) -> bool {
+        self.err.total_cmp(&other.err) == Ordering::Equal
+            && self.a == other.a
+            && self.b == other.b
+            && self.gen_a == other.gen_a
+            && self.gen_b == other.gen_b
+    }
+}
+
+impl Eq for Collapse {}
+
+impl PartialOrd for Collapse {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Collapse {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so BinaryHeap pops the smallest error first.
+        other
+            .err
+            .total_cmp(&self.err)
+            .then_with(|| other.a.cmp(&self.a))
+            .then_with(|| other.b.cmp(&self.b))
+            .then_with(|| other.gen_a.cmp(&self.gen_a))
+            .then_with(|| other.gen_b.cmp(&self.gen_b))
+    }
 }
 
 fn edge_key(a: u32, b: u32) -> (u32, u32) {
@@ -169,7 +208,26 @@ fn edge_key(a: u32, b: u32) -> (u32, u32) {
     }
 }
 
-fn build_collapses(verts: &[Vert], tris: &[Tri]) -> Vec<Collapse> {
+fn make_collapse(ra: u32, rb: u32, verts: &[Vert]) -> Collapse {
+    let (a, b) = edge_key(ra, rb);
+    let va = &verts[a as usize];
+    let vb = &verts[b as usize];
+    let mut q = va.quadric;
+    q.add(&vb.quadric);
+    let ea = q.error(va.pos);
+    let eb = q.error(vb.pos);
+    let (keep, err) = if ea <= eb { (a, ea) } else { (b, eb) };
+    Collapse {
+        a,
+        b,
+        keep,
+        err,
+        gen_a: va.gen,
+        gen_b: vb.gen,
+    }
+}
+
+fn build_collapse_heap(verts: &[Vert], tris: &[Tri]) -> BinaryHeap<Collapse> {
     let mut edges: HashSet<(u32, u32)> = HashSet::new();
     for t in tris.iter().filter(|t| t.alive) {
         for i in 0..3 {
@@ -182,24 +240,43 @@ fn build_collapses(verts: &[Vert], tris: &[Tri]) -> Vec<Collapse> {
             }
         }
     }
-    let mut out = Vec::with_capacity(edges.len());
+    let mut heap = BinaryHeap::with_capacity(edges.len());
     for (ra, rb) in edges {
-        let qa = &verts[ra as usize].quadric;
-        let qb = &verts[rb as usize].quadric;
-        let mut q = *qa;
-        q.add(qb);
-        let ea = q.error(verts[ra as usize].pos);
-        let eb = q.error(verts[rb as usize].pos);
-        let (keep, err) = if ea <= eb { (ra, ea) } else { (rb, eb) };
-        out.push(Collapse {
-            a: ra,
-            b: rb,
-            keep,
-            err,
-        });
+        let c = make_collapse(ra, rb, verts);
+        if c.err.is_finite() {
+            heap.push(c);
+        }
     }
-    out.sort_by(|x, y| x.err.total_cmp(&y.err));
-    out
+    heap
+}
+
+fn push_incident_collapses(
+    v: u32,
+    verts: &[Vert],
+    tris: &[Tri],
+    heap: &mut BinaryHeap<Collapse>,
+) {
+    let mut neighbors: HashSet<u32> = HashSet::new();
+    for &ti in &verts[v as usize].tris {
+        let Some(t) = tris.get(ti) else {
+            continue;
+        };
+        if !t.alive {
+            continue;
+        }
+        for &vi in &t.v {
+            let r = verts[vi as usize].root(verts);
+            if r != v && verts[r as usize].alive {
+                neighbors.insert(r);
+            }
+        }
+    }
+    for nb in neighbors {
+        let c = make_collapse(v, nb, verts);
+        if c.err.is_finite() {
+            heap.push(c);
+        }
+    }
 }
 
 /// Generates `levels` progressively coarser index buffers for `mesh` using
@@ -215,7 +292,7 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
     if levels == 0 || base_tris < 12 {
         return Vec::new();
     }
-    let verts: Vec<Vert> = mesh
+    let mut verts: Vec<Vert> = mesh
         .vertices
         .iter()
         .map(|v| Vert {
@@ -223,15 +300,15 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
             pos: vertex_pos(v),
             quadric: Quadric::default(),
             tris: HashSet::new(),
+            gen: 0,
             alive: true,
         })
         .collect();
-    let mut verts = verts;
     for (i, v) in verts.iter_mut().enumerate() {
         v.parent = i as u32;
     }
     let mut tris: Vec<Tri> = if mesh.indices.is_empty() {
-        (0..mesh.vertices.len() as u32)
+        (0..(base_tris * 3) as u32)
             .step_by(3)
             .map(|i| Tri {
                 v: [i, i + 1, i + 2],
@@ -239,11 +316,18 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
             })
             .collect()
     } else {
+        let vlen = mesh.vertices.len();
         mesh.indices
             .chunks_exact(3)
-            .map(|c| Tri {
-                v: [c[0], c[1], c[2]],
-                alive: true,
+            .filter_map(|c| {
+                if (c[0] as usize) < vlen && (c[1] as usize) < vlen && (c[2] as usize) < vlen {
+                    Some(Tri {
+                        v: [c[0], c[1], c[2]],
+                        alive: true,
+                    })
+                } else {
+                    None
+                }
             })
             .collect()
     };
@@ -259,6 +343,7 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
         }
     }
 
+    let mut heap = build_collapse_heap(&verts, &tris);
     let mut lods = Vec::with_capacity(levels);
     let mut current_tris = tris.iter().filter(|t| t.alive).count();
     let mut targets = Vec::with_capacity(levels);
@@ -269,13 +354,22 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
     }
     for &target in &targets {
         while current_tris > target {
-            let candidates = build_collapses(&verts, &tris);
-            let Some(c) = candidates.first().copied() else {
+            let c = loop {
+                let Some(cand) = heap.pop() else {
+                    break None;
+                };
+                if !cand.err.is_finite() {
+                    break None;
+                }
+                let va = &verts[cand.a as usize];
+                let vb = &verts[cand.b as usize];
+                if va.alive && vb.alive && va.gen == cand.gen_a && vb.gen == cand.gen_b {
+                    break Some(cand);
+                }
+            };
+            let Some(c) = c else {
                 break;
             };
-            if !c.err.is_finite() {
-                break;
-            }
             let gone = if c.keep == c.a { c.b } else { c.a };
             // Merge quadric + adjacency into the kept vertex, then retire `gone`.
             let (q_gone, tris_gone) = {
@@ -285,6 +379,7 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
             {
                 let k = &mut verts[c.keep as usize];
                 k.quadric.add(&q_gone);
+                k.gen = k.gen.wrapping_add(1);
                 for ti in tris_gone {
                     k.tris.insert(ti);
                 }
@@ -323,6 +418,7 @@ pub fn generate_lods(mesh: &Mesh, levels: usize) -> Vec<MeshLod> {
                     }
                 }
             }
+            push_incident_collapses(c.keep, &verts, &tris, &mut heap);
         }
         let mut indices = Vec::with_capacity(current_tris * 3);
         let mut seen: HashSet<[u32; 3]> = HashSet::new();
@@ -365,10 +461,11 @@ pub fn lod_vertex_map(mesh: &Mesh) -> HashMap<u32, u32> {
 
 /// Computes the mesh's world-space bounding radius for LOD selection.
 pub fn mesh_world_radius(mesh: &Mesh, model: &glam::Mat4) -> f32 {
-    let s = model
-        .transform_vector3(Vec3::new(mesh.radius, 0.0, 0.0))
-        .length();
-    s.max(mesh.radius)
+    let sx = model.x_axis.truncate().length();
+    let sy = model.y_axis.truncate().length();
+    let sz = model.z_axis.truncate().length();
+    let max_scale = sx.max(sy).max(sz);
+    (mesh.radius * max_scale).max(mesh.radius)
 }
 
 #[cfg(test)]
@@ -462,7 +559,7 @@ mod tests {
             }
         }
         assert_eq!(lod_vertex_map(&mesh).len(), mesh.vertices.len());
-        let s = mesh_world_radius(&mesh, &Mat4::from_scale(Vec3::splat(2.0)));
+        let s = mesh_world_radius(&mesh, &Mat4::from_scale(glam::Vec3::splat(2.0)));
         assert!((s - 2.0).abs() < 1e-5);
     }
 }

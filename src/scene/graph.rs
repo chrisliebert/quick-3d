@@ -285,7 +285,7 @@ impl SceneGraph {
         self.local_visibility.push(child.visible);
         self.nodes.push(child);
         self.nodes[parent_id].children.push(child_id);
-        self.mark_dirty(parent_id);
+        self.mark_dirty(child_id);
         child_id
     }
 
@@ -467,8 +467,8 @@ impl SceneGraph {
     pub fn set_local_translation(&mut self, node_id: usize, translation: Vec3) {
         if let Some(n) = self.nodes.get_mut(node_id) {
             n.local_translation = translation;
+            self.mark_dirty(node_id);
         }
-        self.mark_dirty(node_id);
     }
 
     pub fn set_local_trs(
@@ -482,8 +482,8 @@ impl SceneGraph {
             n.local_translation = translation;
             n.local_rotation = rotation;
             n.local_scale = scale;
+            self.mark_dirty(node_id);
         }
-        self.mark_dirty(node_id);
     }
 
     /// Synchronize each mesh's `RefCell<Mat4>` overrides into the scene graph.
@@ -527,13 +527,45 @@ impl SceneGraph {
     /// Used after a node's local transform changes so descendants (which may be
     /// locally clean) recompose against the updated parent world matrix.
     pub fn refresh_subtree_transforms(&mut self, node_id: usize) {
+        // Ensure any dirty ancestors above `node_id` are clean first (cycle-guarded).
+        let mut ancestors = Vec::new();
+        let mut cur = self.nodes.get(node_id).and_then(|n| n.parent);
+        let limit = self.nodes.len();
+        while let Some(pid) = cur {
+            if ancestors.len() >= limit || ancestors.contains(&pid) || pid == node_id {
+                break;
+            }
+            let Some(p) = self.nodes.get(pid) else {
+                break;
+            };
+            if p.world_transform_dirty {
+                ancestors.push(pid);
+            }
+            cur = p.parent;
+        }
+        for aid in ancestors.into_iter().rev() {
+            if let Some(n) = self.nodes.get(aid) {
+                let parent_world = n
+                    .parent
+                    .and_then(|pid| self.nodes.get(pid))
+                    .map(|p| p.world_transform)
+                    .unwrap_or(Mat4::IDENTITY);
+                let world = parent_world * n.local_matrix();
+                if let Some(n) = self.nodes.get_mut(aid) {
+                    n.world_transform = world;
+                    n.world_transform_dirty = false;
+                }
+            }
+        }
+
         let mut stack = vec![node_id];
         while let Some(id) = stack.pop() {
             if let Some(n) = self.nodes.get(id) {
-                let parent_world = match n.parent {
-                    Some(pid) => self.nodes[pid].world_transform,
-                    None => Mat4::IDENTITY,
-                };
+                let parent_world = n
+                    .parent
+                    .and_then(|pid| self.nodes.get(pid))
+                    .map(|p| p.world_transform)
+                    .unwrap_or(Mat4::IDENTITY);
                 let world = parent_world * n.local_matrix();
                 if let Some(n) = self.nodes.get_mut(id) {
                     n.world_transform = world;

@@ -61,12 +61,12 @@ void main() {
     }
 
     int samples = clamp(int(mb.params.z + 0.5), 1, 16);
-    vec3 acc = center.rgb;
-    for (int i = 1; i < 16; ++i) {
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
         if (i >= samples) {
             break;
         }
-        float t = (float(i) / float(max(samples - 1, 1))) - 0.5;
+        float t = (samples == 1) ? 0.0 : (float(i) / float(samples - 1)) - 0.5;
         vec2 sampleUv = clamp(uv + velocity * t, vec2(0.0), vec2(1.0));
         acc += max(texture(srcTex, sampleUv).rgb, vec3(0.0));
     }

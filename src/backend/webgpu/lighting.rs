@@ -1912,7 +1912,7 @@ impl WebGpuLightingSystem {
                 targets.push((&self.csm_layer_views[layer], "quick3d-webgpu-csm-pass"));
             }
         }
-        if self.local_light_shadows_enabled {
+        if self.local_light_shadows_enabled && self.shadow_dirty {
             for &(slot, rec) in local_shadow_slots {
                 let faces = if matches!(rec.kind, WebGpuLightKind::Point) {
                     6usize

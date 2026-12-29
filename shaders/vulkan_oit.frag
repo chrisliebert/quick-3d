@@ -153,7 +153,8 @@ vec3 decodeOctahedralDir(vec2 oct) {
 }
 
 vec3 evaluateAreaLight(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
-                       float metallic, vec3 worldPos, vec3 F0, float range, float ltype) {
+                       float metallic, vec3 worldPos, vec3 F0, float transmission,
+                       float range, float ltype) {
     vec3 center = lightBuffer.lights[i].position.xyz;
     vec3 axis = lightBuffer.lights[i].direction.xyz;
     float aLenSq = dot(axis, axis);
@@ -236,21 +237,21 @@ vec3 evaluateAreaLight(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
     float NDF = distributionGGX(N, Hs, roughness) * normFactor;
     float G = geometrySmith(N, V, Ls, roughness);
     vec3 F = fresnelSchlick(max(dot(Hs, V), 0.0), F0);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
     vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotLs + 0.0001);
     vec3 radiance = lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w * attenuation * facing;
     return (kD * albedo / PI * NdotLd + specular * NdotLs) * radiance;
 }
 
 vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
-                            float metallic, vec3 worldPos, vec3 F0) {
+                            float metallic, vec3 worldPos, vec3 F0, float transmission) {
     float range = lightBuffer.lights[i].position.w;
     if (range <= 0.0) {
         return vec3(0.0);
     }
     float ltype = lightBuffer.lights[i].direction.w;
     if (ltype > 1.5) {
-        return evaluateAreaLight(i, N, V, albedo, roughness, metallic, worldPos, F0, range, ltype);
+        return evaluateAreaLight(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission, range, ltype);
     }
     vec3 toLight = lightBuffer.lights[i].position.xyz - worldPos;
     float dist = max(length(toLight), 1e-4);
@@ -269,19 +270,19 @@ vec3 localLightContribution(int i, vec3 N, vec3 V, vec3 albedo, float roughness,
     float NDF = distributionGGX(N, H, roughness);
     float G = geometrySmith(N, V, L, roughness);
     vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
     vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
     return (kD * albedo / PI + specular) * lightBuffer.lights[i].color.rgb * lightBuffer.lights[i].color.w
          * attenuation * spotAtten * NdotL;
 }
 
-vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, vec3 worldPos) {
+vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic,
+                 vec3 worldPos, vec3 F0, float transmission) {
     vec3 acc = vec3(0.0);
     if (ubo.lightParams.x < 0.5) {
         return acc;
     }
     int count = min(clamp(int(ubo.lightParams.y), 0, 1024), lightBuffer.lights.length());
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
     if (clusterGrid.cells.length() > 0u && clusterGrid.cells[0].y != 0xFFFFFFFFu && ubo.clusterParams.z > 0.5) {
         uint tileX = uint(gl_FragCoord.x) / 16u;
         uint tileY = uint(gl_FragCoord.y) / 16u;
@@ -300,13 +301,13 @@ vec3 localLights(vec3 N, vec3 V, vec3 albedo, float roughness, float metallic, v
                 if (slot >= maxIdx) { break; }
                 int i = int(clusterIndices.data[1u + slot]);
                 if (i < 0 || i >= count) { continue; }
-                acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+                acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission);
             }
         }
         return acc;
     }
     for (int i = 0; i < count; ++i) {
-        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0);
+        acc += localLightContribution(i, N, V, albedo, roughness, metallic, worldPos, F0, transmission);
     }
     return acc;
 }
@@ -326,6 +327,7 @@ vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
 
     vec2 currentTexCoords = texCoords;
     float currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
+    int hitLayer = 0;
     for (int i = 0; i < 32; ++i) {
         if (currentLayerDepth >= currentDepthMapValue || float(i) >= numLayers) {
             break;
@@ -333,6 +335,10 @@ vec2 parallaxOcclusionMap(vec2 texCoords, vec3 viewDirTS, float heightScale) {
         currentTexCoords -= deltaTexCoords;
         currentDepthMapValue = 1.0 - textureLod(heightTex, currentTexCoords, 0.0).r;
         currentLayerDepth += layerDepth;
+        hitLayer = i + 1;
+    }
+    if (hitLayer == 0) {
+        return texCoords;
     }
 
     vec2 prevTexCoords = currentTexCoords + deltaTexCoords;
@@ -431,7 +437,10 @@ void main() {
     vec3 L = (lLenSq > 1e-12)
         ? (ubo.lightPos.xyz * inversesqrt(lLenSq))
         : normalize(vec3(0.3, 0.8, 0.4));
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    Q3D_MP float transmission = clamp(matUbo.transmissionParams.x, 0.0, 1.0);
+    Q3D_MP float ior = clamp(matUbo.transmissionParams.y, 1.0, 3.0);
+    Q3D_MP float iorF0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    vec3 F0 = mix(vec3(iorF0), albedo, metallic);
     int dirCount = int(clamp(ubo.dirLightParams.x, 0.0, 4.0));
     vec3 Lo = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
@@ -450,12 +459,12 @@ void main() {
         float G = geometrySmith(N, V, Li, roughness);
         vec3 F = fresnelSchlick(max(dot(Hi, V), 0.0), F0);
         vec3 specular = (NDF * G * F) / (4.0 * max(dot(N, V), 0.0) * max(dot(N, Li), 0.0) + 0.0001);
-        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
         float NdotL = max(dot(N, Li), 0.0);
         vec3 radiance = dlCol.rgb * dlCol.w;
         Lo += (kD * albedo / PI + specular) * radiance * NdotL;
     }
-    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos);
+    Lo += localLights(N, V, albedo, roughness, metallic, fragWorldPos, F0, transmission);
 
     float up = N.y * 0.5 + 0.5;
     vec3 irradiance = mix(vec3(0.28, 0.25, 0.21), vec3(0.45, 0.62, 0.85), up);

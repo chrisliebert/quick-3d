@@ -463,22 +463,26 @@ impl GiProbeGrid {
     /// Coordinates outside the grid are smoothly clamped to the boundary probes.
     #[must_use]
     pub fn sample_irradiance(&self, world_pos: Vec3, normal: Vec3) -> [f32; 3] {
-        if self.probes.is_empty() {
+        if self.probes.is_empty() || !world_pos.is_finite() {
             return [0.0; 3];
         }
-        let n = if normal.length_squared() > 1e-12 {
+        let n = if normal.is_finite() && normal.length_squared() > 1e-12 {
             normal.normalize()
         } else {
             Vec3::Y
         };
         let biased = world_pos + n * self.config.bias;
+        if !biased.is_finite() {
+            return [0.0; 3];
+        }
         let [dx, dy, dz] = self.config.dimensions;
         let origin = Vec3::from_array(self.config.origin);
         let spacing = Vec3::from_array(self.config.spacing);
 
-        let gx = ((biased.x - origin.x) / spacing.x).clamp(0.0, dx.saturating_sub(1) as f32);
-        let gy = ((biased.y - origin.y) / spacing.y).clamp(0.0, dy.saturating_sub(1) as f32);
-        let gz = ((biased.z - origin.z) / spacing.z).clamp(0.0, dz.saturating_sub(1) as f32);
+        let safe_coord = |v: f32, max: f32| if v.is_finite() { v.clamp(0.0, max) } else { 0.0 };
+        let gx = safe_coord((biased.x - origin.x) / spacing.x, dx.saturating_sub(1) as f32);
+        let gy = safe_coord((biased.y - origin.y) / spacing.y, dy.saturating_sub(1) as f32);
+        let gz = safe_coord((biased.z - origin.z) / spacing.z, dz.saturating_sub(1) as f32);
 
         let x0 = (gx.floor() as u32).min(dx.saturating_sub(1));
         let y0 = (gy.floor() as u32).min(dy.saturating_sub(1));
@@ -533,6 +537,30 @@ impl GiProbeGrid {
             Vec3::new(0.3, 0.8, 0.4).normalize()
         };
 
+        // Precompute Fibonacci directions and SH L2 basis functions once outside the probe loop.
+        let mut base_sample = ShL2::zero();
+        for r in 0..ray_count {
+            let dir = Self::fibonacci_sphere_dir(r, ray_count);
+            let basis = ShL2::basis(dir);
+            let up = dir.y * 0.5 + 0.5;
+            let mut rad = [
+                ground_color[0] * (1.0 - up) + sky_color[0] * up,
+                ground_color[1] * (1.0 - up) + sky_color[1] * up,
+                ground_color[2] * (1.0 - up) + sky_color[2] * up,
+            ];
+            // Soft directional sky/ground bounce contribution.
+            let sun_lobe = dir.dot(sun).max(0.0).powi(4) * sun_intensity * 0.25;
+            rad[0] += sun_color[0] * sun_lobe;
+            rad[1] += sun_color[1] * sun_lobe;
+            rad[2] += sun_color[2] * sun_lobe;
+            for (c, &bi) in base_sample.coeffs.iter_mut().zip(basis.iter()) {
+                let w = bi * weight;
+                c[0] += rad[0] * w;
+                c[1] += rad[1] * w;
+                c[2] += rad[2] * w;
+            }
+        }
+
         for z in 0..dz {
             for y in 0..dy {
                 for x in 0..dx {
@@ -545,22 +573,7 @@ impl GiProbeGrid {
                         self.config.origin[2] + z as f32 * self.config.spacing[2],
                     );
 
-                    let mut sample = ShL2::zero();
-                    for r in 0..ray_count {
-                        let dir = Self::fibonacci_sphere_dir(r, ray_count);
-                        let up = dir.y * 0.5 + 0.5;
-                        let mut rad = [
-                            ground_color[0] * (1.0 - up) + sky_color[0] * up,
-                            ground_color[1] * (1.0 - up) + sky_color[1] * up,
-                            ground_color[2] * (1.0 - up) + sky_color[2] * up,
-                        ];
-                        // Soft directional sky/ground bounce contribution.
-                        let sun_lobe = dir.dot(sun).max(0.0).powi(4) * sun_intensity * 0.25;
-                        rad[0] += sun_color[0] * sun_lobe;
-                        rad[1] += sun_color[1] * sun_lobe;
-                        rad[2] += sun_color[2] * sun_lobe;
-                        sample.accumulate(dir, rad, weight);
-                    }
+                    let mut sample = base_sample;
 
                     // Project nearby local lights directly for crisp SH L1/L2 bounce directionality.
                     for &(lpos, lcol, lintensity, lrange) in local_lights {

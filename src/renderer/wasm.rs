@@ -22,6 +22,23 @@ use crate::shader::ShaderError;
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 
+/// Determinant-guarded normal matrix helper mirroring `renderer::types::compute_normal_matrix_cols_pub`.
+pub(crate) fn compute_normal_matrix_cols_pub(model: Mat4) -> [[f32; 4]; 3] {
+    let m3 = glam::Mat3::from_mat4(model);
+    let det = m3.determinant();
+    let nm = if det.is_finite() && det.abs() > 1e-8 {
+        m3.inverse().transpose()
+    } else {
+        glam::Mat3::IDENTITY
+    };
+    let cols = nm.to_cols_array_2d();
+    [
+        [cols[0][0], cols[0][1], cols[0][2], 0.0],
+        [cols[1][0], cols[1][1], cols[1][2], 0.0],
+        [cols[2][0], cols[2][1], cols[2][2], 0.0],
+    ]
+}
+
 /// Vertex format for unlit editor overlays (world grid, selection wireframes, gizmos).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -991,12 +1008,7 @@ impl WebGpuRenderer {
         }
         for (i, mesh) in self.scene.meshes.iter().enumerate() {
             let model = *mesh.matrix.borrow();
-            let normal_mat = model.inverse().transpose();
-            let normal_cols = [
-                normal_mat.x_axis.to_array(),
-                normal_mat.y_axis.to_array(),
-                normal_mat.z_axis.to_array(),
-            ];
+            let normal_cols = compute_normal_matrix_cols_pub(model);
             let _ = backend.upsert_mesh_slot(i, true, mesh, model, normal_cols);
         }
         Ok(())

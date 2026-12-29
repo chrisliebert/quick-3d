@@ -394,6 +394,7 @@ pub struct WebGpuMeshSlot {
     pub index_count: u32,
     pub vertex_count: u32,
     pub instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
     pub instance_count: u32,
     pub model: Mat4,
     pub normal_cols: [[f32; 4]; 3],
@@ -467,6 +468,7 @@ impl WebGpuMeshSlot {
             index_count: indices.len() as u32,
             vertex_count: pbr_verts.len() as u32,
             instance_buffer,
+            instance_capacity: 1,
             instance_count: 1,
             model,
             normal_cols,
@@ -500,13 +502,18 @@ impl WebGpuMeshSlot {
     ) {
         if transforms.is_empty() {
             let identity = Mat4::IDENTITY.to_cols_array_2d();
-            self.instance_buffer = create_buffer_init(
-                device,
-                queue,
-                "quick3d-webgpu-inst",
-                bytemuck::cast_slice(&[identity]),
-                wgpu::BufferUsages::VERTEX,
-            );
+            if self.instance_capacity >= 1 {
+                queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&[identity]));
+            } else {
+                self.instance_buffer = create_buffer_init(
+                    device,
+                    queue,
+                    "quick3d-webgpu-inst",
+                    bytemuck::cast_slice(&[identity]),
+                    wgpu::BufferUsages::VERTEX,
+                );
+                self.instance_capacity = 1;
+            }
             self.instance_count = 1;
             self.instance_bounds = None;
             return;
@@ -519,13 +526,18 @@ impl WebGpuMeshSlot {
             union_max = union_max.max(imax);
         }
         let mats: Vec<[[f32; 4]; 4]> = transforms.iter().map(|m| m.to_cols_array_2d()).collect();
-        self.instance_buffer = create_buffer_init(
-            device,
-            queue,
-            "quick3d-webgpu-inst",
-            bytemuck::cast_slice(&mats),
-            wgpu::BufferUsages::VERTEX,
-        );
+        if mats.len() <= self.instance_capacity {
+            queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&mats));
+        } else {
+            self.instance_buffer = create_buffer_init(
+                device,
+                queue,
+                "quick3d-webgpu-inst",
+                bytemuck::cast_slice(&mats),
+                wgpu::BufferUsages::VERTEX,
+            );
+            self.instance_capacity = mats.len();
+        }
         self.instance_count = mats.len() as u32;
         self.instance_bounds = Some((union_min, union_max));
     }

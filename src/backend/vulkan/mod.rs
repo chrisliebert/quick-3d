@@ -884,7 +884,8 @@ impl VulkanState {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::SAMPLED,
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE,
                 vk::ImageAspectFlags::COLOR,
             )?;
             hdr_color_image[i] = himg;
@@ -2467,7 +2468,8 @@ impl VulkanState {
                     vk::ImageUsageFlags::COLOR_ATTACHMENT
                         | vk::ImageUsageFlags::TRANSFER_SRC
                         | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::SAMPLED,
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::STORAGE,
                     vk::ImageAspectFlags::COLOR,
                 )?;
                 self.hdr_color_image[i] = img;
@@ -4105,14 +4107,23 @@ impl VulkanState {
             }
         };
 
-        // For direct-to-swapchain fallback (no HDR offscreen target), wait only
-        // if the acquired swapchain image is still referenced by an in-flight frame.
+        // For direct-to-swapchain fallback (no HDR offscreen target), all
+        // swapchain framebuffers share `depth_view[0]` / `msaa_color_view[0]` /
+        // `ssr_depth_resolve_view[0]`, so wait for all other in-flight fences
+        // before reusing them across concurrent frames targeting different images.
         if !self.hdr_target {
-            if let Some(&fence) = self.images_in_flight.get(image_index as usize) {
-                if fence != vk::Fence::null() && fence != self.in_flight_fences[frame] {
-                    unsafe {
-                        self.device.wait_for_fences(&[fence], true, u64::MAX)?;
-                    }
+            let mut wait_fences = [vk::Fence::null(); MAX_FRAMES_IN_FLIGHT];
+            let mut wait_count = 0;
+            for (i, &fence) in self.in_flight_fences.iter().enumerate() {
+                if i != frame && fence != vk::Fence::null() {
+                    wait_fences[wait_count] = fence;
+                    wait_count += 1;
+                }
+            }
+            if wait_count > 0 {
+                unsafe {
+                    self.device
+                        .wait_for_fences(&wait_fences[..wait_count], true, u64::MAX)?;
                 }
             }
         }
@@ -4516,8 +4527,10 @@ impl VulkanState {
             &mut self.cull_scratch,
             &mut self.visible_meshes,
         );
-        self.visible_meshes
-            .sort_unstable_by_key(|&idx| mesh_infos[idx].texture_index);
+        self.visible_meshes.sort_unstable_by_key(|&idx| {
+            let info = &mesh_infos[idx];
+            (info.is_double_sided(), info.material_index, info.texture_index)
+        });
 
         let cmd = self.command_buffers[frame];
         let begin_info = vk::CommandBufferBeginInfo::default()
@@ -4843,18 +4856,23 @@ impl VulkanState {
                     hiz_sampler,
                     &mut self.retired_buffers[frame],
                 )?;
-                let fb = &cull.frames[frame];
-                // Bind either previous-frame Hi-Z pyramid or 1x1 dummy texture on binding 4.
-                let hiz_bind_info = [vk::DescriptorImageInfo::default()
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image_view(hiz_view)
-                    .sampler(hiz_sampler)];
-                let hiz_write = [vk::WriteDescriptorSet::default()
-                    .dst_set(fb.descriptor_set)
-                    .dst_binding(4)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&hiz_bind_info)];
-                unsafe { self.device.update_descriptor_sets(&hiz_write, &[]) };
+                let fb = &mut cull.frames[frame];
+                // Bind either previous-frame Hi-Z pyramid or 1x1 dummy texture on binding 4,
+                // skipping redundant descriptor writes when unchanged.
+                if fb.last_hiz_view != hiz_view || fb.last_hiz_sampler != hiz_sampler {
+                    let hiz_bind_info = [vk::DescriptorImageInfo::default()
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image_view(hiz_view)
+                        .sampler(hiz_sampler)];
+                    let hiz_write = [vk::WriteDescriptorSet::default()
+                        .dst_set(fb.descriptor_set)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&hiz_bind_info)];
+                    unsafe { self.device.update_descriptor_sets(&hiz_write, &[]) };
+                    fb.last_hiz_view = hiz_view;
+                    fb.last_hiz_sampler = hiz_sampler;
+                }
 
                 let vp_gl = Mat4::from_cols_array_2d(&camera.projection_matrix)
                     * Mat4::from_cols_array_2d(&camera.modelview_matrix);
@@ -4918,28 +4936,31 @@ impl VulkanState {
                 self.record_shadow_pass(cmd, frame, mesh_infos);
             }
             // B-089: local point/spot shadow pass into the cube-array atlas.
-            let local_shadow_slots: Vec<usize> = if self.local_light_shadows_enabled
+            let mut local_shadow_slots = [0usize; MAX_LOCAL_SHADOW_LIGHTS];
+            let mut local_shadow_count = 0usize;
+            if self.local_light_shadows_enabled
                 && self.local_lights_enabled
                 && !self.local_shadow_framebuffers[frame].is_empty()
             {
                 // Use packed indices among live lights to match FrameUniforms.local_shadows
                 // and LightBuffer (B-196).
-                self.light_table
-                    .lights
-                    .iter()
-                    .flatten()
-                    .enumerate()
-                    .filter_map(|(slot, lt)| {
-                        (slot < MAX_LOCAL_SHADOW_LIGHTS
-                            && matches!(lt.kind, LightType::Point | LightType::Spot))
-                        .then_some(slot)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if !local_shadow_slots.is_empty() {
-                self.record_local_shadow_pass(cmd, frame, &local_shadow_slots, mesh_infos);
+                for (slot, lt) in self.light_table.lights.iter().flatten().enumerate() {
+                    if slot >= MAX_LOCAL_SHADOW_LIGHTS {
+                        break;
+                    }
+                    if matches!(lt.kind, LightType::Point | LightType::Spot) {
+                        local_shadow_slots[local_shadow_count] = slot;
+                        local_shadow_count += 1;
+                    }
+                }
+            }
+            if local_shadow_count > 0 {
+                self.record_local_shadow_pass(
+                    cmd,
+                    frame,
+                    &local_shadow_slots[..local_shadow_count],
+                    mesh_infos,
+                );
             }
             if forward_plus_active {
                 // Reset atomic index counters and sentinel cells before dispatching Forward3D.
@@ -5283,14 +5304,6 @@ impl VulkanState {
                                 &[ds, self.reflection_descriptor_sets[frame]],
                                 &[],
                             );
-                            self.device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                lit_layout,
-                                1,
-                                &[self.reflection_descriptor_sets[frame]],
-                                &[],
-                            );
                         }
                         last_bound_ds = Some(ds);
                     }
@@ -5511,6 +5524,7 @@ impl VulkanState {
                     }
                 } else {
                     // Fall back to individual draws for every batched mesh.
+                    let mut cur_mat_ds = vk::DescriptorSet::null();
                     for &mesh_idx in &batched_meshes {
                         if let Some(info) = mesh_infos.get(mesh_idx) {
                             let want_ds = info.is_double_sided();
@@ -5525,6 +5539,39 @@ impl VulkanState {
                                     },
                                 );
                                 cur_double_sided = want_ds;
+                            }
+                            let ds = info
+                                .material_index
+                                .and_then(|mi| self.materials.get(mi))
+                                .and_then(|m| m.as_ref())
+                                .map(|m| m.descriptor_sets[frame]);
+                            if let Some(ds) = ds {
+                                if ds != cur_mat_ds {
+                                    if rt_active {
+                                        self.device.cmd_bind_descriptor_sets(
+                                            cmd,
+                                            vk::PipelineBindPoint::GRAPHICS,
+                                            lit_layout,
+                                            0,
+                                            &[
+                                                ds,
+                                                self.reflection_descriptor_sets[frame],
+                                                self.ray_tracing.descriptor_set,
+                                            ],
+                                            &[],
+                                        );
+                                    } else {
+                                        self.device.cmd_bind_descriptor_sets(
+                                            cmd,
+                                            vk::PipelineBindPoint::GRAPHICS,
+                                            lit_layout,
+                                            0,
+                                            &[ds, self.reflection_descriptor_sets[frame]],
+                                            &[],
+                                        );
+                                    }
+                                    cur_mat_ds = ds;
+                                }
                             }
                             let (first, count) = self.selected_lod_ranges[mesh_idx];
                             let pc = PushConstants {

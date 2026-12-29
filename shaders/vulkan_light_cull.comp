@@ -166,7 +166,8 @@ void main() {
                     cullRadius += length(max(lt.spot.xy, vec2(0.0)));
                 }
             }
-            sharedLightPositions[li] = vec4(lt.position.xyz, cullRadius);
+            vec3 viewPos = (ubo.view * vec4(lt.position.xyz, 1.0)).xyz;
+            sharedLightPositions[li] = vec4(viewPos, cullRadius);
         }
         barrier();
 
@@ -177,10 +178,9 @@ void main() {
                 if (range <= 0.0) {
                     continue;
                 }
-                vec4 center = ubo.view * vec4(p.xyz, 1.0);
                 bool inside = true;
                 for (int j = 0; j < 6; ++j) {
-                    if (dot(planes[j].xyz, center.xyz) + planes[j].w < -range) {
+                    if (dot(planes[j].xyz, p.xyz) + planes[j].w < -range) {
                         inside = false;
                         break;
                     }
@@ -222,7 +222,9 @@ void main() {
     for (uint batchStart = 0u; batchStart < decalCount; batchStart += BATCH_SIZE) {
         uint batchCount = min(BATCH_SIZE, decalCount - batchStart);
         for (uint di = gl_LocalInvocationIndex; di < batchCount; di += 64u) {
-            sharedDecalBounds[di] = decalBuffer.decals[batchStart + di].bounds;
+            vec4 b = decalBuffer.decals[batchStart + di].bounds;
+            vec3 viewPos = (ubo.view * vec4(b.xyz, 1.0)).xyz;
+            sharedDecalBounds[di] = vec4(viewPos, b.w);
         }
         barrier();
         if (validFroxel) {
@@ -232,10 +234,9 @@ void main() {
                 if (radius <= 0.0) {
                     continue;
                 }
-                vec4 center = ubo.view * vec4(b.xyz, 1.0);
                 bool inside = true;
                 for (int j = 0; j < 6; ++j) {
-                    if (dot(planes[j].xyz, center.xyz) + planes[j].w < -radius) {
+                    if (dot(planes[j].xyz, b.xyz) + planes[j].w < -radius) {
                         inside = false;
                         break;
                     }

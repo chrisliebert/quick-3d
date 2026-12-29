@@ -5,12 +5,12 @@
 | Goal | Audit remediation: P0/P1 Vulkan, WebGPU, Core/Scene/Assets, and FFI safety fixes plus high-impact CPU/GPU optimizations |
 | Dates | 2026-12-28..2027-01-11 |
 | Capacity | 4 concurrent lanes |
-| Status | active |
-| Updated | 2026-12-29T00:34Z |
+| Status | completed |
+| Updated | 2026-12-29T21:23Z |
 
 ## Progress
 
-- **Items:** 37 total — 11 done (30%), 0 claimed, 26 open (26 ready, 0 blocked)
+- **Items:** 37 total — 37 done (100%), 0 claimed, 0 open (0 ready, 0 blocked)
 
 ## Committed items
 
@@ -27,41 +27,41 @@
 | B-202 | P0 | ffi | done | ffi-worker @ 2026-12-29T00:34Z | - | FFI: Wrap unprotected extern C exports in catch_unwind, guard null pointers before cstr_to_string, and sanitize embedded NUL in read_console_buffer |
 | B-203 | P0 | core | done | scene-worker @ 2026-12-29T00:34Z | - | Core: Write clamped max_p back in ParticleSystem::recompute_layout and guard NaN/Inf on emitter config and dt |
 | B-204 | P0 | core | done | scene-worker @ 2026-12-29T00:34Z | - | Scene: Fix lossy Q3D3 OBJ cache dropping PBR/alpha/extension fields, write atomically, and cap untrusted Q3D2/Q3D3 initial allocations |
-| B-205 | P1 | core | open | - | ready | Vulkan: Fix cross-frame WAR hazard on shared particle_buf under MAX_FRAMES_IN_FLIGHT=2 |
-| B-206 | P1 | core | open | - | ready | Vulkan: Fix non-HDR swapchain fallback sharing depth_view[0]/msaa_color_view[0] across frames in flight |
-| B-207 | P1 | core | open | - | ready | Vulkan: Remove invalid DependencyFlags::BY_REGION from shadow render pass external dependencies |
-| B-208 | P1 | core | open | - | ready | Vulkan: Fix alternating-frame GI probe history divergence (ping-pong prev_frame -> frame) |
-| B-209 | P1 | core | open | - | ready | Vulkan: Fix mixed particle emitters using global .any() flags for Ribbon/Additive draw mode |
-| B-210 | P1 | core | open | - | ready | Vulkan: Bind material descriptor set in auto-batch fallback draw loop |
-| B-211 | P1 | core | open | - | ready | Vulkan: Fix motion blur loop skipping t=-0.5 and double-counting t=0 |
-| B-212 | P1 | core | open | - | ready | Vulkan: Fix non-uniform instModel normal transform, POM i==0 UV guard, and localLights transmission/iorF0 |
-| B-213 | P1 | core | open | - | ready | WebGPU: Honor fixed_dt in particle simulation instead of hardcoded 1/60 |
-| B-214 | P1 | core | open | - | ready | WebGPU: Fix particle grow dropping live particles, per-emitter Ribbon/blend override, and point-shadow bias drift vs Vulkan |
-| B-215 | P1 | core | open | - | ready | WebGPU: Add refraction scene_history_color lookup in vulkan.frag.wgsl and improve vulkan_oit.frag.wgsl spot/area/shadow/IBL parity |
-| B-216 | P1 | core | open | - | ready | WebGPU: Clamp render_to_rgba_with_format dimensions to max_texture_dimension_2d and preserve readback_cache on error |
-| B-217 | P1 | core | open | - | ready | Assets: Fix glTF cubic-spline stride/overflow, unchecked node indexing, unsorted times validation, and U8/U16 UV reads |
-| B-218 | P1 | core | open | - | ready | Assets/LOD: Guard non-multiple-of-3/OOB indices in lod.rs and formats.rs STL loader; scale mesh_world_radius by max XYZ axis |
-| B-219 | P1 | core | open | - | ready | Scene: Fix double-applied parent transform in TerrainQuadtree::sync_to_scene_graph and unchecked splat grid multiplication |
-| B-220 | P1 | core | open | - | ready | Scene: Ensure clean ancestors in SceneGraph::refresh_subtree_transforms, bounds-check mark_dirty, add cycle guard, and reuse detached nodes |
-| B-221 | P1 | core | open | - | ready | Core: Guard unguarded .inverse() and NaN clamp propagation in wasm.rs, forward_plus.rs, post.rs, gi.rs, and camera.rs |
-| B-222 | P1 | core | open | - | ready | Core: Fix remove_texture partial GPU state on error, pick_ray stale BVH check, remove_mesh LOD clear, and RT scratch_align headroom |
-| B-223 | P2 | core | open | - | ready | Opt(LOD): Replace O(T^2 log T) edge rebuild/sort per collapse with lazy min-BinaryHeap and closed-form 10-term quadric |
-| B-224 | P2 | core | open | - | ready | Opt(SceneGraph): Fix O(N^2) add_child dirty propagation by marking only child_id dirty |
-| B-225 | P2 | core | open | - | ready | Opt(Vulkan Post): Ping-pong hdr_color_image and scratch_image descriptors instead of full-res vkCmdCopyImage after every post pass |
-| B-226 | P2 | core | open | - | ready | Opt(Vulkan Shaders): Hoist mat4 viewProj out of 24-step SSR loop and transform lights/decals once per workgroup in vulkan_light_cull.comp |
-| B-227 | P2 | core | open | - | ready | Opt(Vulkan Draw/CPU): Drop double set-1 bind, sort by (double_sided, material, texture), dirty-gate Hi-Z/skin descriptor updates, reuse local_shadow_slots, drop duplicate shadow pipeline |
-| B-228 | P2 | core | open | - | ready | Opt(WebGPU): Cache ~34/frame create_bind_group calls, honor shadow_dirty, reuse skin/morph/instance SSBOs via write_buffer, and reuse headless offscreen texture |
-| B-229 | P2 | core | open | - | ready | Opt(Core CPU): Precompute Fibonacci SH basis in GI bake, hoist inverse/light transforms in forward_plus, validate glTF anims once, clamp heightfield brush to AABB + DDA ray_hit |
-| B-230 | P2 | core | open | - | ready | Opt(Assets/Memory): Avoid base64 String copy in glTF loader, MaterialDesc clone in set_mesh_material, CullBvh leaf clone, duplicate HashMap keys in objloader, and 5 Vec allocs in blend_splat_at |
+| B-205 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix cross-frame WAR hazard on shared particle_buf under MAX_FRAMES_IN_FLIGHT=2 |
+| B-206 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix non-HDR swapchain fallback sharing depth_view[0]/msaa_color_view[0] across frames in flight |
+| B-207 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Remove invalid DependencyFlags::BY_REGION from shadow render pass external dependencies |
+| B-208 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix alternating-frame GI probe history divergence (ping-pong prev_frame -> frame) |
+| B-209 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix mixed particle emitters using global .any() flags for Ribbon/Additive draw mode |
+| B-210 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Bind material descriptor set in auto-batch fallback draw loop |
+| B-211 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix motion blur loop skipping t=-0.5 and double-counting t=0 |
+| B-212 | P1 | core | done | vulkan-p1-worker @ 2026-12-29T00:41Z | - | Vulkan: Fix non-uniform instModel normal transform, POM i==0 UV guard, and localLights transmission/iorF0 |
+| B-213 | P1 | core | done | webgpu-p1-worker @ 2026-12-29T00:41Z | - | WebGPU: Honor fixed_dt in particle simulation instead of hardcoded 1/60 |
+| B-214 | P1 | core | done | webgpu-p1-worker @ 2026-12-29T00:41Z | - | WebGPU: Fix particle grow dropping live particles, per-emitter Ribbon/blend override, and point-shadow bias drift vs Vulkan |
+| B-215 | P1 | core | done | webgpu-p1-worker @ 2026-12-29T00:41Z | - | WebGPU: Add refraction scene_history_color lookup in vulkan.frag.wgsl and improve vulkan_oit.frag.wgsl spot/area/shadow/IBL parity |
+| B-216 | P1 | core | done | webgpu-p1-worker @ 2026-12-29T00:41Z | - | WebGPU: Clamp render_to_rgba_with_format dimensions to max_texture_dimension_2d and preserve readback_cache on error |
+| B-217 | P1 | core | done | scene-p1-worker @ 2026-12-29T00:41Z | - | Assets: Fix glTF cubic-spline stride/overflow, unchecked node indexing, unsorted times validation, and U8/U16 UV reads |
+| B-218 | P1 | core | done | scene-p1-worker @ 2026-12-29T00:41Z | - | Assets/LOD: Guard non-multiple-of-3/OOB indices in lod.rs and formats.rs STL loader; scale mesh_world_radius by max XYZ axis |
+| B-219 | P1 | core | done | scene-p1-worker @ 2026-12-29T00:41Z | - | Scene: Fix double-applied parent transform in TerrainQuadtree::sync_to_scene_graph and unchecked splat grid multiplication |
+| B-220 | P1 | core | done | scene-p1-worker @ 2026-12-29T00:41Z | - | Scene: Ensure clean ancestors in SceneGraph::refresh_subtree_transforms, bounds-check mark_dirty, add cycle guard, and reuse detached nodes |
+| B-221 | P1 | core | done | core-p1-worker @ 2026-12-29T00:41Z | - | Core: Guard unguarded .inverse() and NaN clamp propagation in wasm.rs, forward_plus.rs, post.rs, gi.rs, and camera.rs |
+| B-222 | P1 | core | done | core-p1-worker @ 2026-12-29T00:41Z | - | Core: Fix remove_texture partial GPU state on error, pick_ray stale BVH check, remove_mesh LOD clear, and RT scratch_align headroom |
+| B-223 | P2 | core | done | scene-opt-worker @ 2026-12-29T21:23Z | - | Opt(LOD): Replace O(T^2 log T) edge rebuild/sort per collapse with lazy min-BinaryHeap and closed-form 10-term quadric |
+| B-224 | P2 | core | done | scene-opt-worker @ 2026-12-29T21:23Z | - | Opt(SceneGraph): Fix O(N^2) add_child dirty propagation by marking only child_id dirty |
+| B-225 | P2 | core | done | vulkan-opt-worker @ 2026-12-29T21:23Z | - | Opt(Vulkan Post): Ping-pong hdr_color_image and scratch_image descriptors instead of full-res vkCmdCopyImage after every post pass |
+| B-226 | P2 | core | done | vulkan-opt-worker @ 2026-12-29T21:23Z | - | Opt(Vulkan Shaders): Hoist mat4 viewProj out of 24-step SSR loop and transform lights/decals once per workgroup in vulkan_light_cull.comp |
+| B-227 | P2 | core | done | vulkan-opt-worker @ 2026-12-29T21:23Z | - | Opt(Vulkan Draw/CPU): Drop double set-1 bind, sort by (double_sided, material, texture), dirty-gate Hi-Z/skin descriptor updates, reuse local_shadow_slots, drop duplicate shadow pipeline |
+| B-228 | P2 | core | done | webgpu-opt-worker @ 2026-12-29T21:23Z | - | Opt(WebGPU): Cache ~34/frame create_bind_group calls, honor shadow_dirty, reuse skin/morph/instance SSBOs via write_buffer, and reuse headless offscreen texture |
+| B-229 | P2 | core | done | core-opt-worker @ 2026-12-29T21:23Z | - | Opt(Core CPU): Precompute Fibonacci SH basis in GI bake, hoist inverse/light transforms in forward_plus, validate glTF anims once, clamp heightfield brush to AABB + DDA ray_hit |
+| B-230 | P2 | core | done | core-opt-worker @ 2026-12-29T21:23Z | - | Opt(Assets/Memory): Avoid base64 String copy in glTF loader, MaterialDesc clone in set_mesh_material, CullBvh leaf clone, duplicate HashMap keys in objloader, and 5 Vec allocs in blend_splat_at |
 
 ## Streams
 
-- **core** (36 items: 10 done, 0 claimed, 26 open / 26 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
+- **core** (36 items: 36 done, 0 claimed, 0 open / 0 ready) — scope: `src/**`, `shaders/**`, `examples/**`, `build.rs`, `Cargo.toml`, `shaders.db`
 - **ffi** (1 items: 1 done, 0 claimed, 0 open / 0 ready) — scope: `quick3d.i`, `ffi/**`
 
 ## Concurrent Wave Plan
 
-- **Capacity:** 4 max lanes (2 active reservation(s), 0 dispatchable lane(s))
+- **Capacity:** 4 max lanes (0 active reservation(s), 0 dispatchable lane(s))
 
 ## Notes
 

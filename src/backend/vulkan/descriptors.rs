@@ -662,8 +662,8 @@ impl VulkanState {
             self.skin_influences_dirty[frame] = false;
         }
 
-        // Upload active skin palettes every frame so animated joint updates are always fresh.
-        if !self.skin_palettes.is_empty() || self.skin_palettes_dirty[frame] {
+        // Upload skin palettes only when marked dirty (set_skin_palette marks all frame slots).
+        if self.skin_palettes_dirty[frame] {
             let (packed_pal, _counts) = pack_skin_palettes(&self.skin_palettes);
             if packed_pal.len() > self.skin_palette_caps[frame] {
                 let new_cap = packed_pal

@@ -27,6 +27,8 @@ pub(crate) struct GpuCullFrameBuffers {
     pub(crate) count_mapped: *mut u8,
     pub(crate) count_cap: usize,
     pub(crate) descriptor_set: vk::DescriptorSet,
+    pub(crate) last_hiz_view: vk::ImageView,
+    pub(crate) last_hiz_sampler: vk::Sampler,
 }
 
 /// GPU frustum culling pipeline and double-buffered per-frame command/count buffers.
@@ -265,7 +267,7 @@ impl GpuCullResources {
                     | vk::BufferUsageFlags::INDIRECT_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )?;
-            let fb = GpuCullFrameBuffers {
+            let mut fb = GpuCullFrameBuffers {
                 ubo_buf,
                 ubo_mem,
                 ubo_mapped,
@@ -281,8 +283,10 @@ impl GpuCullResources {
                 count_mapped,
                 count_cap: INITIAL_CULL_BATCH_CAP,
                 descriptor_set,
+                last_hiz_view: vk::ImageView::null(),
+                last_hiz_sampler: vk::Sampler::null(),
             };
-            Self::write_frame_descriptors(device, &fb, dummy_hiz_view, dummy_hiz_sampler);
+            Self::write_frame_descriptors(device, &mut fb, dummy_hiz_view, dummy_hiz_sampler);
             frame_vec.push(fb);
         }
         let mut iter = frame_vec.into_iter();
@@ -308,7 +312,7 @@ impl GpuCullResources {
 
     pub(crate) fn write_frame_descriptors(
         device: &ash::Device,
-        fb: &GpuCullFrameBuffers,
+        fb: &mut GpuCullFrameBuffers,
         hiz_view: vk::ImageView,
         hiz_sampler: vk::Sampler,
     ) {
@@ -360,6 +364,8 @@ impl GpuCullResources {
                 .image_info(&hiz_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
+        fb.last_hiz_view = hiz_view;
+        fb.last_hiz_sampler = hiz_sampler;
     }
 
     /// Grows per-frame GPU cull buffers if needed (retiring old buffers into `retired`).

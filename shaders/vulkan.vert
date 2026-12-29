@@ -205,8 +205,21 @@ void main() {
 
     gl_Position = clip * ubo.projection * viewPos;
     fragTexCoord = vec2(inTexCoord.x, 1.0 - inTexCoord.y);
+    mat3 instMat3 = mat3(instModel);
+    float c0LenSq = dot(instMat3[0], instMat3[0]);
+    float c1LenSq = dot(instMat3[1], instMat3[1]);
+    float c2LenSq = dot(instMat3[2], instMat3[2]);
+    mat3 instNormalMat = instMat3;
+    float det = determinant(instMat3);
+    if (abs(det) > 1e-8 &&
+        (abs(c0LenSq - c1LenSq) > 1e-4 || abs(c0LenSq - c2LenSq) > 1e-4 ||
+         abs(dot(instMat3[0], instMat3[1])) > 1e-4 ||
+         abs(dot(instMat3[0], instMat3[2])) > 1e-4 ||
+         abs(dot(instMat3[1], instMat3[2])) > 1e-4)) {
+        instNormalMat = transpose(inverse(instMat3));
+    }
     mat3 normalMat = mat3(pcs.normalCol0.xyz, pcs.normalCol1.xyz, pcs.normalCol2.xyz);
-    fragNormal = normalMat * mat3(instModel) * localNormal;
+    fragNormal = normalMat * instNormalMat * localNormal;
     fragTangent = vec4(mat3(worldMat) * localTangent, inTangent.w);
     fragWorldPos = worldPos.xyz;
     fragPosLightSpace = ubo.lightSpaceMatrix * worldPos;

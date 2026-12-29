@@ -311,17 +311,37 @@ pub fn apply_tonemap_rgb(rgb: [f32; 3], exposure: f32, mode: TonemapMode) -> [f3
     } else {
         1.0
     };
-    let c = [
-        rgb[0].max(0.0) * e,
-        rgb[1].max(0.0) * e,
-        rgb[2].max(0.0) * e,
-    ];
+    let sanitize = |v: f32| {
+        if v.is_finite() {
+            let scaled = v.max(0.0) * e;
+            if scaled.is_finite() {
+                scaled
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    };
+    let c = [sanitize(rgb[0]), sanitize(rgb[1]), sanitize(rgb[2])];
     match mode {
         TonemapMode::None => c,
         TonemapMode::Aces => c.map(|v| {
-            ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+            let out = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+            if out.is_finite() {
+                out.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
         }),
-        TonemapMode::Reinhard => c.map(|v| (v / (1.0 + v)).clamp(0.0, 1.0)),
+        TonemapMode::Reinhard => c.map(|v| {
+            let out = v / (1.0 + v);
+            if out.is_finite() {
+                out.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }),
         TonemapMode::Agx => {
             let r = (0.842_479_05 * c[0] + 0.078_433_6 * c[1] + 0.079_223_75 * c[2]).clamp(1e-10, 1e10);
             let g = (0.042_328_24 * c[0] + 0.878_468_63 * c[1] + 0.079_166_13 * c[2]).clamp(1e-10, 1e10);
@@ -584,7 +604,13 @@ impl Default for LutConfig {
 pub fn generate_identity_lut_3d(size: u32) -> Vec<[f32; 4]> {
     let s = size.max(2);
     let inv = 1.0 / (s - 1) as f32;
-    let mut out = Vec::with_capacity((s as usize).pow(3));
+    let Some(total) = (s as usize)
+        .checked_mul(s as usize)
+        .and_then(|v| v.checked_mul(s as usize))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(total);
     for b in 0..s {
         for g in 0..s {
             for r in 0..s {
@@ -600,13 +626,15 @@ pub fn generate_identity_lut_3d(size: u32) -> Vec<[f32; 4]> {
 #[must_use]
 pub fn sample_lut_3d(lut: &[[f32; 4]], size: u32, rgb: [f32; 3]) -> [f32; 3] {
     let s = size as usize;
-    if s < 2 || lut.len() < s * s * s {
+    let expected = s.checked_mul(s).and_then(|v| v.checked_mul(s));
+    if s < 2 || expected.map_or(true, |n| lut.len() < n) {
         return rgb;
     }
     let max_idx = (s - 1) as f32;
-    let fx = rgb[0].clamp(0.0, 1.0) * max_idx;
-    let fy = rgb[1].clamp(0.0, 1.0) * max_idx;
-    let fz = rgb[2].clamp(0.0, 1.0) * max_idx;
+    let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let fx = clamp01(rgb[0]) * max_idx;
+    let fy = clamp01(rgb[1]) * max_idx;
+    let fz = clamp01(rgb[2]) * max_idx;
 
     let x0 = (fx.floor() as usize).min(s - 1);
     let y0 = (fy.floor() as usize).min(s - 1);
