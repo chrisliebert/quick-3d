@@ -648,7 +648,7 @@ fn reconstruct_world_from_uv(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return world.xyz / max(world.w, 1e-5);
 }
 
-fn trace_screen_space_reflection(origin: vec3<f32>, r_dir: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+fn trace_screen_space_reflection(origin: vec3<f32>, n_dir: vec3<f32>, r_dir: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     if (ubo.reflection_params.w < 0.5) {
         return fallback;
     }
@@ -656,12 +656,25 @@ fn trace_screen_space_reflection(origin: vec3<f32>, r_dir: vec3<f32>, fallback: 
     if (dims.x == 0u || dims.y == 0u) {
         return fallback;
     }
+    let dims_f = vec2<f32>(dims);
     let max_coord = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
+    let origin_proj = project_world_to_uv(origin);
+    let has_origin_uv = origin_proj.w >= 0.5;
+    let origin_uv = origin_proj.xy;
+
+    // Offset ray origin along the surface normal so grazing rays clear the originating plane.
+    let cam_dist = length(origin - ubo.camera_pos.xyz);
+    let normal_bias = max(0.02, cam_dist * 0.004);
+    var pos = origin + n_dir * normal_bias + r_dir * max(0.05, normal_bias);
+    var prev_pos = pos;
+
     var step_len = 0.18;
-    var pos = origin + r_dir * 0.08;
+    let depth_bias = 0.0005;
+    let min_uv_dist = 0.012;
     var hit_color = fallback;
     var hit_weight = 0.0;
     for (var i: i32 = 0; i < 24; i = i + 1) {
+        prev_pos = pos;
         pos = pos + r_dir * step_len;
         step_len = step_len * 1.12;
         let proj = project_world_to_uv(pos);
@@ -670,16 +683,50 @@ fn trace_screen_space_reflection(origin: vec3<f32>, r_dir: vec3<f32>, fallback: 
         }
         let uv = proj.xy;
         let ray_depth = proj.z;
-        let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), max_coord);
-        let scene_depth = textureLoad(scene_history_depth, px, 0);
-        if (scene_depth >= 0.9995 || ray_depth + 0.0015 < scene_depth) {
+        if (i < 2 && has_origin_uv && length(uv - origin_uv) < min_uv_dist) {
             continue;
         }
-        let scene_pos = reconstruct_world_from_uv(uv, scene_depth);
-        if (length(pos - scene_pos) < 0.65 + f32(i) * 0.04) {
-            let edge = min(uv, vec2<f32>(1.0) - uv);
+        let px = clamp(vec2<i32>(uv * dims_f), vec2<i32>(0), max_coord);
+        let scene_depth = textureLoad(scene_history_depth, px, 0);
+        // In WebGPU [0=near, 1=far], a ray is behind a surface when ray_depth > scene_depth.
+        if (scene_depth >= 0.9995 || ray_depth < scene_depth + depth_bias) {
+            continue;
+        }
+
+        // Binary refinement between prev_pos (in front) and pos (behind).
+        var lo = prev_pos;
+        var hi = pos;
+        var hit_uv = uv;
+        var hit_ray_depth = ray_depth;
+        var hit_scene_depth = scene_depth;
+        for (var b: i32 = 0; b < 4; b = b + 1) {
+            let mid = 0.5 * (lo + hi);
+            let mid_proj = project_world_to_uv(mid);
+            if (mid_proj.w < 0.5) {
+                break;
+            }
+            let mid_px = clamp(vec2<i32>(mid_proj.xy * dims_f), vec2<i32>(0), max_coord);
+            let mid_scene_depth = textureLoad(scene_history_depth, mid_px, 0);
+            if (mid_scene_depth < 0.9995 && mid_proj.z >= mid_scene_depth + depth_bias) {
+                hi = mid;
+                hit_uv = mid_proj.xy;
+                hit_ray_depth = mid_proj.z;
+                hit_scene_depth = mid_scene_depth;
+            } else {
+                lo = mid;
+            }
+        }
+
+        if (has_origin_uv && length(hit_uv - origin_uv) < min_uv_dist) {
+            continue;
+        }
+
+        let scene_pos = reconstruct_world_from_uv(hit_uv, hit_scene_depth);
+        let max_thickness = clamp(step_len * 0.75, 0.04, 0.35);
+        if (length(hi - scene_pos) < max_thickness && hit_ray_depth >= hit_scene_depth + depth_bias) {
+            let edge = min(hit_uv, vec2<f32>(1.0) - hit_uv);
             hit_weight = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-            hit_color = textureSampleLevel(scene_history_color, skybox_sampler, uv, 0.0).rgb;
+            hit_color = textureSampleLevel(scene_history_color, skybox_sampler, hit_uv, 0.0).rgb;
             break;
         }
     }
@@ -1016,7 +1063,7 @@ fn fs_main(in: FragmentInput) -> @location(0) vec4<f32> {
         var reflected = env;
         let ssr_weight = (1.0 - roughness) * (1.0 - roughness);
         if (ssr_weight > 0.02) {
-            reflected = mix(env, trace_screen_space_reflection(in.world_pos, r, env), ssr_weight);
+            reflected = mix(env, trace_screen_space_reflection(in.world_pos, n, r, env), ssr_weight);
         }
         if (ubo.probe_position.w > 0.0) {
             let probe_dist = length(in.world_pos - ubo.probe_position.xyz);

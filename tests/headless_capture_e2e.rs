@@ -523,3 +523,109 @@ fn vulkan_selection_wireframe_no_zfight() {
         counts[1]
     );
 }
+
+#[test]
+fn vulkan_ssr_metallic_slab_no_self_hit() {
+    let _permit = gpu_permit();
+    use glam::Mat4;
+    use quick3d::common::{Material, Mesh, Vertex8f32};
+    use quick3d::scene::Scene;
+    use std::cell::RefCell;
+
+    let (w, h) = (480u32, 300u32);
+    let (hx, hy, hz) = (2.0f32, 0.2f32, 1.0f32);
+    let p = [
+        [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+    ];
+    let faces = [
+        ([0, 1, 2, 3], [0.0, 0.0, 1.0]),
+        ([5, 4, 7, 6], [0.0, 0.0, -1.0]),
+        ([1, 5, 6, 2], [1.0, 0.0, 0.0]),
+        ([4, 0, 3, 7], [-1.0, 0.0, 0.0]),
+        ([3, 2, 6, 7], [0.0, 1.0, 0.0]),
+        ([4, 5, 1, 0], [0.0, -1.0, 0.0]),
+    ];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (idx, normal) in faces {
+        let base = vertices.len() as u32;
+        for &vi in &idx {
+            vertices.push(Vertex8f32 {
+                position: p[vi],
+                normal,
+                texcoord: [0.0, 0.0],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let mut mat = Material::new("BrushedSteel", [0.263, 0.420, 0.692], "");
+    mat.metallic_factor = 0.90;
+    mat.roughness_factor = 0.25;
+    mat.opacity = 1.0;
+
+    let scene = Scene {
+        materials: vec![mat],
+        meshes: vec![Mesh {
+            name: "Slab".to_owned(),
+            vertices,
+            indices,
+            lods: Vec::new(),
+            material_index: 0,
+            radius: Vec3::new(hx, hy, hz).length(),
+            center: [0.0, 0.0, 0.0],
+            matrix: RefCell::new(Mat4::IDENTITY),
+        }],
+        images: Vec::new(),
+    };
+
+    let cfg = HeadlessConfig {
+        adapter: HeadlessAdapter::Auto,
+        msaa_samples: 4,
+        validation: false,
+        readback_format: ReadbackFormat::Rgba8Srgb,
+        fixed_dt: Some(1.0 / 60.0),
+    };
+    let renderer = match Renderer::new_headless_with_config(w, h, scene, cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping vulkan_ssr_metallic_slab_no_self_hit: {e:?}");
+            return;
+        }
+    };
+    renderer.set_skybox_enabled(true);
+    renderer.set_shadows_enabled(true);
+    renderer.set_reflections_enabled(true);
+
+    let shader = Shader::default_vulkan().expect("shader");
+    let cam = Camera::look_at(w as f32, h as f32, Vec3::new(3.2, 2.2, 4.0), Vec3::ZERO);
+    let opts = CaptureOptions::default();
+
+    // Frame 1 has empty SSR history (no possible self-hit); frame 4 has populated history.
+    let (frame1, _, _) = renderer.capture_frame(&shader, &cam, &opts).expect("frame1");
+    let mut frame4 = frame1.clone();
+    for _ in 0..3 {
+        let (img, _, _) = renderer.capture_frame(&shader, &cam, &opts).expect("frameN");
+        frame4 = img;
+    }
+
+    let mut max_diff = 0u8;
+    let mut sum_diff = 0u64;
+    let mut diff_px = 0usize;
+    for (a, b) in frame1.rgba.chunks_exact(4).zip(frame4.rgba.chunks_exact(4)) {
+        let d = a[0]
+            .abs_diff(b[0])
+            .max(a[1].abs_diff(b[1]))
+            .max(a[2].abs_diff(b[2]));
+        if d > 0 {
+            diff_px += 1;
+            max_diff = max_diff.max(d);
+            sum_diff += d as u64;
+        }
+    }
+    let mean_diff = sum_diff as f64 / (w * h) as f64;
+    assert!(
+        max_diff <= 2 && mean_diff < 0.05,
+        "SSR self-intersected opaque metallic slab (frame1 vs frame4: max_diff={max_diff}, mean_diff={mean_diff:.4}, diff_px={diff_px})"
+    );
+}
