@@ -373,10 +373,13 @@ impl Renderer {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = (width, height, scene, config);
-            Err(RendererError::VulkanError(
-                "headless Metal renderer is tracked in Phase 5 follow-on (GH #48)".to_string(),
-            ))
+            let scene_graph = SceneGraph::from_scene(&scene);
+            let cull_bvh = CullBvh::build(&scene_graph, 16);
+            let mut surface = crate::backend::metal::MetalSurface::new_detached(width, height)?;
+            surface.set_msaa_samples(config.msaa_samples);
+            surface.set_fixed_dt(config.fixed_dt);
+            surface.pipeline_mut().compile_all_msl_libraries()?;
+            Self::build_with_metal_surface(surface, scene, scene_graph, cull_bvh)
         }
     }
 
@@ -507,9 +510,10 @@ impl Renderer {
         surface.set_scene_bounds(scene_graph.compute_scene_bounds());
 
         let mesh_slots = SlotTable::new(mesh_infos.len());
+        let msaa_samples = surface.pipeline().msaa_sample_count() as u32;
         let initial_stats = RenderStats {
             total_objects: mesh_slots.alive_count(),
-            msaa_samples: 1,
+            msaa_samples,
             ..Default::default()
         };
 

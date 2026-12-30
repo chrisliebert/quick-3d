@@ -415,8 +415,8 @@ def main():
         description="Automated Interactive Visual Testing for quick-3d")
     parser.add_argument("--mode", choices=["window", "headless"], default="window",
                         help="Capture mode: 'window' (GUI PrintWindow/screencapture) or 'headless' (surface-less offscreen)")
-    parser.add_argument("--backend", choices=["vulkan", "webgpu"], default="vulkan",
-                        help="Headless backend when --mode headless (default: vulkan)")
+    parser.add_argument("--backend", choices=["auto", "vulkan", "metal", "webgpu"], default="auto",
+                        help="Headless backend when --mode headless (default: auto)")
     parser.add_argument("--adapter", choices=["auto", "hardware", "software"], default="auto",
                         help="Adapter selection for --mode headless")
     parser.add_argument("--width", type=int, default=640,

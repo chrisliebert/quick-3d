@@ -1,6 +1,8 @@
 // Copyright (C) 2016-2026 Chris Liebert
 
 pub(crate) mod pipeline;
+#[cfg(target_os = "macos")]
+pub(crate) mod post;
 pub(crate) mod shaders;
 
 #[cfg(target_os = "macos")]
@@ -562,6 +564,156 @@ fn metal_camera_space_matrix() -> [[f32; 4]; 4] {
     ]
 }
 
+#[cfg(target_os = "macos")]
+#[inline]
+fn metal_frustum_half_extents(camera: &Camera, d: f32) -> (f32, f32) {
+    let p = camera.projection_matrix;
+    let p11 = if p[1][1] != 0.0 { p[1][1] } else { 2.4142 };
+    let p00 = if p[0][0] != 0.0 { p[0][0] } else { 1.358 };
+    if camera.is_orthographic() {
+        (1.0 / p00.abs(), 1.0 / p11.abs())
+    } else {
+        (d / p00, d / p11)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn metal_shadow_cascade_splits(count: usize) -> [[f32; 2]; crate::renderer::MAX_SHADOW_CASCADES] {
+    let count = count.clamp(1, crate::renderer::MAX_SHADOW_CASCADES);
+    let near = 0.1f32;
+    let far = 120.0f32;
+    let mut out = [[0.0; 2]; crate::renderer::MAX_SHADOW_CASCADES];
+    let mut start = near;
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
+        let t1 = (i + 1) as f32 / count as f32;
+        let end = if i + 1 == count {
+            far
+        } else {
+            0.5 * (far * t1) + 0.5 * (near * (far / near).powf(t1))
+        };
+        *slot = [start, end];
+        start = end;
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn metal_fit_directional_shadow_matrix(
+    camera: &Camera,
+    scene_bounds: &BoundingSphere,
+    light_pos: glam::Vec3,
+) -> Mat4 {
+    let has_bounds = scene_bounds.radius > 0.1;
+    let camera_anchored = !(has_bounds && scene_bounds.radius <= 100.0);
+    let (mut shadow_center, sphere_radius, z_padding) = if !camera_anchored {
+        let r = (scene_bounds.radius * 1.05).max(3.5);
+        (scene_bounds.center, r, r.max(10.0))
+    } else {
+        let mut r = 10.0f32;
+        for d in [0.1f32, 25.0f32] {
+            let (w, h) = metal_frustum_half_extents(camera, d);
+            let c = camera.position + camera.direction * d;
+            for sx in [-1.0f32, 1.0] {
+                for sy in [-1.0f32, 1.0] {
+                    let corner = c + camera.right * (w * sx) + camera.up * (h * sy);
+                    r = r.max(corner.distance(camera.position));
+                }
+            }
+        }
+        (camera.position, r, 45.0)
+    };
+    let light_dir = light_pos.normalize_or_zero();
+    let light_dir = if light_dir.length_squared() > 0.0 {
+        light_dir
+    } else {
+        glam::Vec3::new(0.3, 0.8, 0.4).normalize()
+    };
+    let light_up = if light_dir.y.abs() > 0.99 {
+        glam::Vec3::Z
+    } else {
+        glam::Vec3::Y
+    };
+    if camera_anchored {
+        let light_right = light_up.cross(light_dir).normalize();
+        let ortho_up = light_dir.cross(light_right).normalize();
+        let texel_size = (2.0 * sphere_radius) / (METAL_SHADOW_MAP_SIZE as f32);
+        if texel_size > 0.0 {
+            let x = (shadow_center.dot(light_right) / texel_size).round() * texel_size;
+            let y = (shadow_center.dot(ortho_up) / texel_size).round() * texel_size;
+            let z = shadow_center.dot(light_dir);
+            shadow_center = light_right * x + ortho_up * y + light_dir * z;
+        }
+    }
+    let light_distance = sphere_radius + z_padding;
+    let light_eye = shadow_center + light_dir * light_distance;
+    let light_view = Mat4::look_at_rh(light_eye, shadow_center, light_up);
+    let light_proj = Mat4::orthographic_rh_gl(
+        -sphere_radius,
+        sphere_radius,
+        -sphere_radius,
+        sphere_radius,
+        0.0,
+        2.0 * light_distance,
+    );
+    Mat4::from_cols_array_2d(&metal_camera_space_matrix()) * light_proj * light_view
+}
+
+#[cfg(target_os = "macos")]
+fn metal_fit_cascade_shadow_matrix(
+    camera: &Camera,
+    near_dist: f32,
+    far_dist: f32,
+    light_pos: glam::Vec3,
+) -> Mat4 {
+    let mut corners = [glam::Vec3::ZERO; 8];
+    let mut n = 0;
+    for d in [near_dist, far_dist] {
+        let (w, h) = metal_frustum_half_extents(camera, d);
+        let c = camera.position + camera.direction * d;
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                corners[n] = c + camera.right * (w * sx) + camera.up * (h * sy);
+                n += 1;
+            }
+        }
+    }
+    let mut center = glam::Vec3::ZERO;
+    for c in corners {
+        center += c;
+    }
+    center /= n as f32;
+    let radius = corners
+        .iter()
+        .fold(0.0f32, |r, c| r.max(c.distance(center)))
+        .max(1.0);
+    let light_dir = light_pos.normalize_or_zero();
+    let light_dir = if light_dir.length_squared() > 0.0 {
+        light_dir
+    } else {
+        glam::Vec3::new(0.3, 0.8, 0.4).normalize()
+    };
+    let light_up = if light_dir.y.abs() > 0.99 {
+        glam::Vec3::Z
+    } else {
+        glam::Vec3::Y
+    };
+    let light_right = light_up.cross(light_dir).normalize();
+    let ortho_up = light_dir.cross(light_right).normalize();
+    let texel_size = (2.0 * radius) / (METAL_SHADOW_MAP_SIZE as f32);
+    if texel_size > 0.0 {
+        let x = (center.dot(light_right) / texel_size).round() * texel_size;
+        let y = (center.dot(ortho_up) / texel_size).round() * texel_size;
+        let z = center.dot(light_dir);
+        center = light_right * x + ortho_up * y + light_dir * z;
+    }
+    let light_distance = radius + 50.0;
+    let light_eye = center + light_dir * light_distance;
+    let light_view = Mat4::look_at_rh(light_eye, center, light_up);
+    let light_proj =
+        Mat4::orthographic_rh_gl(-radius, radius, -radius, radius, 0.0, 2.0 * light_distance);
+    Mat4::from_cols_array_2d(&metal_camera_space_matrix()) * light_proj * light_view
+}
+
 /// Build the shared `FrameUniforms` payload for a frame. Mirrors the Vulkan
 /// frame path's uniform construction (projection, view, light-space matrix,
 /// light position, camera position) plus the Metal camera-space matrix.
@@ -804,6 +956,10 @@ pub struct MetalSurface {
     gi_grid: crate::gi::GiProbeGrid,
     /// Portable GPU particle emitter registry parity (B-152).
     particle_system: crate::particles::ParticleSystem,
+    /// CPU-simulated particle pool mirrored into Metal billboard draws.
+    particles_cpu: Vec<crate::particles::GpuParticle>,
+    /// Optional fixed delta time override (seconds) for deterministic captures (GH #48).
+    fixed_dt: Option<f32>,
     draws_scratch: Vec<MetalFrameDraw>,
     /// Headless-verifiable resource & command pipeline (B-035). Created
     /// eagerly for detached surfaces; window-backed attach shares the same
@@ -883,6 +1039,8 @@ impl MetalSurface {
             next_reflection_probe_id: 0,
             gi_grid: crate::gi::GiProbeGrid::default(),
             particle_system: crate::particles::ParticleSystem::new(),
+            particles_cpu: Vec::new(),
+            fixed_dt: None,
             draws_scratch: Vec::new(),
             cubemap_bytes: Vec::new(),
             cubemap_dims: None,
@@ -1045,6 +1203,11 @@ impl MetalSurface {
         self.extent
     }
 
+    /// Set requested MSAA sample count (clamped to device support: 4, 2, or 1).
+    pub fn set_msaa_samples(&mut self, samples: u32) {
+        self.pipeline.set_msaa_samples(samples);
+    }
+
     /// Update the drawable extent (kept in sync with the window's inner size).
     pub fn set_surface_extent(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
@@ -1060,6 +1223,62 @@ impl MetalSurface {
 impl RendererBackend for MetalSurface {
     fn kind(&self) -> BackendKind {
         BackendKind::Metal
+    }
+
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        let dev = self.pipeline.device().inner();
+        let max_sample_count = if dev.supportsTextureSampleCount(4) {
+            4
+        } else if dev.supportsTextureSampleCount(2) {
+            2
+        } else {
+            1
+        };
+        crate::backend::BackendCapabilities {
+            compute: true,
+            storage_buffers: true,
+            float16: true,
+            float32_filterable: false,
+            multi_draw_indirect: false,
+            draw_indirect_count: false,
+            max_anisotropy: 16.0,
+            max_sample_count,
+            max_storage_buffer_binding_size: dev.maxBufferLength() as u64,
+            max_storage_buffers_per_shader_stage: 31,
+            max_texture_dimension_2d: 16384,
+            ray_tracing_supported: false,
+        }
+    }
+
+    fn adapter_name(&self) -> String {
+        self.pipeline.device().inner().name().to_string()
+    }
+
+    fn readiness_state(&self) -> crate::capture::RenderReadiness {
+        crate::capture::RenderReadiness {
+            shadows_ready: !self.shadows_enabled || !self.pipeline.shadow_dirty,
+            reflections_history_ready: !self.reflections_enabled
+                || self.pipeline.post.reflections_history_valid,
+            prev_view_proj_ready: !self.motion_blur_config.enabled
+                || self.pipeline.post.prev_view_proj_valid,
+            hiz_ready: true,
+        }
+    }
+
+    fn set_fixed_dt(&mut self, dt: Option<f32>) {
+        self.fixed_dt = dt.filter(|d| d.is_finite() && *d >= 0.0);
+    }
+
+    fn reset_temporal_state(&mut self) {
+        self.pipeline.shadow_dirty = true;
+        self.pipeline.reflections_history_valid = false;
+        self.pipeline.post.reset_temporal_state();
+        self.particles_cpu.clear();
+        let cap = self.particle_system.total_capacity() as usize;
+        if cap > 0 {
+            self.particles_cpu
+                .resize(cap, crate::particles::GpuParticle::default());
+        }
     }
 
     fn extent(&self) -> (u32, u32) {
@@ -1133,6 +1352,7 @@ impl RendererBackend for MetalSurface {
 
     fn set_local_light_shadows_enabled(&mut self, enabled: bool) {
         self.local_light_shadows_enabled = enabled;
+        self.pipeline.local_shadow_enabled = enabled;
     }
 
     fn is_local_light_shadows_enabled(&self) -> bool {
@@ -1225,6 +1445,12 @@ impl RendererBackend for MetalSurface {
         self.lut_config
     }
 
+    fn set_lut_data(&mut self, size: u32, data: &[[f32; 4]]) -> Result<(), RendererError> {
+        self.pipeline.post.upload_lut_data(&self.pipeline.device, size, data)?;
+        self.lut_config.size = size;
+        Ok(())
+    }
+
     fn set_dof_config(&mut self, config: crate::renderer::DepthOfFieldConfig) {
         self.dof_config = config;
     }
@@ -1251,6 +1477,7 @@ impl RendererBackend for MetalSurface {
 
     fn set_oit_enabled(&mut self, enabled: bool) {
         self.oit_enabled = enabled;
+        self.pipeline.oit_enabled = enabled;
     }
 
     fn is_oit_enabled(&self) -> bool {
@@ -1540,6 +1767,7 @@ impl RendererBackend for MetalSurface {
         self.pipeline.reflections_enabled = enabled;
         if !enabled {
             self.pipeline.reflections_history_valid = false;
+            self.pipeline.post.reflections_history_valid = false;
         }
     }
 
@@ -1724,12 +1952,54 @@ impl RendererBackend for MetalSurface {
         self.pipeline.instance_count(slot_idx)
     }
 
+    fn render_and_readback(
+        &mut self,
+        width: u32,
+        height: u32,
+        shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+        format: crate::capture::ReadbackFormat,
+    ) -> Result<(crate::capture::CapturedImage, RenderStats), RendererError> {
+        let cpu_start = std::time::Instant::now();
+        if width == 0 || height == 0 {
+            return Err(RendererError::VulkanError(
+                "headless capture extent must be non-zero".to_string(),
+            ));
+        }
+        let prep = self.prepare_frame_state(
+            width,
+            height,
+            shader,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+        )?;
+        let post_inputs = self.build_post_inputs(camera, &prep);
+        let include_overlay = self.is_post_pass_active(crate::renderer::PostPass::Ui);
+        let img = self.pipeline.encode_headless_readback(
+            &self.draws_scratch,
+            &post_inputs,
+            include_overlay,
+            format,
+        )?;
+        self.pipeline.reflections_history_valid = self.pipeline.post.reflections_history_valid;
+        self.pipeline.advance_frame();
+        let stats = self.build_render_stats(cpu_start, prep.total, prep.draw_calls, prep.visible_triangles, prep.shadow_will_render);
+        Ok((img, stats))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
         width: u32,
         height: u32,
-        _shader: &Shader,
+        shader: &Shader,
         camera: &Camera,
         scene: &Scene,
         scene_graph: &mut SceneGraph,
@@ -1749,14 +2019,167 @@ impl RendererBackend for MetalSurface {
                 ..Default::default()
             });
         }
+        let prep = self.prepare_frame_state(
+            width,
+            height,
+            shader,
+            camera,
+            scene,
+            scene_graph,
+            cull_bvh,
+            mesh_infos,
+        )?;
+        let post_inputs = self.build_post_inputs(camera, &prep);
+        let include_overlay = self.is_post_pass_active(crate::renderer::PostPass::Ui);
+        if self.layer.is_some() {
+            self.pipeline.encode_presentable_frame_hdr(
+                self.layer.as_ref(),
+                &self.draws_scratch,
+                &post_inputs,
+                include_overlay,
+            )?;
+            self.pipeline.reflections_history_valid = self.pipeline.post.reflections_history_valid;
+        }
+        self.pipeline.advance_frame();
+        Ok(self.build_render_stats(
+            cpu_start,
+            prep.total,
+            prep.draw_calls,
+            prep.visible_triangles,
+            prep.shadow_will_render && self.layer.is_some(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MetalFramePrep {
+    total: usize,
+    draw_calls: usize,
+    visible_triangles: usize,
+    shadow_will_render: bool,
+    camera_pos: [f32; 4],
+    sun_dir: glam::Vec3,
+    view_proj: Mat4,
+    inv_view_proj: Mat4,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalSurface {
+    #[inline]
+    fn is_post_pass_active(&self, pass: crate::renderer::PostPass) -> bool {
+        self.post_chain
+            .iter()
+            .find(|n| n.pass == pass)
+            .map(|n| n.enabled)
+            .unwrap_or(true)
+    }
+
+    fn build_post_inputs<'a>(
+        &self,
+        camera: &'a Camera,
+        prep: &MetalFramePrep,
+    ) -> self::post::MetalPostInputs<'a> {
+        let proj_clip = Mat4::from_cols_array_2d(&metal_camera_space_matrix())
+            * Mat4::from_cols_array_2d(&camera.projection_matrix);
+        let inv_proj_clip = if proj_clip.determinant().abs() > 1e-12 {
+            proj_clip.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        self::post::MetalPostInputs {
+            width: self.extent.0,
+            height: self.extent.1,
+            camera,
+            camera_pos: prep.camera_pos,
+            sun_dir: prep.sun_dir,
+            proj_clip,
+            inv_proj_clip,
+            view_proj: prep.view_proj,
+            inv_view_proj: prep.inv_view_proj,
+            tonemapping_enabled: self.pipeline.tonemapping_enabled
+                && self.is_post_pass_active(crate::renderer::PostPass::Tonemap),
+            tonemap_mode: self.pipeline.tonemap_mode,
+            exposure: self.pipeline.exposure,
+            bloom_config: self.pipeline.bloom_config,
+            ssao_config: self.pipeline.ssao_config,
+            fog_config: self.pipeline.fog_config,
+            fxaa_config: self.pipeline.fxaa_config,
+            lut_config: self.lut_config,
+            dof_config: self.dof_config,
+            motion_blur_config: self.motion_blur_config,
+            bloom_enabled: self.is_post_pass_active(crate::renderer::PostPass::Bloom),
+            ssao_enabled: self.is_post_pass_active(crate::renderer::PostPass::Ssao),
+            oit_active: false,
+            dof_enabled: self.is_post_pass_active(crate::renderer::PostPass::DepthOfField),
+            motion_blur_enabled: self.is_post_pass_active(crate::renderer::PostPass::MotionBlur),
+            lut_enabled: self.is_post_pass_active(crate::renderer::PostPass::ColorGrading),
+            fxaa_enabled: self.is_post_pass_active(crate::renderer::PostPass::Fxaa),
+        }
+    }
+
+    fn build_render_stats(
+        &self,
+        cpu_start: std::time::Instant,
+        total: usize,
+        draw_calls: usize,
+        visible_triangles: usize,
+        shadow_pass_rendered: bool,
+    ) -> RenderStats {
+        let visible = self.draws_scratch.len();
+        RenderStats {
+            visible_objects: visible,
+            total_objects: total,
+            culled_objects: total.saturating_sub(visible),
+            draw_calls,
+            visible_triangles,
+            cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
+            shadow_pass_rendered,
+            reflections_pass_rendered: self.reflections_enabled,
+            ray_tracing_active: false,
+            msaa_samples: self.pipeline.msaa_sample_count() as u32,
+            shadow_cascades: self.pipeline.shadow_cascades,
+            hdr_target: true,
+            reflection_probes: self.reflection_probes.len(),
+            lod_selections: 0,
+            auto_batches: 0,
+            active_lights: if self.pipeline.local_lights_enabled {
+                self.pipeline.light_table.len()
+            } else {
+                0
+            },
+            forward_plus: self.pipeline.forward_plus_enabled
+                && !self.pipeline.light_table.is_empty(),
+            local_shadow_lights: self.pipeline.local_shadow_light_count,
+            post_passes: crate::renderer::plan_post_passes(
+                &self.post_chain,
+                true,
+                self.pipeline.tonemapping_enabled,
+                self.reflections_enabled,
+            )
+            .into_iter()
+            .filter(|p| crate::renderer::is_post_pass_implemented(*p))
+            .collect(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_frame_state(
+        &mut self,
+        width: u32,
+        height: u32,
+        _shader: &Shader,
+        camera: &Camera,
+        scene: &Scene,
+        scene_graph: &mut SceneGraph,
+        cull_bvh: &mut CullBvh,
+        mesh_infos: &[MeshRenderInfo],
+    ) -> Result<MetalFramePrep, RendererError> {
         if (width, height) != self.extent {
             self.set_surface_extent(width, height);
         }
 
         // Mirror the Vulkan frame path's per-frame scene sync: detect moved
-        // mesh matrices, refit the BVH, and propagate visibility. The macOS
-        // Renderer path passes an empty `mesh_infos`, so a missing entry is
-        // treated as alive (the mesh exists in the scene graph).
+        // mesh matrices, refit the BVH, mark shadows dirty, and propagate visibility.
         let mut meshes_moved = false;
         for (idx, mesh) in scene.meshes.iter().enumerate() {
             if mesh_infos.get(idx).map(|m| !m.alive).unwrap_or(false) {
@@ -1787,8 +2210,10 @@ impl RendererBackend for MetalSurface {
         if cull_bvh.is_dirty() {
             *cull_bvh = CullBvh::build(scene_graph, 16);
             self.set_scene_bounds(scene_graph.compute_scene_bounds());
+            self.pipeline.shadow_dirty = true;
         } else if meshes_moved {
             self.set_scene_bounds(scene_graph.compute_scene_bounds());
+            self.pipeline.shadow_dirty = true;
         }
         let bounds = if self.cached_bounds.radius > 0.0 {
             self.cached_bounds
@@ -1801,13 +2226,33 @@ impl RendererBackend for MetalSurface {
         self.cached_bounds = bounds;
 
         // Frame uniforms (mirror VulkanState::render_frame's construction).
-        let mut _dir_lights = [crate::renderer::DirectionalLightUniforms::default();
+        let mut dir_lights = [crate::renderer::DirectionalLightUniforms::default();
             crate::renderer::MAX_DIRECTIONAL_LIGHTS];
         let (_dir_count, _primary_idx, primary_dir) =
-            self.pipeline.dir_light_table.pack(&mut _dir_lights);
+            self.pipeline.dir_light_table.pack(&mut dir_lights);
         let light_pos = primary_dir * 70.0;
         let light_space_matrix =
-            crate::renderer::fit_directional_shadow_matrix(camera, &bounds, light_pos);
+            metal_fit_directional_shadow_matrix(camera, &bounds, light_pos);
+        let cascade_count = (self.pipeline.shadow_cascades as usize)
+            .clamp(1, crate::renderer::MAX_SHADOW_CASCADES);
+        let splits = metal_shadow_cascade_splits(cascade_count);
+        let mut cascade_matrices = [light_space_matrix; crate::renderer::MAX_SHADOW_CASCADES];
+        for (i, split) in splits.iter().enumerate().take(cascade_count) {
+            cascade_matrices[i] =
+                metal_fit_cascade_shadow_matrix(camera, split[0], split[1], light_pos);
+        }
+        self.pipeline.shadow_cascade_matrices = cascade_matrices;
+        self.pipeline.shadow_cascade_splits = [
+            splits[0][1],
+            splits[1][1],
+            splits[2][1],
+            cascade_count as f32,
+        ];
+        if cascade_matrices != self.pipeline.last_cascade_matrices
+            || cascade_count != self.pipeline.last_cascade_count
+        {
+            self.pipeline.shadow_dirty = true;
+        }
         let camera_pos = metal_extract_camera_world_pos(&camera.modelview_matrix);
         let mut frame_uniforms = build_metal_frame_uniforms(
             &camera.projection_matrix,
@@ -1826,7 +2271,7 @@ impl RendererBackend for MetalSurface {
             } else {
                 0.0
             },
-            if self.pipeline.reflections_history_valid {
+            if self.pipeline.post.reflections_history_valid {
                 1.0
             } else {
                 0.0
@@ -1838,6 +2283,7 @@ impl RendererBackend for MetalSurface {
         } else {
             0
         };
+        // light_params.z = 0.0: HDR target outputs linear color; post-composite handles tonemap/exposure.
         frame_uniforms.light_params = [
             if self.pipeline.local_lights_enabled {
                 1.0
@@ -1845,11 +2291,7 @@ impl RendererBackend for MetalSurface {
                 0.0
             },
             light_count as f32,
-            if self.pipeline.tonemapping_enabled {
-                1.0
-            } else {
-                0.0
-            },
+            0.0,
             if self.pipeline.forward_plus_enabled {
                 1.0
             } else {
@@ -1857,6 +2299,10 @@ impl RendererBackend for MetalSurface {
             },
         ];
         frame_uniforms.viewport = [vw, vh, 1.0 / vw, 1.0 / vh];
+        let view_proj = Mat4::from_cols_array_2d(&metal_camera_space_matrix())
+            * Mat4::from_cols_array_2d(&camera.projection_matrix)
+            * Mat4::from_cols_array_2d(&camera.modelview_matrix);
+        let inv_view_proj = Mat4::from_cols_array_2d(&frame_uniforms.inv_view_proj);
         self.pipeline
             .set_uniform_bytes(bytemuck::bytes_of(&frame_uniforms));
 
@@ -2078,56 +2524,61 @@ impl RendererBackend for MetalSurface {
             visible_triangles += slot.index_count / 3;
         }
         self.pipeline.skybox_enabled = self.skybox_enabled;
-        let shadow_will_render =
-            self.shadows_enabled && self.pipeline.shadow_dirty && self.layer.is_some();
-        self.pipeline.prepare_overlay_vertices(camera, scene);
-
-        // On-screen presentation (B-052): triple-buffered non-blocking encode +
-        // presentDrawable. Detached/headless surfaces have no layer.
+        self.pipeline.oit_enabled =
+            self.oit_enabled && self.is_post_pass_active(crate::renderer::PostPass::Oit);
         self.pipeline
-            .encode_presentable_frame(self.layer.as_ref(), &self.draws_scratch)?;
-        self.pipeline.advance_frame();
+            .stage_gi_and_decals(&self.gi_grid, &self.decal_table, self.decals_enabled)?;
+        self.pipeline.stage_local_shadows()?;
+        self.pipeline.staged_particles.clear();
+        self.pipeline.staged_particle_additive.clear();
+        if self.particle_system.is_enabled() && self.particle_system.emitter_count() > 0 {
+            let cap = self.particle_system.total_capacity() as usize;
+            if self.particles_cpu.len() != cap {
+                self.particles_cpu
+                    .resize(cap, crate::particles::GpuParticle::default());
+            }
+            let dt = self.fixed_dt.unwrap_or(1.0 / 60.0).clamp(0.0, 0.1);
+            let _alive = self.particle_system.step_cpu(dt, &mut self.particles_cpu);
+            let mut additive_by_id = [false; crate::particles::MAX_PARTICLE_EMITTERS];
+            for slot in 0..crate::particles::MAX_PARTICLE_EMITTERS {
+                if let Some(cfg) = self
+                    .particle_system
+                    .emitter_config(crate::particles::ParticleEmitterId(slot))
+                {
+                    additive_by_id[slot] =
+                        cfg.blend_mode == crate::particles::ParticleBlendMode::Additive;
+                }
+            }
+            for p in &self.particles_cpu {
+                if p.params[3] > 0.5 {
+                    let eid = (p.params[2].round() as usize)
+                        .min(crate::particles::MAX_PARTICLE_EMITTERS - 1);
+                    self.pipeline.staged_particles.push(*p);
+                    self.pipeline
+                        .staged_particle_additive
+                        .push(additive_by_id[eid]);
+                }
+            }
+        }
+        let shadow_will_render = self.shadows_enabled && self.pipeline.shadow_dirty;
+        self.pipeline
+            .prepare_overlay_vertices(camera, scene, mesh_infos, &self.last_mesh_matrices);
 
-        // Stats parity with the Vulkan path: `total_objects` counts alive
-        // meshes (all scene meshes when `mesh_infos` is empty on macOS).
         let total = if mesh_infos.is_empty() {
             scene.meshes.len()
         } else {
             mesh_infos.iter().filter(|m| m.alive).count()
         };
-        let visible = self.draws_scratch.len();
-        Ok(RenderStats {
-            visible_objects: visible,
-            total_objects: total,
-            culled_objects: total.saturating_sub(visible),
+
+        Ok(MetalFramePrep {
+            total,
             draw_calls,
             visible_triangles,
-            cpu_frame_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
-            shadow_pass_rendered: shadow_will_render,
-            reflections_pass_rendered: self.reflections_enabled,
-            ray_tracing_active: false,
-            msaa_samples: self.pipeline.msaa_sample_count() as u32,
-            shadow_cascades: self.pipeline.shadow_cascades,
-            hdr_target: false,
-            reflection_probes: 0,
-            lod_selections: 0,
-            auto_batches: 0,
-            active_lights: if self.pipeline.local_lights_enabled {
-                self.pipeline.light_table.len()
-            } else {
-                0
-            },
-            forward_plus: self.pipeline.forward_plus_enabled && !self.pipeline.light_table.is_empty(),
-            local_shadow_lights: 0,
-            post_passes: crate::renderer::plan_post_passes(
-                &self.post_chain,
-                false,
-                self.pipeline.tonemapping_enabled,
-                self.reflections_enabled,
-            )
-            .into_iter()
-            .filter(|p| crate::renderer::is_post_pass_implemented(*p))
-            .collect(),
+            shadow_will_render,
+            camera_pos,
+            sun_dir: primary_dir,
+            view_proj,
+            inv_view_proj,
         })
     }
 }

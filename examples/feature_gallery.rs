@@ -9,8 +9,8 @@
 //!
 //! Usage:
 //!   cargo run --example feature_gallery -- list
-//!   cargo run --example feature_gallery -- capture [--profile procedural|beach|all] [--feature <id>] [--backend vulkan|webgpu]
-//!   cargo run --example feature_gallery -- bless   [--profile procedural|beach|all] [--feature <id>] [--backend vulkan|webgpu]
+//!   cargo run --example feature_gallery -- capture [--profile procedural|beach|all] [--feature <id>] [--backend auto|vulkan|metal|webgpu]
+//!   cargo run --example feature_gallery -- bless   [--profile procedural|beach|all] [--feature <id>] [--backend auto|vulkan|metal|webgpu]
 //!   cargo run --example feature_gallery -- verify  [--profile procedural|beach|all] [--feature <id>] [--tier exact|tolerant]
 
 #[path = "common/gallery.rs"]
@@ -68,8 +68,18 @@ fn create_renderer(
         prep(&mut scene);
     }
     let r = match backend.to_ascii_lowercase().as_str() {
-        "vulkan" | "auto" => Renderer::new_headless_with_config(width, height, scene, cfg)
+        "auto" => Renderer::new_headless_with_config(width, height, scene, cfg)
+            .expect("failed to create headless renderer"),
+        #[cfg(not(target_os = "macos"))]
+        "vulkan" => Renderer::new_headless_with_config(width, height, scene, cfg)
             .expect("failed to create headless Vulkan renderer"),
+        #[cfg(target_os = "macos")]
+        "vulkan" => panic!("native Vulkan backend is not supported on macOS; use `--backend metal` or `--backend webgpu`"),
+        #[cfg(target_os = "macos")]
+        "metal" => Renderer::new_headless_with_config(width, height, scene, cfg)
+            .expect("failed to create headless Metal renderer"),
+        #[cfg(not(target_os = "macos"))]
+        "metal" => panic!("native Metal backend is only supported on macOS"),
         #[cfg(feature = "webgpu")]
         "webgpu" => pollster::block_on(Renderer::new_webgpu_headless_with_config(
             width, height, scene, cfg,
@@ -77,7 +87,7 @@ fn create_renderer(
         .expect("failed to create headless WebGPU renderer"),
         #[cfg(not(feature = "webgpu"))]
         "webgpu" => panic!("WebGPU backend requires `--features webgpu`"),
-        other => panic!("unsupported backend '{other}' (expected vulkan or webgpu)"),
+        other => panic!("unsupported backend '{other}' (expected auto, vulkan, metal, or webgpu)"),
     };
     Some(r)
 }
@@ -215,7 +225,7 @@ fn main() {
     } else {
         "all".to_string()
     };
-    let mut backend = "vulkan".to_string();
+    let mut backend = "auto".to_string();
     let mut adapter = HeadlessAdapter::Auto;
     let mut diff_dir = PathBuf::from("target/e2e_diffs/gallery");
     let mut tier = "exact".to_string();

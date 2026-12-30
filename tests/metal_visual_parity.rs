@@ -173,8 +173,11 @@ struct OffscreenMetalHarness {
     color_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     depth_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     shadow_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    shadow_array_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     default_white_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     default_normal_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    default_cubemap_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    default_local_shadow_tex: Retained<ProtocolObject<dyn MTLTexture>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     shadow_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
 }
@@ -232,6 +235,24 @@ impl OffscreenMetalHarness {
             .newTextureWithDescriptor(&shadow_desc)
             .expect("shadow_tex");
 
+        let shadow_arr_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::Depth32Float,
+                16,
+                16,
+                false,
+            )
+        };
+        shadow_arr_desc.setTextureType(objc2_metal::MTLTextureType::Type2DArray);
+        unsafe {
+            shadow_arr_desc.setArrayLength(3);
+        }
+        shadow_arr_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        shadow_arr_desc.setStorageMode(MTLStorageMode::Private);
+        let shadow_array_tex = device
+            .newTextureWithDescriptor(&shadow_arr_desc)
+            .expect("shadow_array_tex");
+
         let sampler_desc = MTLSamplerDescriptor::new();
         sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
@@ -253,6 +274,35 @@ impl OffscreenMetalHarness {
 
         let default_white_tex = Self::make_rgba8_texture(device, 1, 1, &[255, 255, 255, 255]);
         let default_normal_tex = Self::make_rgba8_texture(device, 1, 1, &[128, 128, 255, 255]);
+        let cube_desc = unsafe {
+            MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(
+                MTLPixelFormat::RGBA8Unorm_sRGB,
+                1,
+                false,
+            )
+        };
+        cube_desc.setUsage(MTLTextureUsage::ShaderRead);
+        cube_desc.setStorageMode(MTLStorageMode::Shared);
+        let default_cubemap_tex = device
+            .newTextureWithDescriptor(&cube_desc)
+            .expect("default_cubemap_tex");
+        let ls_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::Depth32Float,
+                1,
+                1,
+                false,
+            )
+        };
+        ls_desc.setTextureType(objc2_metal::MTLTextureType::Type2DArray);
+        unsafe {
+            ls_desc.setArrayLength(1);
+        }
+        ls_desc.setUsage(MTLTextureUsage::ShaderRead);
+        ls_desc.setStorageMode(MTLStorageMode::Private);
+        let default_local_shadow_tex = device
+            .newTextureWithDescriptor(&ls_desc)
+            .expect("default_local_shadow_tex");
 
         Self {
             surface,
@@ -261,8 +311,11 @@ impl OffscreenMetalHarness {
             color_tex,
             depth_tex,
             shadow_tex,
+            shadow_array_tex,
             default_white_tex,
             default_normal_tex,
+            default_cubemap_tex,
+            default_local_shadow_tex,
             sampler,
             shadow_sampler,
         }
@@ -339,6 +392,15 @@ impl OffscreenMetalHarness {
     ) -> Vec<u8> {
         assert_eq!(std::mem::size_of::<FrameUniformsPayload>(), 448);
         let frame_ubo = self.upload_shared_bytes(bytemuck::bytes_of(uniforms));
+        let dummy_light_list = self.upload_shared_bytes(&[0u8; 16]);
+        let dummy_lights = self.upload_shared_bytes(&[0u8; 64]);
+        let dummy_dir_lights = self.upload_shared_bytes(&[0u8; 144]);
+        let dummy_gi_u = self.upload_shared_bytes(&[0u8; 64]);
+        let dummy_gi_p = self.upload_shared_bytes(&[0u8; 144]);
+        let dummy_decal_p = self.upload_shared_bytes(&[0u8; 16]);
+        let dummy_decals = self.upload_shared_bytes(&[0u8; 192]);
+        let dummy_local_shadows = self.upload_shared_bytes(&[0u8; 16 + 16 * 480]);
+        let dummy_cascades = self.upload_shared_bytes(&[0u8; 208]);
 
         let mut prepared = Vec::with_capacity(draws.len());
         for d in draws {
@@ -420,7 +482,21 @@ impl OffscreenMetalHarness {
             encoder.setFragmentBuffer_offset_atIndex(Some(&frame_ubo), 0, 3);
             encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
             encoder.setFragmentSamplerState_atIndex(Some(&self.shadow_sampler), 1);
-            encoder.setFragmentTexture_atIndex(Some(&self.shadow_tex), 1);
+            encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 2);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_light_list), 0, 6);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_lights), 0, 7);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_dir_lights), 0, 8);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_gi_u), 0, 9);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_gi_p), 0, 10);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_decal_p), 0, 11);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_decals), 0, 12);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_local_shadows), 0, 13);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dummy_cascades), 0, 14);
+            encoder.setFragmentTexture_atIndex(Some(&self.default_local_shadow_tex), 11);
+            encoder.setFragmentTexture_atIndex(Some(&self.shadow_array_tex), 1);
+            encoder.setFragmentTexture_atIndex(Some(&self.default_cubemap_tex), 5);
+            encoder.setFragmentTexture_atIndex(Some(&self.default_white_tex), 6);
+            encoder.setFragmentTexture_atIndex(Some(&self.shadow_tex), 7);
             for (vbuf, ibuf, index_count, inst_buf, inst_count, block_buf, mat_buf, tex_opt) in
                 &prepared
             {
@@ -1096,4 +1172,87 @@ fn pbr_shadow_overlay_pipelines_and_canvas_constructor_parity() {
         empty_scene,
     );
     assert!(bad.is_err());
+}
+
+#[test]
+fn metal_headless_capture_api_and_shadow_double_sided_parity() {
+    use quick3d::capture::{CaptureOptions, HeadlessAdapter, HeadlessConfig, ReadbackFormat, SettlePolicy};
+    use quick3d::common::{Material, Mesh};
+    use quick3d::shader::Shader;
+    use std::cell::RefCell;
+
+    let (w, h) = (160u32, 120u32);
+    // Floor + thin single-sided canopy quad whose front normal faces DOWN (so a
+    // backface-culling shadow pass would drop its shadow — GH #55).
+    let floor_verts = vec![
+        Vertex8f32 { position: [-4.0, 0.0, 4.0], normal: [0.0, 1.0, 0.0], texcoord: [0.0, 0.0] },
+        Vertex8f32 { position: [4.0, 0.0, 4.0], normal: [0.0, 1.0, 0.0], texcoord: [1.0, 0.0] },
+        Vertex8f32 { position: [4.0, 0.0, -4.0], normal: [0.0, 1.0, 0.0], texcoord: [1.0, 1.0] },
+        Vertex8f32 { position: [-4.0, 0.0, -4.0], normal: [0.0, 1.0, 0.0], texcoord: [0.0, 1.0] },
+    ];
+    let canopy_verts = vec![
+        Vertex8f32 { position: [-1.2, 1.8, 1.2], normal: [0.0, -1.0, 0.0], texcoord: [0.0, 0.0] },
+        Vertex8f32 { position: [-1.2, 1.8, -1.2], normal: [0.0, -1.0, 0.0], texcoord: [0.0, 1.0] },
+        Vertex8f32 { position: [1.2, 1.8, -1.2], normal: [0.0, -1.0, 0.0], texcoord: [1.0, 1.0] },
+        Vertex8f32 { position: [1.2, 1.8, 1.2], normal: [0.0, -1.0, 0.0], texcoord: [1.0, 0.0] },
+    ];
+    let scene = Scene {
+        materials: vec![Material::new("Sand", [0.85, 0.78, 0.62], "")],
+        meshes: vec![
+            Mesh {
+                name: "Floor".to_owned(),
+                vertices: floor_verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                lods: Vec::new(),
+                material_index: 0,
+                radius: 6.0,
+                center: [0.0, 0.0, 0.0],
+                matrix: RefCell::new(Mat4::IDENTITY),
+            },
+            Mesh {
+                name: "Canopy".to_owned(),
+                vertices: canopy_verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                lods: Vec::new(),
+                material_index: 0,
+                radius: 2.0,
+                center: [0.0, 1.8, 0.0],
+                matrix: RefCell::new(Mat4::IDENTITY),
+            },
+        ],
+        images: Vec::new(),
+    };
+    let cfg = HeadlessConfig {
+        adapter: HeadlessAdapter::Auto,
+        msaa_samples: 1,
+        validation: false,
+        readback_format: ReadbackFormat::Rgba8Srgb,
+        fixed_dt: Some(1.0 / 60.0),
+    };
+    let renderer = Renderer::new_headless_with_config(w, h, scene, cfg).expect("metal headless");
+    assert_eq!(renderer.backend_name(), "metal");
+    let shader = Shader::default_vulkan().expect("shader");
+    let cam = Camera::look_at(w as f32, h as f32, Vec3::new(0.0, 1.2, 6.2), Vec3::new(0.0, 0.4, 0.0));
+    let opts = CaptureOptions {
+        settle: SettlePolicy::deterministic(2, 1.0 / 60.0),
+        readback_format: ReadbackFormat::Rgba8Srgb,
+    };
+
+    renderer.set_shadows_enabled(true);
+    let (with_shadow, stats_on, _) = renderer.capture_frame(&shader, &cam, &opts).expect("shadow on");
+    assert!(stats_on.hdr_target);
+
+    renderer.set_shadows_enabled(false);
+    let (no_shadow, _, _) = renderer.capture_frame(&shader, &cam, &opts).expect("shadow off");
+
+    let diff_px = with_shadow
+        .rgba
+        .chunks_exact(4)
+        .zip(no_shadow.rgba.chunks_exact(4))
+        .filter(|(a, b)| a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])) > 12)
+        .count();
+    assert!(
+        diff_px > 200,
+        "thin single-sided canopy must cast a shadow on Metal (GH #55); diff_px={diff_px}"
+    );
 }

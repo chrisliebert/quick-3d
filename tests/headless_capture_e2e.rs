@@ -195,7 +195,11 @@ fn webgpu_headless_capture_and_determinism() {
     let h = 144u32;
     let scene = load_test_scene();
     let cfg = HeadlessConfig {
-        adapter: HeadlessAdapter::Software,
+        adapter: if cfg!(target_os = "macos") {
+            HeadlessAdapter::Auto
+        } else {
+            HeadlessAdapter::Software
+        },
         msaa_samples: 1,
         validation: false,
         readback_format: ReadbackFormat::Rgba8Srgb,
@@ -281,7 +285,11 @@ fn vulkan_vs_webgpu_parity() {
         h,
         load_test_scene(),
         HeadlessConfig {
-            adapter: HeadlessAdapter::Software,
+            adapter: if cfg!(target_os = "macos") {
+                HeadlessAdapter::Auto
+            } else {
+                HeadlessAdapter::Software
+            },
             msaa_samples: 1,
             validation: false,
             readback_format: ReadbackFormat::Rgba8Srgb,

@@ -2,13 +2,13 @@
 //! Headless offscreen image capture, deterministic before/after regression
 //! comparator, and scripted `/interactive-testing` driver (GH #48).
 //!
-//! Zero `winit` / OS window dependency — runs concurrently on Vulkan or WebGPU.
+//! Zero `winit` / OS window dependency — runs concurrently on Vulkan, Metal, or WebGPU.
 //!
 //! Usage:
-//!   headless_capture shot --scene test.bin.gz --out out.png [--backend vulkan|webgpu] [--adapter auto|hardware|software] [--width 640] [--height 360] [--msaa 1] [--validation] [--warmup 2] [--fixed-dt 0.0166667] [--meta out.meta.json]
+//!   headless_capture shot --scene test.bin.gz --out out.png [--backend auto|vulkan|metal|webgpu] [--adapter auto|hardware|software] [--width 640] [--height 360] [--msaa 1] [--validation] [--warmup 2] [--fixed-dt 0.0166667] [--meta out.meta.json]
 //!   headless_capture compare <before.png> <after.png> [--tier exact|tolerant] [--max-diff N] [--mask mask.png] [--diff-dir target/e2e_diffs/case]
 //!   headless_capture parity --scene test.bin.gz [--diff-dir target/e2e_diffs/parity] [--width 640] [--height 360] [--warmup 2] [--fixed-dt 0.0166667] [--adapter auto|hardware|software] [--webgpu-adapter auto|hardware|software]
-//!   headless_capture script --scene test.bin.gz --out-dir target/headless_script [--backend vulkan|webgpu] [--width 640] [--height 360]
+//!   headless_capture script --scene test.bin.gz --out-dir target/headless_script [--backend auto|vulkan|metal|webgpu] [--width 640] [--height 360]
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -75,9 +75,27 @@ fn create_headless_renderer(
     cfg: HeadlessConfig,
 ) -> Renderer {
     match backend.to_ascii_lowercase().as_str() {
-        "vulkan" | "auto" => {
+        "auto" => {
+            Renderer::new_headless_with_config(width, height, scene, cfg)
+                .expect("failed to create headless renderer")
+        }
+        #[cfg(not(target_os = "macos"))]
+        "vulkan" => {
             Renderer::new_headless_with_config(width, height, scene, cfg)
                 .expect("failed to create headless Vulkan renderer")
+        }
+        #[cfg(target_os = "macos")]
+        "vulkan" => {
+            panic!("native Vulkan headless backend is not supported on macOS; use `--backend metal` or `--backend webgpu`");
+        }
+        #[cfg(target_os = "macos")]
+        "metal" => {
+            Renderer::new_headless_with_config(width, height, scene, cfg)
+                .expect("failed to create headless Metal renderer")
+        }
+        #[cfg(not(target_os = "macos"))]
+        "metal" => {
+            panic!("native Metal backend is only supported on macOS");
         }
         #[cfg(feature = "webgpu")]
         "webgpu" => {
@@ -90,7 +108,7 @@ fn create_headless_renderer(
         "webgpu" => {
             panic!("WebGPU backend requires rebuilding with `--features webgpu`");
         }
-        other => panic!("unsupported backend '{other}' (expected vulkan or webgpu)"),
+        other => panic!("unsupported backend '{other}' (expected auto, vulkan, metal, or webgpu)"),
     }
 }
 
@@ -144,7 +162,7 @@ fn cmd_shot(args: &[String]) {
     let mut scene_path = "test.bin.gz".to_string();
     let mut out_path = PathBuf::from("target/headless_capture/shot.png");
     let mut meta_path: Option<PathBuf> = None;
-    let mut backend = "vulkan".to_string();
+    let mut backend = "auto".to_string();
     let mut adapter = HeadlessAdapter::Auto;
     let mut width = 640u32;
     let mut height = 360u32;
@@ -334,7 +352,7 @@ fn cmd_compare(args: &[String]) {
 fn cmd_script(args: &[String]) {
     let mut scene_path = "test.bin.gz".to_string();
     let mut out_dir = PathBuf::from("target/headless_script");
-    let mut backend = "vulkan".to_string();
+    let mut backend = "auto".to_string();
     let mut adapter = HeadlessAdapter::Auto;
     let mut width = 640u32;
     let mut height = 360u32;
@@ -471,7 +489,12 @@ fn cmd_script(args: &[String]) {
 
 fn cmd_parity(args: &[String]) {
     let mut scene_path = "test.bin.gz".to_string();
-    let mut diff_dir = PathBuf::from("target/e2e_diffs/vulkan_vs_webgpu");
+    let primary_name = if cfg!(target_os = "macos") {
+        "metal"
+    } else {
+        "vulkan"
+    };
+    let mut diff_dir = PathBuf::from(format!("target/e2e_diffs/{primary_name}_vs_webgpu"));
     let mut width = 640u32;
     let mut height = 360u32;
     let mut warmup = 2u32;
@@ -529,7 +552,7 @@ fn cmd_parity(args: &[String]) {
     };
 
     let vk_renderer = create_headless_renderer(
-        "vulkan",
+        primary_name,
         width,
         height,
         load_scene(&scene_path),
@@ -547,7 +570,7 @@ fn cmd_parity(args: &[String]) {
     let camera = default_camera(&vk_renderer, width, height);
     let (vk_img, _, _) = vk_renderer
         .capture_frame(&shader, &camera, &opts)
-        .expect("Vulkan parity capture failed");
+        .unwrap_or_else(|e| panic!("{primary_name} parity capture failed: {e:?}"));
     let vk_adapter_name = vk_renderer.adapter_name();
     drop(vk_renderer);
 
@@ -585,8 +608,8 @@ fn cmd_parity(args: &[String]) {
 
     std::fs::create_dir_all(&diff_dir).expect("create diff_dir");
     vk_img
-        .save_png(diff_dir.join("vulkan.png"))
-        .expect("save vulkan.png");
+        .save_png(diff_dir.join(format!("{primary_name}.png")))
+        .expect("save primary backend png");
     wg_img
         .save_png(diff_dir.join("webgpu.png"))
         .expect("save webgpu.png");
@@ -602,7 +625,7 @@ fn cmd_parity(args: &[String]) {
         .expect("save compare_report.json");
 
     println!(
-        "PARITY scene={scene_path} {width}x{height} vulkan=\"{vk_adapter_name}\" webgpu=\"{wg_adapter_name}\" diff_dir={}",
+        "PARITY scene={scene_path} {width}x{height} {primary_name}=\"{vk_adapter_name}\" webgpu=\"{wg_adapter_name}\" diff_dir={}",
         diff_dir.display()
     );
     println!("{}", report.to_json());

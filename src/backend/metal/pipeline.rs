@@ -49,6 +49,24 @@ pub struct MetalCommandPipeline {
     pub(super) mesh_buffers: HashMap<usize, MetalMeshBuffers>,
     pub(super) instance_buffers: HashMap<usize, Retained<ProtocolObject<dyn MTLBuffer>>>,
     pub(super) default_instance_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// 16-byte zeroed dummy `lightList` buffer bound at fragment `buffer(6)` when
+    /// Forward+ is off or no lights are active (satisfies `MTL_DEBUG_LAYER=1`).
+    pub(super) dummy_light_list_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Staged GI uniforms (`buffer(9)`), GI probes (`buffer(10)`), decal params
+    /// (`buffer(11)`), and decal array (`buffer(12)`).
+    pub(super) gi_uniforms_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) gi_probes_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) decal_params_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) decal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) oit_enabled: bool,
+    pub(super) staged_particles: Vec<crate::particles::GpuParticle>,
+    pub(super) staged_particle_additive: Vec<bool>,
+    /// Local point/spot shadow 2D-array atlas (`Depth32Float`, 12 slices x 512^2).
+    pub(super) local_shadow_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(super) local_shadow_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) local_shadow_enabled: bool,
+    pub(super) local_shadow_slices: Vec<(usize, glam::Mat4)>,
+    pub(super) local_shadow_light_count: usize,
     pub(super) texture_bytes: HashMap<usize, Vec<u8>>,
     pub(super) texture_dims: HashMap<usize, (u32, u32)>,
     pub(super) textures: HashMap<usize, Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -56,26 +74,34 @@ pub struct MetalCommandPipeline {
     pub(super) default_white_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     pub(super) default_normal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     pub(super) default_sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
-    // Directional shadow map resources (issue #31).
+    // Directional shadow map resources (issue #31, 3-cascade CSM array parity).
     pub(super) shadow_depth_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(super) shadow_cascade_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub(super) dummy_depth_2d_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(super) shadow_cascade_matrices: [glam::Mat4; crate::renderer::MAX_SHADOW_CASCADES],
+    pub(super) shadow_cascade_splits: [f32; 4],
+    pub(super) last_cascade_matrices: [glam::Mat4; crate::renderer::MAX_SHADOW_CASCADES],
+    pub(super) last_cascade_count: usize,
     pub(super) shadow_sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
     pub(super) shadow_pipeline_state:
         Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     pub(super) shadow_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     pub(super) shadow_dirty: bool,
-    // Editor overlay & selection wireframe resources (issue #31).
+    // Editor overlay & selection wireframe resources (issue #31, GH #52).
     pub(super) overlay_batch: OverlayBatch,
     pub(super) selected_mesh_indices: Vec<usize>,
     pub(super) overlay_view_proj: [[f32; 4]; 4],
+    pub(super) overlay_selection_bias: [f32; 4],
     pub(super) overlay_depth_vertices: Vec<OverlayVertex>,
+    pub(super) overlay_selection_vertices: Vec<OverlayVertex>,
     pub(super) overlay_gizmo_line_vertices: Vec<OverlayVertex>,
     pub(super) overlay_gizmo_tri_vertices: Vec<OverlayVertex>,
     pub(super) overlay_depth_line_psos:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     pub(super) overlay_xray_line_psos:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     pub(super) overlay_xray_tri_psos:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     pub(super) overlay_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     pub(super) overlay_xray_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     pub(super) overlay_vertex_ring:
@@ -96,19 +122,24 @@ pub struct MetalCommandPipeline {
     /// Triple-buffered dynamic light storage buffer ring (buffer(7), B-141).
     pub(super) light_buffer_ring:
         [Option<(usize, Retained<ProtocolObject<dyn MTLBuffer>>)>; METAL_FRAMES_IN_FLIGHT],
+    /// Triple-buffered directional lights uniform ring (buffer(8), up to 4 lights).
+    pub(super) dir_light_buffer_ring:
+        [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; METAL_FRAMES_IN_FLIGHT],
+    /// HDR intermediate targets, SSR history, compute post-processing, blit & readback.
+    pub(super) post: super::post::MetalPostPipeline,
     /// In-flight command buffers bounded to `METAL_FRAMES_IN_FLIGHT`.
     pub(super) in_flight_buffers: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    /// Cached lit PSOs keyed by MSAA sample count.
+    /// Cached lit PSOs keyed by `(MTLPixelFormat, MSAA sample count)`.
     pub(super) lit_pipeline_states:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
-    /// Cached alpha-blended lit PSOs keyed by MSAA sample count.
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+    /// Cached alpha-blended lit PSOs keyed by `(MTLPixelFormat, MSAA sample count)`.
     pub(super) lit_blend_pipeline_states:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     /// Cached depth-stencil state for alpha-blended draws (Less, depth write off).
     pub(super) blend_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Skybox GPU resources (early-Z procedural / cubemap skybox).
     pub(super) skybox_pipeline_states:
-        HashMap<u64, Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
+        HashMap<(usize, u64), Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>>,
     pub(super) skybox_depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     pub(super) skybox_vertex_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     pub(super) skybox_index_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -183,6 +214,72 @@ impl MetalCommandPipeline {
                 std::mem::size_of::<glam::Mat4>(),
             );
         }
+        let dummy_light_list_buffer = device
+            .inner()
+            .newBufferWithLength_options(
+                16 as NSUInteger,
+                objc2_metal::MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or_else(|| RendererError::VulkanError("dummy lightList MTLBuffer allocation failed".to_string()))?;
+        unsafe {
+            std::ptr::write_bytes(dummy_light_list_buffer.contents().as_ptr().cast::<u8>(), 0, 16);
+        }
+        let make_zero_buf = |len: usize| -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+            let b = device
+                .inner()
+                .newBufferWithLength_options(
+                    len.max(16) as NSUInteger,
+                    objc2_metal::MTLResourceOptions::StorageModeShared,
+                )
+                .ok_or_else(|| RendererError::VulkanError("MTLBuffer alloc failed".to_string()))?;
+            unsafe {
+                std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, len.max(16));
+            }
+            Ok(b)
+        };
+        let gi_uniforms_buffer = make_zero_buf(std::mem::size_of::<crate::gi::GpuGiUniforms>())?;
+        let gi_probes_buffer = make_zero_buf(std::mem::size_of::<crate::gi::GpuGiProbeData>())?;
+        let decal_params_buffer = make_zero_buf(16)?;
+        let decal_buffer = make_zero_buf(std::mem::size_of::<crate::renderer::DecalUniforms>())?;
+        let local_shadow_buffer = make_zero_buf(
+            16 + crate::renderer::MAX_LOCAL_SHADOW_LIGHTS
+                * std::mem::size_of::<crate::renderer::LocalShadowUniforms>(),
+        )?;
+        let shadow_cascade_buffer = make_zero_buf(
+            crate::renderer::MAX_SHADOW_CASCADES * std::mem::size_of::<[[f32; 4]; 4]>() + 16,
+        )?;
+        let dummy_d2_desc = unsafe {
+            objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                objc2_metal::MTLPixelFormat::Depth32Float,
+                1 as NSUInteger,
+                1 as NSUInteger,
+                false,
+            )
+        };
+        dummy_d2_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        dummy_d2_desc.setStorageMode(MTLStorageMode::Private);
+        let dummy_depth_2d_texture = device
+            .inner()
+            .newTextureWithDescriptor(&dummy_d2_desc)
+            .ok_or_else(|| RendererError::VulkanError("dummy 2D depth alloc failed".to_string()))?;
+        let ls_desc = unsafe {
+            objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                objc2_metal::MTLPixelFormat::Depth32Float,
+                1024 as NSUInteger,
+                1024 as NSUInteger,
+                false,
+            )
+        };
+        ls_desc.setTextureType(objc2_metal::MTLTextureType::Type2DArray);
+        unsafe {
+            ls_desc.setArrayLength(24 as NSUInteger);
+        }
+        ls_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        ls_desc.setStorageMode(MTLStorageMode::Private);
+        let local_shadow_texture = device
+            .inner()
+            .newTextureWithDescriptor(&ls_desc)
+            .ok_or_else(|| RendererError::VulkanError("local shadow texture array failed".to_string()))?;
         let default_white_texture = Self::create_rgba8_texture(
             &device,
             1,
@@ -205,6 +302,10 @@ impl MetalCommandPipeline {
                 false,
             )
         };
+        shadow_desc.setTextureType(objc2_metal::MTLTextureType::Type2DArray);
+        unsafe {
+            shadow_desc.setArrayLength(crate::renderer::MAX_SHADOW_CASCADES as NSUInteger);
+        }
         shadow_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         shadow_desc.setStorageMode(MTLStorageMode::Private);
         let shadow_depth_texture = device
@@ -230,6 +331,8 @@ impl MetalCommandPipeline {
         let sampler_desc = objc2_metal::MTLSamplerDescriptor::new();
         sampler_desc.setMinFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
         sampler_desc.setMagFilter(objc2_metal::MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setMipFilter(objc2_metal::MTLSamplerMipFilter::Linear);
+        sampler_desc.setMaxAnisotropy(16 as NSUInteger);
         sampler_desc.setSAddressMode(objc2_metal::MTLSamplerAddressMode::Repeat);
         sampler_desc.setTAddressMode(objc2_metal::MTLSamplerAddressMode::Repeat);
         let default_sampler = device
@@ -259,6 +362,19 @@ impl MetalCommandPipeline {
             mesh_buffers: HashMap::new(),
             instance_buffers: HashMap::new(),
             default_instance_buffer,
+            dummy_light_list_buffer,
+            gi_uniforms_buffer,
+            gi_probes_buffer,
+            decal_params_buffer,
+            decal_buffer,
+            oit_enabled: false,
+            staged_particles: Vec::new(),
+            staged_particle_additive: Vec::new(),
+            local_shadow_texture,
+            local_shadow_buffer,
+            local_shadow_enabled: true,
+            local_shadow_slices: Vec::new(),
+            local_shadow_light_count: 0,
             texture_bytes: HashMap::new(),
             texture_dims: HashMap::new(),
             textures: HashMap::new(),
@@ -267,6 +383,12 @@ impl MetalCommandPipeline {
             default_normal_texture,
             default_sampler,
             shadow_depth_texture,
+            shadow_cascade_buffer,
+            dummy_depth_2d_texture,
+            shadow_cascade_matrices: [glam::Mat4::IDENTITY; crate::renderer::MAX_SHADOW_CASCADES],
+            shadow_cascade_splits: [0.0, 0.0, 0.0, 1.0],
+            last_cascade_matrices: [glam::Mat4::ZERO; crate::renderer::MAX_SHADOW_CASCADES],
+            last_cascade_count: 0,
             shadow_sampler,
             shadow_pipeline_state: None,
             shadow_depth_stencil: None,
@@ -274,7 +396,9 @@ impl MetalCommandPipeline {
             overlay_batch: OverlayBatch::new(),
             selected_mesh_indices: Vec::new(),
             overlay_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            overlay_selection_bias: [0.006, 0.0, 0.0, 0.0],
             overlay_depth_vertices: Vec::new(),
+            overlay_selection_vertices: Vec::new(),
             overlay_gizmo_line_vertices: Vec::new(),
             overlay_gizmo_tri_vertices: Vec::new(),
             overlay_depth_line_psos: HashMap::new(),
@@ -290,6 +414,8 @@ impl MetalCommandPipeline {
             material_block_ring: [None, None, None],
             light_list_ring: [None, None, None],
             light_buffer_ring: [None, None, None],
+            dir_light_buffer_ring: [None, None, None],
+            post: super::post::MetalPostPipeline::new(),
             in_flight_buffers: VecDeque::with_capacity(METAL_FRAMES_IN_FLIGHT),
             lit_pipeline_states: HashMap::new(),
             lit_blend_pipeline_states: HashMap::new(),
@@ -343,6 +469,7 @@ impl MetalCommandPipeline {
         use objc2_metal::{MTLRegion, MTLTextureDescriptor};
         let w = width as NSUInteger;
         let h = height as NSUInteger;
+        let mipmapped = width > 1 || height > 1;
         let pixel_format = match color_space {
             TextureColorSpace::Srgb => objc2_metal::MTLPixelFormat::RGBA8Unorm_sRGB,
             TextureColorSpace::Linear => objc2_metal::MTLPixelFormat::RGBA8Unorm,
@@ -352,7 +479,7 @@ impl MetalCommandPipeline {
                 pixel_format,
                 w,
                 h,
-                false,
+                mipmapped,
             )
         };
         desc.setUsage(MTLTextureUsage::ShaderRead);
@@ -413,6 +540,22 @@ impl MetalCommandPipeline {
     #[must_use]
     pub fn msaa_sample_count(&self) -> u64 {
         self.msaa_samples
+    }
+
+    /// Set requested MSAA sample count, clamped to device-supported counts (4, 2, or 1).
+    pub fn set_msaa_samples(&mut self, requested: u32) {
+        let clamped = if requested >= 4 && self.device.inner().supportsTextureSampleCount(4) {
+            4
+        } else if requested >= 2 && self.device.inner().supportsTextureSampleCount(2) {
+            2
+        } else {
+            1
+        };
+        if self.msaa_samples != clamped {
+            self.msaa_samples = clamped;
+            self.depth_attachment = None;
+            self.msaa_color_attachment = None;
+        }
     }
 
     /// Advance the frame counter after a successful frame submission.
@@ -605,6 +748,16 @@ impl MetalCommandPipeline {
             )));
         }
         let tex = Self::create_rgba8_texture(&self.device, width, height, rgba, color_space)?;
+        if width > 1 || height > 1 {
+            if let Some(cmd) = self.queue.inner().commandBuffer() {
+                if let Some(blit) = cmd.blitCommandEncoder() {
+                    blit.generateMipmapsForTexture(&tex);
+                    blit.endEncoding();
+                    cmd.commit();
+                    cmd.waitUntilCompleted();
+                }
+            }
+        }
         self.texture_bytes.insert(slot_idx, rgba.to_vec());
         self.texture_dims.insert(slot_idx, (width, height));
         self.textures.insert(slot_idx, tex);
@@ -840,6 +993,42 @@ impl MetalCommandPipeline {
         Ok(buf)
     }
 
+    pub(super) fn stage_dir_light_buffer_ring(
+        &mut self,
+        ring_idx: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, RendererError> {
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct DirLightBlock {
+            params: [f32; 4],
+            lights: [crate::renderer::DirectionalLightUniforms;
+                crate::renderer::MAX_DIRECTIONAL_LIGHTS],
+        }
+        let mut lights = [crate::renderer::DirectionalLightUniforms::default();
+            crate::renderer::MAX_DIRECTIONAL_LIGHTS];
+        let (dir_count, primary_idx, _primary_dir) = self.dir_light_table.pack(&mut lights);
+        let block = DirLightBlock {
+            params: [dir_count as f32, primary_idx as f32, 0.0, 0.0],
+            lights,
+        };
+        let bytes = bytemuck::bytes_of(&block);
+        if self.dir_light_buffer_ring[ring_idx].is_none() {
+            self.dir_light_buffer_ring[ring_idx] = Some(self.create_shared_buffer(bytes.len())?);
+        }
+        let buf = self.dir_light_buffer_ring[ring_idx]
+            .as_ref()
+            .ok_or_else(|| RendererError::VulkanError("dir light ring slot missing".to_string()))?
+            .clone();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buf.contents().as_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        Ok(buf)
+    }
+
     pub(super) fn stage_light_list_ring(
         &mut self,
         ring_idx: usize,
@@ -1020,64 +1209,93 @@ impl MetalCommandPipeline {
             return Ok(());
         }
         let (pso, ds) = self.ensure_shadow_resources()?;
-        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
-        let depth = rpd.depthAttachment();
-        depth.setTexture(Some(&self.shadow_depth_texture));
-        depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
-        depth.setStoreAction(objc2_metal::MTLStoreAction::Store);
-        depth.setClearDepth(1.0);
-
-        let encoder = buffer
-            .renderCommandEncoderWithDescriptor(&rpd)
-            .ok_or_else(|| {
-                RendererError::VulkanError(
-                    "shadow MTLRenderCommandEncoder creation failed".to_string(),
-                )
-            })?;
-        unsafe {
-            encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-            encoder.setCullMode(objc2_metal::MTLCullMode::Back);
-            let mut cur_cull_none = false;
-            encoder.setDepthStencilState(Some(&ds));
-            encoder.setRenderPipelineState(&pso);
-            encoder.setVertexBuffer_offset_atIndex(Some(frame_ubo), 0, 3);
-            encoder.setVertexBuffer_offset_atIndex(Some(draw_ring), 0, 4);
-
-            for (i, draw) in draws.iter().enumerate() {
-                if draw.is_blend {
-                    continue;
-                }
-                let want_none = draw.double_sided || draw.alpha_cutoff >= 0.0;
-                if want_none != cur_cull_none {
-                    encoder.setCullMode(if want_none {
-                        objc2_metal::MTLCullMode::None
-                    } else {
-                        objc2_metal::MTLCullMode::Back
-                    });
-                    cur_cull_none = want_none;
-                }
-                let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
-                    continue;
-                };
-                let inst_buf = self
-                    .instance_buffers
-                    .get(&draw.slot_idx)
-                    .unwrap_or(&self.default_instance_buffer);
-                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
-                encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
-                encoder
-                    .setVertexBufferOffset_atIndex((i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger, 4);
-                encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
-                    objc2_metal::MTLPrimitiveType::Triangle,
-                    draw.index_count as NSUInteger,
-                    objc2_metal::MTLIndexType::UInt32,
-                    &mesh_buffers.index_buffer,
-                    0,
-                    draw.instance_count.max(1) as NSUInteger,
-                );
-            }
-            encoder.endEncoding();
+        let cascade_count = (self.shadow_cascades as usize).clamp(1, crate::renderer::MAX_SHADOW_CASCADES);
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct CascadeShadowBlockGpu {
+            cascade_light_space: [[[f32; 4]; 4]; crate::renderer::MAX_SHADOW_CASCADES],
+            cascade_splits: [f32; 4],
         }
+        let gpu_block = CascadeShadowBlockGpu {
+            cascade_light_space: [
+                self.shadow_cascade_matrices[0].to_cols_array_2d(),
+                self.shadow_cascade_matrices[1].to_cols_array_2d(),
+                self.shadow_cascade_matrices[2].to_cols_array_2d(),
+            ],
+            cascade_splits: self.shadow_cascade_splits,
+        };
+        let block_bytes = bytemuck::bytes_of(&gpu_block);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block_bytes.as_ptr(),
+                self.shadow_cascade_buffer.contents().as_ptr().cast::<u8>(),
+                block_bytes.len(),
+            );
+        }
+
+        for layer in 0..cascade_count {
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            let depth = rpd.depthAttachment();
+            depth.setTexture(Some(&self.shadow_depth_texture));
+            depth.setSlice(layer as NSUInteger);
+            depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+            depth.setStoreAction(objc2_metal::MTLStoreAction::Store);
+            depth.setClearDepth(1.0);
+
+            let cascade_mat = self.shadow_cascade_matrices[layer].to_cols_array_2d();
+            let cascade_bytes = bytemuck::bytes_of(&cascade_mat);
+
+            let encoder = buffer
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or_else(|| {
+                    RendererError::VulkanError(
+                        "shadow MTLRenderCommandEncoder creation failed".to_string(),
+                    )
+                })?;
+            unsafe {
+                encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+                // Disable face culling in the shadow pass so thin single-sided geometry
+                // (e.g. canopies, foliage, umbrellas) matches hardware ray-query occlusion (GH #55).
+                encoder.setCullMode(objc2_metal::MTLCullMode::None);
+                encoder.setDepthBias_slopeScale_clamp(1.25, 1.75, 0.0);
+                encoder.setDepthStencilState(Some(&ds));
+                encoder.setRenderPipelineState(&pso);
+                encoder.setVertexBuffer_offset_atIndex(Some(frame_ubo), 0, 3);
+                encoder.setVertexBuffer_offset_atIndex(Some(draw_ring), 0, 4);
+                encoder.setVertexBytes_length_atIndex(
+                    std::ptr::NonNull::new(cascade_bytes.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                    cascade_bytes.len() as NSUInteger,
+                    5,
+                );
+
+                // Match Vulkan directional shadow pass (`src/backend/vulkan/mod.rs:3877`):
+                // render all alive meshes including blended geometry for parity.
+                for (i, draw) in draws.iter().enumerate() {
+                    let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
+                        continue;
+                    };
+                    let inst_buf = self
+                        .instance_buffers
+                        .get(&draw.slot_idx)
+                        .unwrap_or(&self.default_instance_buffer);
+                    encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                    encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
+                    encoder
+                        .setVertexBufferOffset_atIndex((i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger, 4);
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                        objc2_metal::MTLPrimitiveType::Triangle,
+                        draw.index_count as NSUInteger,
+                        objc2_metal::MTLIndexType::UInt32,
+                        &mesh_buffers.index_buffer,
+                        0,
+                        draw.instance_count.max(1) as NSUInteger,
+                    );
+                }
+                encoder.endEncoding();
+            }
+        }
+        self.last_cascade_matrices = self.shadow_cascade_matrices;
+        self.last_cascade_count = cascade_count;
         self.shadow_dirty = false;
         Ok(())
     }
@@ -1147,26 +1365,47 @@ impl MetalCommandPipeline {
             })
     }
 
-    pub(super) fn prepare_overlay_vertices(&mut self, camera: &Camera, scene: &Scene) {
+    pub(super) fn prepare_overlay_vertices(
+        &mut self,
+        camera: &Camera,
+        scene: &Scene,
+        mesh_infos: &[MeshRenderInfo],
+        last_mesh_matrices: &[Mat4],
+    ) {
         let clip = glam::Mat4::from_cols_array_2d(&metal_camera_space_matrix());
         let proj = glam::Mat4::from_cols_array_2d(&camera.projection_matrix);
         let view = glam::Mat4::from_cols_array_2d(&camera.modelview_matrix);
         self.overlay_view_proj = (clip * proj * view).to_cols_array_2d();
+        // Match Vulkan GH #52 selection wireframe depth bias.
+        self.overlay_selection_bias = if camera.is_orthographic() {
+            [0.0, 0.0005, 0.0, 0.0]
+        } else {
+            [0.006, 0.0, 0.0, 0.0]
+        };
 
         self.overlay_depth_vertices.clear();
         self.overlay_depth_vertices
             .extend_from_slice(&self.overlay_batch.depth_lines);
 
+        self.overlay_selection_vertices.clear();
         if !self.selected_mesh_indices.is_empty() {
             let mut sel_batch = OverlayBatch::new();
-            let highlight = [1.0, 0.72, 0.12, 1.0];
+            let highlight = [1.0, 0.72, 0.15, 0.95];
             for &mesh_idx in &self.selected_mesh_indices {
+                if !mesh_infos.is_empty()
+                    && !mesh_infos.get(mesh_idx).map(|m| m.alive).unwrap_or(false)
+                {
+                    continue;
+                }
                 if let Some(mesh) = scene.meshes.get(mesh_idx) {
-                    let xf = *mesh.matrix.borrow();
+                    let xf = last_mesh_matrices
+                        .get(mesh_idx)
+                        .copied()
+                        .unwrap_or_else(|| *mesh.matrix.borrow());
                     sel_batch.add_mesh_wireframe(mesh, xf, highlight);
                 }
             }
-            self.overlay_depth_vertices
+            self.overlay_selection_vertices
                 .extend_from_slice(&sel_batch.depth_lines);
         }
 
@@ -1181,6 +1420,7 @@ impl MetalCommandPipeline {
 
     pub(super) fn has_overlay_vertices(&self) -> bool {
         !self.overlay_depth_vertices.is_empty()
+            || !self.overlay_selection_vertices.is_empty()
             || !self.overlay_gizmo_line_vertices.is_empty()
             || !self.overlay_gizmo_tri_vertices.is_empty()
     }
@@ -1188,6 +1428,7 @@ impl MetalCommandPipeline {
     pub(super) fn ensure_overlay_resources(
         &mut self,
         ring_idx: usize,
+        color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
     ) -> Result<
         (
@@ -1201,17 +1442,21 @@ impl MetalCommandPipeline {
             usize,
             usize,
             usize,
+            usize,
         ),
         RendererError,
     > {
-        if !self.overlay_depth_line_psos.contains_key(&sample_count) {
-            let fmt = metal_base_pixel_format();
-            let dline = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
-            let xline = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
-            let xtri = self.build_overlay_pipeline_with_samples(fmt, sample_count, true)?;
-            self.overlay_depth_line_psos.insert(sample_count, dline);
-            self.overlay_xray_line_psos.insert(sample_count, xline);
-            self.overlay_xray_tri_psos.insert(sample_count, xtri);
+        let pso_key = (color_format.0 as usize, sample_count);
+        if !self.overlay_depth_line_psos.contains_key(&pso_key) {
+            let dline =
+                self.build_overlay_pipeline_with_samples(color_format, sample_count, true)?;
+            let xline =
+                self.build_overlay_pipeline_with_samples(color_format, sample_count, true)?;
+            let xtri =
+                self.build_overlay_pipeline_with_samples(color_format, sample_count, true)?;
+            self.overlay_depth_line_psos.insert(pso_key, dline);
+            self.overlay_xray_line_psos.insert(pso_key, xline);
+            self.overlay_xray_tri_psos.insert(pso_key, xtri);
         }
         if self.overlay_depth_stencil.is_none() {
             let desc = objc2_metal::MTLDepthStencilDescriptor::new();
@@ -1241,9 +1486,10 @@ impl MetalCommandPipeline {
         }
 
         let depth_count = self.overlay_depth_vertices.len();
+        let selection_count = self.overlay_selection_vertices.len();
         let line_count = self.overlay_gizmo_line_vertices.len();
         let tri_count = self.overlay_gizmo_tri_vertices.len();
-        let total_verts = depth_count + line_count + tri_count;
+        let total_verts = depth_count + selection_count + line_count + tri_count;
         let vert_stride = std::mem::size_of::<OverlayVertex>();
         let needed_bytes = total_verts.max(1) * vert_stride;
         let needs_alloc = match &self.overlay_vertex_ring[ring_idx] {
@@ -1266,6 +1512,7 @@ impl MetalCommandPipeline {
         let mut cursor = 0usize;
         for slice in [
             self.overlay_depth_vertices.as_slice(),
+            self.overlay_selection_vertices.as_slice(),
             self.overlay_gizmo_line_vertices.as_slice(),
             self.overlay_gizmo_tri_vertices.as_slice(),
         ] {
@@ -1282,8 +1529,16 @@ impl MetalCommandPipeline {
             }
         }
 
+        // Two 256-byte-aligned OverlayUniforms slots: [0] = base (no bias), [1] = selection (GH #52 bias).
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct OverlayUniformsGpu {
+            view_proj: [[f32; 4]; 4],
+            params: [f32; 4],
+        }
+        let ubo_bytes = METAL_CONSTANT_BUFFER_ALIGN * 2;
         if self.overlay_ubo_ring[ring_idx].is_none() {
-            let ubuf = self.create_shared_buffer(std::mem::size_of::<[[f32; 4]; 4]>())?;
+            let ubuf = self.create_shared_buffer(ubo_bytes)?;
             self.overlay_ubo_ring[ring_idx] = Some(ubuf);
         }
         let ubuf = self.overlay_ubo_ring[ring_idx]
@@ -1292,30 +1547,37 @@ impl MetalCommandPipeline {
                 RendererError::VulkanError("overlay UBO ring slot missing".to_string())
             })?
             .clone();
+        let base_u = OverlayUniformsGpu {
+            view_proj: self.overlay_view_proj,
+            params: [0.0; 4],
+        };
+        let sel_u = OverlayUniformsGpu {
+            view_proj: self.overlay_view_proj,
+            params: self.overlay_selection_bias,
+        };
         unsafe {
-            let bytes = bytemuck::bytes_of(&self.overlay_view_proj);
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                ubuf.contents().as_ptr().cast::<u8>(),
-                bytes.len(),
-            );
+            let dst = ubuf.contents().as_ptr().cast::<u8>();
+            let b0 = bytemuck::bytes_of(&base_u);
+            let b1 = bytemuck::bytes_of(&sel_u);
+            std::ptr::copy_nonoverlapping(b0.as_ptr(), dst, b0.len());
+            std::ptr::copy_nonoverlapping(b1.as_ptr(), dst.add(METAL_CONSTANT_BUFFER_ALIGN), b1.len());
         }
 
         Ok((
             self.overlay_depth_line_psos
-                .get(&sample_count)
+                .get(&pso_key)
                 .ok_or_else(|| {
                     RendererError::VulkanError("overlay depth line PSO missing".to_string())
                 })?
                 .clone(),
             self.overlay_xray_line_psos
-                .get(&sample_count)
+                .get(&pso_key)
                 .ok_or_else(|| {
                     RendererError::VulkanError("overlay xray line PSO missing".to_string())
                 })?
                 .clone(),
             self.overlay_xray_tri_psos
-                .get(&sample_count)
+                .get(&pso_key)
                 .ok_or_else(|| {
                     RendererError::VulkanError("overlay xray tri PSO missing".to_string())
                 })?
@@ -1335,39 +1597,41 @@ impl MetalCommandPipeline {
             vbuf,
             ubuf,
             depth_count,
+            selection_count,
             line_count,
             tri_count,
         ))
     }
 
-    /// The opaque lit render pipeline state for an MSAA sample count (cached).
+    /// The opaque lit render pipeline state for `(color_format, sample_count)` (cached).
     pub(super) fn lit_pipeline_state(
         &mut self,
+        color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
     ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError>
     {
-        if let Some(state) = self.lit_pipeline_states.get(&sample_count) {
+        let key = (color_format.0 as usize, sample_count);
+        if let Some(state) = self.lit_pipeline_states.get(&key) {
             return Ok(state.clone());
         }
-        let state =
-            self.build_lit_pipeline_with_blend(metal_base_pixel_format(), sample_count, false)?;
-        self.lit_pipeline_states.insert(sample_count, state.clone());
+        let state = self.build_lit_pipeline_with_blend(color_format, sample_count, false)?;
+        self.lit_pipeline_states.insert(key, state.clone());
         Ok(state)
     }
 
-    /// The alpha-blended lit render pipeline state for an MSAA sample count (cached).
+    /// The alpha-blended lit render pipeline state for `(color_format, sample_count)` (cached).
     pub(super) fn lit_blend_pipeline_state(
         &mut self,
+        color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
     ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, RendererError>
     {
-        if let Some(state) = self.lit_blend_pipeline_states.get(&sample_count) {
+        let key = (color_format.0 as usize, sample_count);
+        if let Some(state) = self.lit_blend_pipeline_states.get(&key) {
             return Ok(state.clone());
         }
-        let state =
-            self.build_lit_pipeline_with_blend(metal_base_pixel_format(), sample_count, true)?;
-        self.lit_blend_pipeline_states
-            .insert(sample_count, state.clone());
+        let state = self.build_lit_pipeline_with_blend(color_format, sample_count, true)?;
+        self.lit_blend_pipeline_states.insert(key, state.clone());
         Ok(state)
     }
 
@@ -1393,6 +1657,7 @@ impl MetalCommandPipeline {
 
     pub(super) fn ensure_skybox_resources(
         &mut self,
+        color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
     ) -> Result<
         (
@@ -1404,7 +1669,8 @@ impl MetalCommandPipeline {
         ),
         RendererError,
     > {
-        if !self.skybox_pipeline_states.contains_key(&sample_count) {
+        let pso_key = (color_format.0 as usize, sample_count);
+        if !self.skybox_pipeline_states.contains_key(&pso_key) {
             let library = self.libraries.get("quick3d_skybox").ok_or_else(|| {
                 RendererError::VulkanError("quick3d_skybox library not compiled".to_string())
             })?;
@@ -1429,7 +1695,7 @@ impl MetalCommandPipeline {
             descriptor.setSampleCount(sample_count as NSUInteger);
             let attachments = descriptor.colorAttachments();
             let attachment = unsafe { attachments.objectAtIndexedSubscript(0) };
-            attachment.setPixelFormat(metal_base_pixel_format());
+            attachment.setPixelFormat(color_format);
             descriptor.setDepthAttachmentPixelFormat(objc2_metal::MTLPixelFormat::Depth32Float);
             let pso = self
                 .device
@@ -1441,7 +1707,7 @@ impl MetalCommandPipeline {
                         ns_error_description(&err)
                     ))
                 })?;
-            self.skybox_pipeline_states.insert(sample_count, pso);
+            self.skybox_pipeline_states.insert(pso_key, pso);
         }
         if self.skybox_depth_stencil.is_none() {
             let desc = objc2_metal::MTLDepthStencilDescriptor::new();
@@ -1501,7 +1767,7 @@ impl MetalCommandPipeline {
         }
         Ok((
             self.skybox_pipeline_states
-                .get(&sample_count)
+                .get(&pso_key)
                 .ok_or_else(|| RendererError::VulkanError("skybox PSO missing".to_string()))?
                 .clone(),
             self.skybox_depth_stencil
@@ -1527,14 +1793,373 @@ impl MetalCommandPipeline {
     }
 
     /// Encode the lit render pass (opaque meshes -> early-Z skybox -> blended
-    /// meshes back-to-front) into a caller-supplied 1x descriptor.
+    /// meshes back-to-front) into a caller-supplied 1x BGRA descriptor.
     pub(super) fn encode_lit_pass_into_buffer(
         &mut self,
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         descriptor: &MTLRenderPassDescriptor,
         draws: &[MetalFrameDraw],
     ) -> Result<(), RendererError> {
-        self.encode_lit_pass_with_samples(buffer, descriptor, draws, 1)
+        self.encode_lit_pass_with_samples(
+            buffer,
+            descriptor,
+            draws,
+            metal_base_pixel_format(),
+            1,
+            true,
+            false,
+        )
+    }
+
+    pub(super) fn stage_local_shadows(&mut self) -> Result<(), RendererError> {
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct LocalShadowBlockGpu {
+            params: [f32; 4],
+            shadows: [crate::renderer::LocalShadowUniforms;
+                crate::renderer::MAX_LOCAL_SHADOW_LIGHTS],
+        }
+        self.local_shadow_slices.clear();
+        self.local_shadow_light_count = 0;
+        let mut block = LocalShadowBlockGpu {
+            params: [0.0; 4],
+            shadows: [crate::renderer::LocalShadowUniforms::default();
+                crate::renderer::MAX_LOCAL_SHADOW_LIGHTS],
+        };
+        if self.local_shadow_enabled && self.local_lights_enabled && !self.light_table.is_empty() {
+            let clip = glam::Mat4::from_cols_array_2d(&metal_camera_space_matrix());
+            let mut next_slice = 0usize;
+            const MAX_SLICES: usize = 24;
+            let face_dirs: [(glam::Vec3, glam::Vec3); 6] = [
+                (glam::Vec3::X, glam::Vec3::Y),
+                (glam::Vec3::NEG_X, glam::Vec3::Y),
+                (glam::Vec3::Y, glam::Vec3::NEG_Z),
+                (glam::Vec3::NEG_Y, glam::Vec3::Z),
+                (glam::Vec3::Z, glam::Vec3::Y),
+                (glam::Vec3::NEG_Z, glam::Vec3::Y),
+            ];
+            let mut packed_idx = 0usize;
+            for light in self.light_table.lights.iter().flatten() {
+                if packed_idx >= crate::renderer::MAX_LOCAL_SHADOW_LIGHTS {
+                    break;
+                }
+                let is_spot = light.kind == crate::renderer::LightType::Spot;
+                let is_point = light.kind == crate::renderer::LightType::Point;
+                if is_point || is_spot {
+                    let needed = if is_spot { 1 } else { 6 };
+                    if next_slice + needed <= MAX_SLICES && light.intensity > 0.0 && light.range > 0.05 {
+                        let near = 0.1f32;
+                        let far = light.range.max(near + 0.1);
+                        let entry = &mut block.shadows[packed_idx];
+                        entry.position_far = [light.position.x, light.position.y, light.position.z, far];
+                        entry.params = [next_slice as f32, needed as f32, near, 1.0];
+                        if is_spot {
+                            let dir = light.direction.normalize_or_zero();
+                            let dir = if dir.length_squared() > 1e-12 { dir } else { glam::Vec3::NEG_Y };
+                            let up = if dir.y.abs() > 0.99 { glam::Vec3::Z } else { glam::Vec3::Y };
+                            let view = glam::Mat4::look_at_rh(light.position, light.position + dir, up);
+                            // Left-multiply clip matrix (GH #53 parity).
+                            let proj = clip * glam::Mat4::perspective_rh_gl(
+                                (2.0 * light.outer_cone.max(0.05)).clamp(0.05, std::f32::consts::PI - 0.05),
+                                1.0,
+                                near,
+                                far,
+                            );
+                            let m = proj * view;
+                            entry.spot_matrix = m.to_cols_array_2d();
+                            entry.face_matrices[0] = entry.spot_matrix;
+                            self.local_shadow_slices.push((next_slice, m));
+                        } else {
+                            let proj = clip * glam::Mat4::perspective_rh_gl(
+                                std::f32::consts::FRAC_PI_2,
+                                1.0,
+                                near,
+                                far,
+                            );
+                            for (face, &(dir, up)) in face_dirs.iter().enumerate() {
+                                let view = glam::Mat4::look_at_rh(light.position, light.position + dir, up);
+                                let m = proj * view;
+                                entry.face_matrices[face] = m.to_cols_array_2d();
+                                self.local_shadow_slices.push((next_slice + face, m));
+                            }
+                        }
+                        next_slice += needed;
+                        self.local_shadow_light_count += 1;
+                    }
+                }
+                packed_idx += 1;
+            }
+            if self.local_shadow_light_count > 0 {
+                block.params = [1.0, self.local_shadow_light_count as f32, 0.0, 0.0];
+            }
+        }
+        let bytes = bytemuck::bytes_of(&block);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.local_shadow_buffer.contents().as_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn encode_local_shadow_pass(
+        &mut self,
+        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        draw_ring: &ProtocolObject<dyn MTLBuffer>,
+        draws: &[MetalFrameDraw],
+    ) -> Result<(), RendererError> {
+        if self.local_shadow_slices.is_empty() || !self.libraries.contains_key("quick3d_shadow_depth") {
+            return Ok(());
+        }
+        let (pso, ds) = self.ensure_shadow_resources()?;
+        let base_ubo_len = std::mem::size_of::<MetalFrameUniforms>().max(METAL_CONSTANT_BUFFER_ALIGN);
+        let slices = self.local_shadow_slices.clone();
+        for (slice, mat) in slices {
+            let mut ubo = MetalFrameUniforms {
+                projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                light_space_matrix: mat.to_cols_array_2d(),
+                light_pos: [0.0; 4],
+                camera_pos: [0.0; 4],
+                camera_space_matrix: metal_camera_space_matrix(),
+                reflection_params: [0.0; 4],
+                viewport: [1024.0, 1024.0, 1.0 / 1024.0, 1.0 / 1024.0],
+                inv_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                light_params: [0.0; 4],
+                probe_position: [0.0; 4],
+                probe_box_min: [0.0; 4],
+                probe_box_max: [0.0; 4],
+            };
+            let ubo_buf = self.create_shared_buffer(base_ubo_len)?;
+            let bytes = bytemuck::bytes_of(&ubo);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ubo_buf.contents().as_ptr().cast::<u8>(), bytes.len());
+            }
+            let _ = &mut ubo;
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            let depth = rpd.depthAttachment();
+            depth.setTexture(Some(&self.local_shadow_texture));
+            depth.setSlice(slice as NSUInteger);
+            depth.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+            depth.setStoreAction(objc2_metal::MTLStoreAction::Store);
+            depth.setClearDepth(1.0);
+            let encoder = buffer
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or_else(|| RendererError::VulkanError("local shadow encoder failed".to_string()))?;
+            unsafe {
+                encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+                encoder.setCullMode(objc2_metal::MTLCullMode::None);
+                encoder.setDepthBias_slopeScale_clamp(1.25, 1.75, 0.0);
+                encoder.setDepthStencilState(Some(&ds));
+                encoder.setRenderPipelineState(&pso);
+                let mat_cols = mat.to_cols_array_2d();
+                let mat_bytes = bytemuck::bytes_of(&mat_cols);
+                encoder.setVertexBuffer_offset_atIndex(Some(&ubo_buf), 0, 3);
+                encoder.setVertexBuffer_offset_atIndex(Some(draw_ring), 0, 4);
+                encoder.setVertexBytes_length_atIndex(
+                    std::ptr::NonNull::new(mat_bytes.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                    mat_bytes.len() as NSUInteger,
+                    5,
+                );
+                for (i, draw) in draws.iter().enumerate() {
+                    if draw.is_blend {
+                        continue;
+                    }
+                    let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
+                        continue;
+                    };
+                    let inst_buf = self
+                        .instance_buffers
+                        .get(&draw.slot_idx)
+                        .unwrap_or(&self.default_instance_buffer);
+                    encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                    encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
+                    encoder.setVertexBufferOffset_atIndex((i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger, 4);
+                    encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                        objc2_metal::MTLPrimitiveType::Triangle,
+                        draw.index_count as NSUInteger,
+                        objc2_metal::MTLIndexType::UInt32,
+                        &mesh_buffers.index_buffer,
+                        0,
+                        draw.instance_count.max(1) as NSUInteger,
+                    );
+                }
+                encoder.endEncoding();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_gi_and_decals(
+        &mut self,
+        gi_grid: &crate::gi::GiProbeGrid,
+        decal_table: &crate::renderer::DecalTable,
+        decals_enabled: bool,
+    ) -> Result<(), RendererError> {
+        // GI uniforms & probes (buffers 9 & 10).
+        let gi_u = gi_grid.config.to_gpu_uniforms(self.frame_index as u32);
+        let gi_bytes = bytemuck::bytes_of(&gi_u);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                gi_bytes.as_ptr(),
+                self.gi_uniforms_buffer.contents().as_ptr().cast::<u8>(),
+                gi_bytes.len(),
+            );
+        }
+        let packed_probes = gi_grid.pack_gpu_probes();
+        if !packed_probes.is_empty() {
+            let needed = packed_probes.len() * std::mem::size_of::<crate::gi::GpuGiProbeData>();
+            if self.gi_probes_buffer.length() < needed {
+                self.gi_probes_buffer = self.create_shared_buffer(needed.next_power_of_two())?;
+            }
+            let pbytes = bytemuck::cast_slice::<crate::gi::GpuGiProbeData, u8>(&packed_probes);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pbytes.as_ptr(),
+                    self.gi_probes_buffer.contents().as_ptr().cast::<u8>(),
+                    pbytes.len(),
+                );
+            }
+        }
+
+        // Decals (buffers 11 & 12).
+        let mut packed_decals =
+            vec![crate::renderer::DecalUniforms::default(); crate::renderer::MAX_DECALS];
+        let count = if decals_enabled {
+            decal_table.pack(&mut packed_decals)
+        } else {
+            0
+        };
+        let params: [f32; 4] = [
+            count as f32,
+            if decals_enabled && count > 0 { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::bytes_of(&params).as_ptr(),
+                self.decal_params_buffer.contents().as_ptr().cast::<u8>(),
+                16,
+            );
+        }
+        if count > 0 {
+            let needed = count * std::mem::size_of::<crate::renderer::DecalUniforms>();
+            if self.decal_buffer.length() < needed {
+                self.decal_buffer = self.create_shared_buffer(needed.next_power_of_two())?;
+            }
+            let dbytes = bytemuck::cast_slice::<crate::renderer::DecalUniforms, u8>(&packed_decals[..count]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    dbytes.as_ptr(),
+                    self.decal_buffer.contents().as_ptr().cast::<u8>(),
+                    dbytes.len(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn encode_oit_pass(
+        &mut self,
+        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        frame_ubo: &ProtocolObject<dyn MTLBuffer>,
+        draw_ring: &ProtocolObject<dyn MTLBuffer>,
+        mat_ring: &ProtocolObject<dyn MTLBuffer>,
+        draws: &[MetalFrameDraw],
+    ) -> Result<bool, RendererError> {
+        if !self.oit_enabled || !draws.iter().any(|d| d.is_blend) {
+            return Ok(false);
+        }
+        let Some(oit_lib) = self.libraries.get("quick3d_oit").cloned() else {
+            return Ok(false);
+        };
+        let (pso, ds) = self.post.ensure_oit_pipeline(&self.device, &oit_lib)?;
+        let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
+        let light_buffer = self.stage_light_buffer_ring(ring_idx)?;
+        let dir_light_buffer = self.stage_dir_light_buffer_ring(ring_idx)?;
+        let rpd = self.post.build_oit_descriptor()?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&rpd)
+            .ok_or_else(|| RendererError::VulkanError("OIT render encoder failed".to_string()))?;
+        unsafe {
+            encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+            encoder.setCullMode(objc2_metal::MTLCullMode::None);
+            encoder.setDepthStencilState(Some(&ds));
+            encoder.setRenderPipelineState(&pso);
+            encoder.setVertexBuffer_offset_atIndex(Some(frame_ubo), 0, 3);
+            encoder.setFragmentBuffer_offset_atIndex(Some(frame_ubo), 0, 3);
+            encoder.setVertexBuffer_offset_atIndex(Some(draw_ring), 0, 4);
+            encoder.setFragmentBuffer_offset_atIndex(Some(draw_ring), 0, 4);
+            encoder.setFragmentBuffer_offset_atIndex(Some(mat_ring), 0, 5);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&light_buffer), 0, 7);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dir_light_buffer), 0, 8);
+            encoder.setFragmentSamplerState_atIndex(Some(&self.default_sampler), 0);
+
+            for (i, draw) in draws.iter().enumerate() {
+                if !draw.is_blend {
+                    continue;
+                }
+                let Some(mesh_buffers) = self.mesh_buffers.get(&draw.slot_idx) else {
+                    continue;
+                };
+                let inst_buf = self
+                    .instance_buffers
+                    .get(&draw.slot_idx)
+                    .unwrap_or(&self.default_instance_buffer);
+                let tex = self
+                    .textures
+                    .get(&draw.texture_index)
+                    .unwrap_or(&self.default_white_texture);
+                let norm_tex = draw
+                    .normal_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_normal_texture);
+                let rough_tex = draw
+                    .roughness_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let metal_tex = draw
+                    .metallic_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let emissive_tex = draw
+                    .emissive_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let ao_tex = draw
+                    .ao_texture_index
+                    .and_then(|ti| self.textures.get(&ti))
+                    .unwrap_or(&self.default_white_texture);
+                let offset = (i * METAL_DRAW_BLOCK_STRIDE) as NSUInteger;
+                encoder.setVertexBuffer_offset_atIndex(Some(&mesh_buffers.vertex_buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(inst_buf), 0, 1);
+                encoder.setVertexBufferOffset_atIndex(offset, 4);
+                encoder.setFragmentBufferOffset_atIndex(offset, 4);
+                encoder.setFragmentBufferOffset_atIndex(
+                    (i * METAL_MAT_BLOCK_STRIDE) as NSUInteger,
+                    5,
+                );
+                encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                encoder.setFragmentTexture_atIndex(Some(norm_tex), 2);
+                encoder.setFragmentTexture_atIndex(Some(rough_tex), 3);
+                encoder.setFragmentTexture_atIndex(Some(metal_tex), 4);
+                encoder.setFragmentTexture_atIndex(Some(emissive_tex), 8);
+                encoder.setFragmentTexture_atIndex(Some(ao_tex), 9);
+                encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                    objc2_metal::MTLPrimitiveType::Triangle,
+                    draw.index_count as NSUInteger,
+                    objc2_metal::MTLIndexType::UInt32,
+                    &mesh_buffers.index_buffer,
+                    0,
+                    draw.instance_count.max(1) as NSUInteger,
+                );
+            }
+            encoder.endEncoding();
+        }
+        Ok(true)
     }
 
     pub(super) fn encode_lit_pass_with_samples(
@@ -1542,19 +2167,23 @@ impl MetalCommandPipeline {
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         descriptor: &MTLRenderPassDescriptor,
         draws: &[MetalFrameDraw],
+        color_format: objc2_metal::MTLPixelFormat,
         sample_count: u64,
+        include_overlay: bool,
+        skip_blended_for_oit: bool,
     ) -> Result<(), RendererError> {
         let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
         let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
         let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
         let mat_ring = self.stage_material_block_ring(ring_idx, draws)?;
         let light_buffer = self.stage_light_buffer_ring(ring_idx)?;
+        let dir_light_buffer = self.stage_dir_light_buffer_ring(ring_idx)?;
         let light_list_ring = self.stage_light_list_ring(ring_idx, draws)?;
-        let pipeline_state = self.lit_pipeline_state(sample_count)?;
+        let pipeline_state = self.lit_pipeline_state(color_format, sample_count)?;
         let depth_state = self.depth_stencil_state()?.clone();
         let has_blend = draws.iter().any(|d| d.is_blend);
         let blend_pso = if has_blend {
-            Some(self.lit_blend_pipeline_state(sample_count)?)
+            Some(self.lit_blend_pipeline_state(color_format, sample_count)?)
         } else {
             None
         };
@@ -1564,16 +2193,18 @@ impl MetalCommandPipeline {
             None
         };
         let skybox_res = if self.skybox_enabled && self.libraries.contains_key("quick3d_skybox") {
-            Some(self.ensure_skybox_resources(sample_count)?)
+            Some(self.ensure_skybox_resources(color_format, sample_count)?)
         } else {
             None
         };
-        let overlay_res =
-            if self.has_overlay_vertices() && self.libraries.contains_key("quick3d_overlay") {
-                Some(self.ensure_overlay_resources(ring_idx, sample_count)?)
-            } else {
-                None
-            };
+        let overlay_res = if include_overlay
+            && self.has_overlay_vertices()
+            && self.libraries.contains_key("quick3d_overlay")
+        {
+            Some(self.ensure_overlay_resources(ring_idx, color_format, sample_count)?)
+        } else {
+            None
+        };
 
         let encoder = buffer
             .renderCommandEncoderWithDescriptor(descriptor)
@@ -1601,11 +2232,32 @@ impl MetalCommandPipeline {
                 .as_ref()
                 .unwrap_or(&self.skybox_default_cubemap);
             encoder.setFragmentTexture_atIndex(Some(cube), 5);
-            encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
-            encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 7);
+            if let Some((hist_c, hist_d)) = self
+                .post
+                .reflections_history_valid
+                .then(|| self.post.history_textures())
+                .flatten()
+            {
+                encoder.setFragmentTexture_atIndex(Some(hist_c), 6);
+                encoder.setFragmentTexture_atIndex(Some(hist_d), 7);
+            } else {
+                encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
+                encoder.setFragmentTexture_atIndex(Some(&self.dummy_depth_2d_texture), 7);
+            }
             encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
             encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
             encoder.setFragmentBuffer_offset_atIndex(Some(&mat_ring), 0, 5);
+            // Bind default dummy lightList unconditionally (buffer 6) for MTL_DEBUG_LAYER=1.
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.dummy_light_list_buffer), 0, 6);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&light_buffer), 0, 7);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&dir_light_buffer), 0, 8);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.gi_uniforms_buffer), 0, 9);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.gi_probes_buffer), 0, 10);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.decal_params_buffer), 0, 11);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.decal_buffer), 0, 12);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.local_shadow_buffer), 0, 13);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.shadow_cascade_buffer), 0, 14);
+            encoder.setFragmentTexture_atIndex(Some(&self.local_shadow_texture), 11);
 
             let mut last_vbuf_ptr: usize = 0;
             let mut last_inst_ptr: usize = 0;
@@ -1649,11 +2301,31 @@ impl MetalCommandPipeline {
                             .as_ref()
                             .unwrap_or(&self.skybox_default_cubemap);
                         encoder.setFragmentTexture_atIndex(Some(cube), 5);
-                        encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
-                        encoder.setFragmentTexture_atIndex(Some(&self.shadow_depth_texture), 7);
+                        if let Some((hist_c, hist_d)) = self
+                            .post
+                            .reflections_history_valid
+                            .then(|| self.post.history_textures())
+                            .flatten()
+                        {
+                            encoder.setFragmentTexture_atIndex(Some(hist_c), 6);
+                            encoder.setFragmentTexture_atIndex(Some(hist_d), 7);
+                        } else {
+                            encoder.setFragmentTexture_atIndex(Some(&self.default_white_texture), 6);
+                            encoder.setFragmentTexture_atIndex(Some(&self.dummy_depth_2d_texture), 7);
+                        }
                         encoder.setVertexBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
                         encoder.setFragmentBuffer_offset_atIndex(Some(&draw_ring), 0, 4);
                         encoder.setFragmentBuffer_offset_atIndex(Some(&mat_ring), 0, 5);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.dummy_light_list_buffer), 0, 6);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&light_buffer), 0, 7);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&dir_light_buffer), 0, 8);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.gi_uniforms_buffer), 0, 9);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.gi_probes_buffer), 0, 10);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.decal_params_buffer), 0, 11);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.decal_buffer), 0, 12);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.local_shadow_buffer), 0, 13);
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&self.shadow_cascade_buffer), 0, 14);
+                        encoder.setFragmentTexture_atIndex(Some(&self.local_shadow_texture), 11);
                         last_vbuf_ptr = 0;
                         last_tex_ptr = 0;
                         last_norm_ptr = 0;
@@ -1672,6 +2344,9 @@ impl MetalCommandPipeline {
                     in_blend_phase = true;
                 }
 
+                if draw.is_blend && skip_blended_for_oit {
+                    continue;
+                }
                 let want_none = draw.is_blend || draw.double_sided || draw.alpha_cutoff >= 0.0;
                 if want_none != cur_cull_none {
                     encoder.setCullMode(if want_none {
@@ -1762,11 +2437,7 @@ impl MetalCommandPipeline {
                     );
                 }
 
-                // Dynamic light storage buffer (B-141 parity).
-                encoder.setFragmentBuffer_offset_atIndex(Some(&light_buffer), 0, 7);
-
-                // Forward+ per-object light list (B-086): one packed
-                // [count, idx0..] segment per draw in the shared ring buffer.
+                // Forward+ per-object light list (B-086): bind dummy zero list when disabled.
                 if let Some((ref light_ring, ref light_offsets)) = light_list_ring {
                     let base = light_offsets[i] as NSUInteger;
                     encoder.setFragmentBuffer_offset_atIndex(Some(light_ring), base, 6);
@@ -1786,6 +2457,7 @@ impl MetalCommandPipeline {
                 if let Some((ref sb_pso, ref sb_ds, ref sb_vb, ref sb_ib, ref sb_params)) =
                     skybox_res
                 {
+                    encoder.setCullMode(objc2_metal::MTLCullMode::None);
                     encoder.setRenderPipelineState(sb_pso);
                     encoder.setDepthStencilState(Some(sb_ds));
                     encoder.setVertexBuffer_offset_atIndex(Some(sb_vb), 0, 0);
@@ -1816,36 +2488,53 @@ impl MetalCommandPipeline {
                 ref ov_vb,
                 ref ov_ubo,
                 depth_count,
+                selection_count,
                 line_count,
                 tri_count,
             )) = overlay_res
             {
+                encoder.setCullMode(objc2_metal::MTLCullMode::None);
                 encoder.setVertexBuffer_offset_atIndex(Some(ov_vb), 0, 0);
                 encoder.setVertexBuffer_offset_atIndex(Some(ov_ubo), 0, 2);
+                let mut offset = 0usize;
                 if depth_count > 0 {
                     encoder.setRenderPipelineState(dline_pso);
                     encoder.setDepthStencilState(Some(ov_depth_ds));
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         objc2_metal::MTLPrimitiveType::Line,
-                        0,
+                        offset as NSUInteger,
                         depth_count as NSUInteger,
                     );
+                    offset += depth_count;
+                }
+                if selection_count > 0 {
+                    encoder.setVertexBufferOffset_atIndex(METAL_CONSTANT_BUFFER_ALIGN as NSUInteger, 2);
+                    encoder.setRenderPipelineState(dline_pso);
+                    encoder.setDepthStencilState(Some(ov_depth_ds));
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        objc2_metal::MTLPrimitiveType::Line,
+                        offset as NSUInteger,
+                        selection_count as NSUInteger,
+                    );
+                    encoder.setVertexBufferOffset_atIndex(0, 2);
+                    offset += selection_count;
                 }
                 if line_count > 0 {
                     encoder.setRenderPipelineState(xline_pso);
                     encoder.setDepthStencilState(Some(ov_xray_ds));
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         objc2_metal::MTLPrimitiveType::Line,
-                        depth_count as NSUInteger,
+                        offset as NSUInteger,
                         line_count as NSUInteger,
                     );
+                    offset += line_count;
                 }
                 if tri_count > 0 {
                     encoder.setRenderPipelineState(xtri_pso);
                     encoder.setDepthStencilState(Some(ov_xray_ds));
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         objc2_metal::MTLPrimitiveType::Triangle,
-                        (depth_count + line_count) as NSUInteger,
+                        offset as NSUInteger,
                         tri_count as NSUInteger,
                     );
                 }
@@ -1855,11 +2544,290 @@ impl MetalCommandPipeline {
         Ok(())
     }
 
-    /// Encode a complete presentable frame (B-052): drain oldest in-flight
-    /// frame if 3 are queued, acquire the next drawable, pack ring uniforms,
-    /// encode directional shadow depth pass when dirty, encode the lit PBR +
-    /// skybox + overlay pass, schedule async presentation (`presentDrawable`),
-    /// and commit without stalling the CPU thread.
+    /// Encode the single-sampled editor overlay pass directly onto the
+    /// post-processed `RGBA16Float` target (GH #50/#51 + GH #52), tested
+    /// against the resolved single-sampled `Depth32Float` buffer.
+    pub(super) fn encode_single_sampled_overlay_pass(
+        &mut self,
+        ring_idx: usize,
+        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target_hdr: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(), RendererError> {
+        if !self.has_overlay_vertices() || !self.libraries.contains_key("quick3d_overlay") {
+            return Ok(());
+        }
+        let descriptor = self.post.build_overlay_descriptor(target_hdr)?;
+        let (
+            dline_pso,
+            xline_pso,
+            xtri_pso,
+            ov_depth_ds,
+            ov_xray_ds,
+            ov_vb,
+            ov_ubo,
+            depth_count,
+            selection_count,
+            line_count,
+            tri_count,
+        ) = self.ensure_overlay_resources(ring_idx, objc2_metal::MTLPixelFormat::RGBA16Float, 1)?;
+        let encoder = buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                RendererError::VulkanError("overlay MTLRenderCommandEncoder failed".to_string())
+            })?;
+        unsafe {
+            encoder.setCullMode(objc2_metal::MTLCullMode::None);
+            encoder.setVertexBuffer_offset_atIndex(Some(&ov_vb), 0, 0);
+            encoder.setVertexBuffer_offset_atIndex(Some(&ov_ubo), 0, 2);
+            let mut offset = 0usize;
+            if depth_count > 0 {
+                encoder.setRenderPipelineState(&dline_pso);
+                encoder.setDepthStencilState(Some(&ov_depth_ds));
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    objc2_metal::MTLPrimitiveType::Line,
+                    offset as NSUInteger,
+                    depth_count as NSUInteger,
+                );
+                offset += depth_count;
+            }
+            if selection_count > 0 {
+                encoder.setVertexBufferOffset_atIndex(METAL_CONSTANT_BUFFER_ALIGN as NSUInteger, 2);
+                encoder.setRenderPipelineState(&dline_pso);
+                encoder.setDepthStencilState(Some(&ov_depth_ds));
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    objc2_metal::MTLPrimitiveType::Line,
+                    offset as NSUInteger,
+                    selection_count as NSUInteger,
+                );
+                encoder.setVertexBufferOffset_atIndex(0, 2);
+                offset += selection_count;
+            }
+            if line_count > 0 {
+                encoder.setRenderPipelineState(&xline_pso);
+                encoder.setDepthStencilState(Some(&ov_xray_ds));
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    objc2_metal::MTLPrimitiveType::Line,
+                    offset as NSUInteger,
+                    line_count as NSUInteger,
+                );
+                offset += line_count;
+            }
+            if tri_count > 0 {
+                encoder.setRenderPipelineState(&xtri_pso);
+                encoder.setDepthStencilState(Some(&ov_xray_ds));
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    objc2_metal::MTLPrimitiveType::Triangle,
+                    offset as NSUInteger,
+                    tri_count as NSUInteger,
+                );
+            }
+            encoder.endEncoding();
+        }
+        Ok(())
+    }
+
+    /// Encode the full HDR pipeline (shadow -> lit/skybox -> post-processing ->
+    /// SSR history snapshot -> single-sampled overlay -> linear-to-target blit).
+    pub(super) fn encode_hdr_frame_to_target(
+        &mut self,
+        draws: &[MetalFrameDraw],
+        post_inputs: &super::post::MetalPostInputs<'_>,
+        target_tex: &ProtocolObject<dyn MTLTexture>,
+        target_format: objc2_metal::MTLPixelFormat,
+        include_overlay_pass: bool,
+        readback_dst: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, RendererError> {
+        if self.libraries.is_empty() {
+            self.compile_all_msl_libraries()?;
+        }
+        let ring_idx = (self.frame_index as usize) % METAL_FRAMES_IN_FLIGHT;
+        self.post.ensure_targets(
+            &self.device,
+            post_inputs.width,
+            post_inputs.height,
+            self.msaa_samples,
+        )?;
+        let buffer = self.queue.inner().commandBuffer().ok_or_else(|| {
+            RendererError::VulkanError("MTLCommandBuffer creation failed".to_string())
+        })?;
+
+        if self.shadows_enabled && self.shadow_dirty {
+            let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
+            let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
+            self.encode_shadow_pass_into_buffer(&buffer, &frame_ubo, &draw_ring, draws)?;
+        }
+        if !self.local_shadow_slices.is_empty() {
+            let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
+            self.encode_local_shadow_pass(&buffer, &draw_ring, draws)?;
+        }
+
+        let skip_blend_for_oit = self.oit_enabled && draws.iter().any(|d| d.is_blend);
+        let lit_desc = self.post.build_lit_hdr_descriptor()?;
+        self.encode_lit_pass_with_samples(
+            &buffer,
+            &lit_desc,
+            draws,
+            objc2_metal::MTLPixelFormat::RGBA16Float,
+            self.msaa_samples,
+            false,
+            skip_blend_for_oit,
+        )?;
+
+        let post_lib = self
+            .libraries
+            .get("quick3d_post_effects")
+            .ok_or_else(|| {
+                RendererError::VulkanError("quick3d_post_effects library missing".to_string())
+            })?
+            .clone();
+
+        // Render live particle billboards directly into resolved HDR color before post-processing.
+        if !self.staged_particles.is_empty() {
+            self.post.encode_particles_pass(
+                &self.device,
+                &post_lib,
+                &buffer,
+                post_inputs.camera,
+                post_inputs.view_proj,
+                &self.staged_particles,
+                &self.staged_particle_additive,
+            )?;
+        }
+
+        let mut oit_rendered = false;
+        if skip_blend_for_oit {
+            let frame_ubo = self.ensure_frame_ubo(ring_idx)?;
+            let draw_ring = self.stage_draw_block_ring(ring_idx, draws)?;
+            let mat_ring = self.stage_material_block_ring(ring_idx, draws)?;
+            oit_rendered = self.encode_oit_pass(&buffer, &frame_ubo, &draw_ring, &mat_ring, draws)?;
+        }
+
+        let mut post_inputs_local = super::post::MetalPostInputs {
+            oit_active: oit_rendered,
+            ..*post_inputs
+        };
+        let _ = &mut post_inputs_local;
+        let final_hdr = self
+            .post
+            .encode_post_chain(&self.device, &post_lib, &buffer, &post_inputs_local)?;
+
+        // Snapshot resolved pre-overlay HDR color + depth for next frame's SSR (GH #41).
+        self.post.copy_history_from_current(&buffer)?;
+
+        // Single-sampled overlay pass AFTER post-processing (GH #50/#51 + GH #52).
+        if include_overlay_pass {
+            self.encode_single_sampled_overlay_pass(ring_idx, &buffer, &final_hdr)?;
+        }
+
+        self.post.encode_blit_to_target(
+            &self.device,
+            &post_lib,
+            &buffer,
+            &final_hdr,
+            target_tex,
+            target_format,
+        )?;
+
+        if let Some((readback_buf, byte_len)) = readback_dst {
+            unsafe {
+                let blit = buffer.blitCommandEncoder().ok_or_else(|| {
+                    RendererError::VulkanError("readback blit encoder failed".to_string())
+                })?;
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    target_tex,
+                    0,
+                    0,
+                    objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                    objc2_metal::MTLSize {
+                        width: post_inputs.width as NSUInteger,
+                        height: post_inputs.height as NSUInteger,
+                        depth: 1,
+                    },
+                    readback_buf,
+                    0,
+                    (post_inputs.width * 4) as NSUInteger,
+                    byte_len as NSUInteger,
+                );
+                blit.endEncoding();
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// Encode a complete presentable frame (B-052): triple-buffered HDR render
+    /// -> post-processing -> SSR history -> single-sampled overlay -> drawable blit.
+    pub(super) fn encode_presentable_frame_hdr(
+        &mut self,
+        layer: Option<&RetainedLayer>,
+        draws: &[MetalFrameDraw],
+        post_inputs: &super::post::MetalPostInputs<'_>,
+        include_overlay_pass: bool,
+    ) -> Result<Option<MetalDrawable>, RendererError> {
+        let Some(drawable) = layer.and_then(|l| l.next_drawable()) else {
+            return Ok(None);
+        };
+        self.drain_oldest_in_flight_if_full()?;
+        let tex = drawable.texture();
+        let buffer = self.encode_hdr_frame_to_target(
+            draws,
+            post_inputs,
+            &tex,
+            metal_base_pixel_format(),
+            include_overlay_pass,
+            None,
+        )?;
+        buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
+        buffer.commit();
+        self.in_flight_buffers.push_back(buffer);
+        Ok(Some(drawable))
+    }
+
+    /// Encode a headless offscreen frame and read back tightly packed RGBA8 pixels
+    /// into a `CapturedImage` (GH #48 Phase 5).
+    pub(super) fn encode_headless_readback(
+        &mut self,
+        draws: &[MetalFrameDraw],
+        post_inputs: &super::post::MetalPostInputs<'_>,
+        include_overlay_pass: bool,
+        format: crate::capture::ReadbackFormat,
+    ) -> Result<crate::capture::CapturedImage, RendererError> {
+        self.drain_oldest_in_flight_if_full()?;
+        let (target_format, target_tex, readback_buf) = self
+            .post
+            .ensure_offscreen_target_and_readback(
+                &self.device,
+                post_inputs.width,
+                post_inputs.height,
+                format,
+            )?;
+        let byte_len = (post_inputs.width as usize) * (post_inputs.height as usize) * 4;
+        let buffer = self.encode_hdr_frame_to_target(
+            draws,
+            post_inputs,
+            &target_tex,
+            target_format,
+            include_overlay_pass,
+            Some((&readback_buf, byte_len)),
+        )?;
+        buffer.commit();
+        buffer.waitUntilCompleted();
+        if buffer.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            return Err(RendererError::VulkanError(
+                "Metal headless readback command buffer failed".to_string(),
+            ));
+        }
+        let bgra = unsafe {
+            std::slice::from_raw_parts(readback_buf.contents().as_ptr().cast::<u8>(), byte_len)
+        };
+        let mut rgba = Vec::with_capacity(byte_len);
+        for px in bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        crate::capture::CapturedImage::new(post_inputs.width, post_inputs.height, format, rgba)
+    }
+
+    /// Encode a complete presentable frame (legacy signature kept for internal callers).
+    #[allow(dead_code)]
     pub fn encode_presentable_frame(
         &mut self,
         layer: Option<&RetainedLayer>,
@@ -1881,7 +2849,15 @@ impl MetalCommandPipeline {
             self.encode_shadow_pass_into_buffer(&buffer, &frame_ubo, &draw_ring, draws)?;
         }
 
-        self.encode_lit_pass_with_samples(&buffer, &descriptor, draws, self.msaa_samples)?;
+        self.encode_lit_pass_with_samples(
+            &buffer,
+            &descriptor,
+            draws,
+            metal_base_pixel_format(),
+            self.msaa_samples,
+            true,
+            false,
+        )?;
 
         buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
         buffer.commit();
@@ -2277,7 +3253,7 @@ impl MetalCommandPipeline {
             return Err(RendererError::VulkanError("empty MSL source".to_string()));
         }
         let options = objc2_metal::MTLCompileOptions::new();
-        options.setMathMode(objc2_metal::MTLMathMode::Fast);
+        options.setMathMode(objc2_metal::MTLMathMode::Safe);
         let ns_source = NSString::from_str(source);
         match self
             .device
@@ -2299,6 +3275,14 @@ impl MetalCommandPipeline {
             let library = self.compile_msl_library(name, source)?;
             self.libraries.insert(name, library);
         }
+        self.lit_pipeline_states.clear();
+        self.lit_blend_pipeline_states.clear();
+        self.skybox_pipeline_states.clear();
+        self.overlay_depth_line_psos.clear();
+        self.overlay_xray_line_psos.clear();
+        self.overlay_xray_tri_psos.clear();
+        self.shadow_pipeline_state = None;
+        self.post.reset_pipelines();
         Ok(self.libraries.len())
     }
 
